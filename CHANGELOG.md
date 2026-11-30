@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.1](https://github.com/stefanwalther/ghn/compare/ghn-v0.14.0...ghn-v0.14.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **sync:** refresh PR/issue states via GraphQL ([#160](https://github.com/stefanwalther/ghn/issues/160)) ([37d69c2](https://github.com/stefanwalther/ghn/commit/37d69c2c28ee75d4583fda0c90628b819c994d29))
+
 ## [0.14.0](https://github.com/stefanwalther/ghn/compare/ghn-v0.13.0...ghn-v0.14.0) (2026-11-27)
 
 
