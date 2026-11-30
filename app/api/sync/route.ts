@@ -193,9 +193,9 @@ export async function POST(request: Request) {
     const retried = await retryPendingSubjects(db, now, (thread) => resolveSubject(token, thread));
     const skipIds = new Set(retried.resolvedIds);
     if (prefetched) {
-      await applyActiveSubjectUpdates(db, token, prefetched, { skipIds });
+      await applyActiveSubjectUpdates(db, token, prefetched, { skipIds, now });
     } else {
-      await refreshActiveSubjects(db, token, { skipIds });
+      await refreshActiveSubjects(db, token, { skipIds, now });
     }
     await reapplyPendingReads(db);
     await writeSyncState(db, "lastSyncAt", String(now));
@@ -219,23 +219,23 @@ export async function POST(request: Request) {
     now,
     (t) => resolveSubject(token, t)
   );
+  const syncedThreadIds = new Set(threads.map((t) => t.id));
   let markedDone = 0;
   if (full) {
     // Check unreachable repositories before applyRemoteDone marks their
     // disappeared threads done, so active repos that were deleted or lost
     // access are still detected while historical done-only repos stay skipped.
     await refreshUnreachableFlags(token, new Set(summary.seenRepoIds));
-    const seenIds = new Set(threads.map((t) => t.id));
     const queued = await getQueuedThreadIds(db);
-    markedDone = (await applyRemoteDone(db, seenIds, queued)).markedDone;
+    markedDone = (await applyRemoteDone(db, syncedThreadIds, queued)).markedDone;
   }
 
   const retried = await retryPendingSubjects(db, now, (thread) => resolveSubject(token, thread));
   const skipIds = new Set([...summary.resolvedIds, ...retried.resolvedIds]);
   if (prefetched) {
-    await applyActiveSubjectUpdates(db, token, prefetched, { skipIds });
+    await applyActiveSubjectUpdates(db, token, prefetched, { skipIds, syncedThreadIds, now });
   } else {
-    await refreshActiveSubjects(db, token, { skipIds });
+    await refreshActiveSubjects(db, token, { skipIds, syncedThreadIds, now });
   }
   // Upsert and thread refresh recompute isRead from the remote unread flag,
   // which would revert a locally-read row whose PATCH is still queued.

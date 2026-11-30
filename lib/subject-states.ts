@@ -1,10 +1,12 @@
-import { and, eq, or } from "drizzle-orm";
-import { notifications } from "@/db/schema";
+import { and, eq, inArray, like, or } from "drizzle-orm";
+import { notifications, syncState } from "@/db/schema";
 import type { Db } from "@/db/client";
+import { nowMs } from "@/lib/clock";
 import {
   apiBases,
   fetchThread,
 } from "@/lib/github";
+import { chunkIds } from "@/lib/queue";
 import { mapWithLimit } from "@/lib/sync";
 import { readSubjectRetries } from "@/lib/subject-retries";
 
@@ -14,6 +16,16 @@ const DEFAULT_MAX_SUBJECTS = 100;
 const DEFAULT_MAX_REPOS = 12;
 const GRAPHQL_CONCURRENCY = 6;
 const DEFAULT_MAX_THREAD_CHECKS = 12;
+const THREAD_CHECK_PREFIX = "threadCheck:";
+const MAX_THREAD_CHECK_ATTEMPTS = 5;
+const THREAD_CHECK_MIN_DELAY_MS = 60_000;
+const THREAD_CHECK_MAX_DELAY_MS = 3_600_000;
+
+interface PendingThreadCheck {
+  id: string;
+  attempts: number;
+  nextAttemptAt: number;
+}
 
 export interface SubjectRef {
   id: string;
@@ -333,11 +345,101 @@ export async function prefetchActiveSubjects(
   return { rowsById, states, checked: refs.length };
 }
 
+function threadCheckDelay(attempts: number): number {
+  return Math.min(
+    THREAD_CHECK_MAX_DELAY_MS,
+    THREAD_CHECK_MIN_DELAY_MS * 2 ** Math.min(Math.max(0, attempts - 1), 6)
+  );
+}
+
+function parsePendingThreadCheck(value: string): PendingThreadCheck | null {
+  try {
+    const parsed = JSON.parse(value) as Partial<PendingThreadCheck> | null;
+    if (
+      !parsed ||
+      typeof parsed.id !== "string" ||
+      parsed.id.length === 0 ||
+      !Number.isInteger(parsed.attempts) ||
+      (parsed.attempts ?? -1) < 0 ||
+      typeof parsed.nextAttemptAt !== "number" ||
+      !Number.isFinite(parsed.nextAttemptAt)
+    ) {
+      return null;
+    }
+    return {
+      id: parsed.id,
+      attempts: parsed.attempts as number,
+      nextAttemptAt: parsed.nextAttemptAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readPendingThreadChecks(
+  db: Db
+): Promise<Map<string, PendingThreadCheck>> {
+  const rows = await db
+    .select()
+    .from(syncState)
+    .where(like(syncState.key, `${THREAD_CHECK_PREFIX}%`));
+  const pending = new Map<string, PendingThreadCheck>();
+  for (const row of rows) {
+    const entry = parsePendingThreadCheck(row.value);
+    if (entry && row.key === `${THREAD_CHECK_PREFIX}${entry.id}`) {
+      pending.set(entry.id, entry);
+    } else {
+      await db
+        .delete(syncState)
+        .where(and(eq(syncState.key, row.key), eq(syncState.value, row.value)));
+    }
+  }
+  return pending;
+}
+
+async function writePendingThreadCheck(
+  db: Db,
+  entry: PendingThreadCheck
+): Promise<void> {
+  const key = `${THREAD_CHECK_PREFIX}${entry.id}`;
+  const value = JSON.stringify(entry);
+  await db
+    .insert(syncState)
+    .values({ key, value })
+    .onConflictDoUpdate({ target: syncState.key, set: { value } });
+}
+
+async function deletePendingThreadChecks(db: Db, ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  for (const chunk of chunkIds(ids)) {
+    const keys = chunk.map((id) => `${THREAD_CHECK_PREFIX}${id}`);
+    await db.delete(syncState).where(inArray(syncState.key, keys));
+  }
+}
+
+async function scheduleThreadCheckRetry(
+  db: Db,
+  entry: PendingThreadCheck,
+  now: number
+): Promise<void> {
+  const nextAttempts = entry.attempts + 1;
+  if (nextAttempts >= MAX_THREAD_CHECK_ATTEMPTS) {
+    await deletePendingThreadChecks(db, [entry.id]);
+    return;
+  }
+  await writePendingThreadCheck(db, {
+    id: entry.id,
+    attempts: nextAttempts,
+    nextAttemptAt: now + threadCheckDelay(nextAttempts),
+  });
+}
+
 /**
  * Persists state transitions discovered by `prefetchActiveSubjects`, skipping
  * any IDs resolved by REST or queued for retry while GraphQL was in flight.
- * For unread threads whose state actually changed (up to `maxThreadChecks`),
- * fetches the notification thread so `isRead` and `createdAt` stay in sync.
+ * For unread threads whose state changed (plus any previously queued overflow
+ * or transiently failed thread checks, up to `maxThreadChecks`), fetches the
+ * notification thread so `isRead` and `createdAt` stay in sync across polls.
  */
 export async function applyActiveSubjectUpdates(
   db: Db,
@@ -345,65 +447,132 @@ export async function applyActiveSubjectUpdates(
   prefetched: PrefetchedSubjectStates,
   opts?: {
     skipIds?: Set<string>;
+    syncedThreadIds?: Set<string>;
     maxThreadChecks?: number;
+    now?: number;
   }
 ): Promise<RefreshActiveSubjectsResult> {
-  if (prefetched.states.size === 0) {
-    return { checked: prefetched.checked, updated: 0, threadsSynced: 0 };
-  }
-
-  const pendingRetries = await readSubjectRetries(db);
-  const excluded = new Set<string>(opts?.skipIds ?? []);
-  for (const id of pendingRetries.keys()) {
-    excluded.add(id);
-  }
-
+  const now = opts?.now ?? nowMs();
   let updated = 0;
-  const changedUnread: ActiveSubjectRow[] = [];
+  const newlyChangedUnreadIds: string[] = [];
 
-  for (const [id, next] of prefetched.states) {
-    if (excluded.has(id)) continue;
-    const row = prefetched.rowsById.get(id);
-    if (!row) continue;
-    const nextPrMerged = row.subjectType === "PullRequest" && next.merged ? 1 : 0;
-    const changed =
-      row.subjectState !== next.state || (row.prMerged ?? 0) !== nextPrMerged;
-    if (!changed) continue;
-    const saved = await db
-      .update(notifications)
-      .set({
-        subjectState: next.state,
-        prMerged: nextPrMerged,
-      })
-      .where(and(eq(notifications.id, id), eq(notifications.isDone, 0)))
-      .returning({ id: notifications.id });
-    if (saved.length > 0) {
-      updated += 1;
-      if (row.isRead === 0 && (row.localUnread ?? 0) === 0) {
-        changedUnread.push(row);
+  if (prefetched.states.size > 0) {
+    const pendingRetries = await readSubjectRetries(db);
+    const excluded = new Set<string>(opts?.skipIds ?? []);
+    for (const id of pendingRetries.keys()) {
+      excluded.add(id);
+    }
+
+    for (const [id, next] of prefetched.states) {
+      if (excluded.has(id)) continue;
+      const row = prefetched.rowsById.get(id);
+      if (!row) continue;
+      const nextPrMerged = row.subjectType === "PullRequest" && next.merged ? 1 : 0;
+      const changed =
+        row.subjectState !== next.state || (row.prMerged ?? 0) !== nextPrMerged;
+      if (!changed) continue;
+      const saved = await db
+        .update(notifications)
+        .set({
+          subjectState: next.state,
+          prMerged: nextPrMerged,
+        })
+        .where(and(eq(notifications.id, id), eq(notifications.isDone, 0)))
+        .returning({ id: notifications.id });
+      if (saved.length > 0) {
+        updated += 1;
+        if (row.isRead === 0 && (row.localUnread ?? 0) === 0) {
+          newlyChangedUnreadIds.push(id);
+        }
       }
     }
   }
 
-  const maxThreadChecks = opts?.maxThreadChecks ?? DEFAULT_MAX_THREAD_CHECKS;
+  const pendingChecks = await readPendingThreadChecks(db);
+  for (const id of newlyChangedUnreadIds) {
+    if (!pendingChecks.has(id)) {
+      pendingChecks.set(id, { id, attempts: 0, nextAttemptAt: 0 });
+    }
+  }
+
+  if (pendingChecks.size === 0) {
+    return { checked: prefetched.checked, updated, threadsSynced: 0 };
+  }
+
+  const syncedThreadIds = opts?.syncedThreadIds;
+  const candidateIds = [...pendingChecks.keys()];
+  const currentById = new Map<
+    string,
+    { id: string; isDone: number; isRead: number; localUnread: number }
+  >();
+  for (const chunk of chunkIds(candidateIds)) {
+    const rows = await db
+      .select({
+        id: notifications.id,
+        isDone: notifications.isDone,
+        isRead: notifications.isRead,
+        localUnread: notifications.localUnread,
+      })
+      .from(notifications)
+      .where(inArray(notifications.id, chunk));
+    for (const row of rows) {
+      currentById.set(row.id, row);
+    }
+  }
+
+  const obsoleteIds: string[] = [];
+  const due: PendingThreadCheck[] = [];
+
+  for (const entry of pendingChecks.values()) {
+    const current = currentById.get(entry.id);
+    if (
+      syncedThreadIds?.has(entry.id) ||
+      !current ||
+      current.isDone !== 0 ||
+      current.isRead !== 0 ||
+      (current.localUnread ?? 0) !== 0
+    ) {
+      obsoleteIds.push(entry.id);
+      continue;
+    }
+    if (entry.nextAttemptAt <= now) {
+      due.push(entry);
+    }
+  }
+
+  await deletePendingThreadChecks(db, obsoleteIds);
+
+  due.sort((a, b) => a.nextAttemptAt - b.nextAttemptAt);
+
+  const maxThreadChecks = Math.max(0, opts?.maxThreadChecks ?? DEFAULT_MAX_THREAD_CHECKS);
+  const toCheck = due.slice(0, maxThreadChecks);
+  for (const overflow of due.slice(maxThreadChecks)) {
+    await writePendingThreadCheck(db, overflow);
+  }
+
   let threadsSynced = 0;
 
-  if (changedUnread.length > 0 && maxThreadChecks > 0) {
-    const toCheck = changedUnread.slice(0, maxThreadChecks);
-    await mapWithLimit(toCheck, 6, async (row) => {
-      const fetched = await fetchThread(token, row.id);
+  if (toCheck.length > 0) {
+    await mapWithLimit(toCheck, 6, async (entry) => {
+      const fetched = await fetchThread(token, entry.id);
       if (!fetched.ok) {
         if (fetched.status === 404) {
           const marked = await db
             .update(notifications)
             .set({ isDone: 1 })
-            .where(and(eq(notifications.id, row.id), eq(notifications.localUnread, 0)))
+            .where(and(eq(notifications.id, entry.id), eq(notifications.localUnread, 0)))
             .returning({ id: notifications.id });
           if (marked.length > 0) threadsSynced += 1;
+          await deletePendingThreadChecks(db, [entry.id]);
+          return;
         }
+        await scheduleThreadCheckRetry(db, entry, now);
         return;
       }
-      if (!fetched.data) return;
+      if (!fetched.data) {
+        await scheduleThreadCheckRetry(db, entry, now);
+        return;
+      }
       const thread = fetched.data;
       const isRead = thread.unread ? 0 : 1;
       const saved = await db
@@ -417,13 +586,14 @@ export async function applyActiveSubjectUpdates(
         })
         .where(
           and(
-            eq(notifications.id, row.id),
+            eq(notifications.id, entry.id),
             eq(notifications.isDone, 0),
             eq(notifications.localUnread, 0)
           )
         )
         .returning({ id: notifications.id });
       if (saved.length > 0) threadsSynced += 1;
+      await deletePendingThreadChecks(db, [entry.id]);
     });
   }
 
@@ -441,7 +611,9 @@ export async function refreshActiveSubjects(
   token: string,
   opts?: {
     skipIds?: Set<string>;
+    syncedThreadIds?: Set<string>;
     maxThreadChecks?: number;
+    now?: number;
   }
 ): Promise<RefreshActiveSubjectsResult> {
   const prefetched = await prefetchActiveSubjects(db, token, {
@@ -449,6 +621,8 @@ export async function refreshActiveSubjects(
   });
   return applyActiveSubjectUpdates(db, token, prefetched, {
     skipIds: opts?.skipIds,
+    syncedThreadIds: opts?.syncedThreadIds,
     maxThreadChecks: opts?.maxThreadChecks,
+    now: opts?.now,
   });
 }

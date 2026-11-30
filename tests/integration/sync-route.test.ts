@@ -960,4 +960,144 @@ describe("US2 subject freshness in one server process (SC-006)", () => {
       .where(eq(repositories.id, "acme--web"));
     expect(repoRows[0]?.unreachable).toBe(1);
   });
+
+  test("overflow and transiently failed thread checks persist across incremental syncs even after PRs are merged", async () => {
+    // Seed 15 unread open PRs across one repository.
+    const prThreads = Array.from({ length: 15 }, (_, i) => {
+      const num = i + 1;
+      return {
+        id: `m_${String(num).padStart(2, "0")}`,
+        unread: true,
+        reason: "author",
+        updated_at: "2026-01-15T11:00:00Z",
+        subject: {
+          title: `PR #${num}`,
+          type: "PullRequest",
+          url: `${standIn.url}/repos/acme/web/pulls/${num}`,
+        },
+        repository: {
+          full_name: "acme/web",
+          html_url: "https://github.com/acme/web",
+          owner: { login: "acme" },
+        },
+        url: `${standIn.url}/notifications/threads/m_${String(num).padStart(2, "0")}`,
+      };
+    });
+    standIn.setThreads(prThreads);
+    for (let num = 1; num <= 15; num += 1) {
+      standIn.setSubject(`/repos/acme/web/pulls/${num}`, {
+        html_url: `https://github.com/acme/web/pull/${num}`,
+        state: "open",
+        merged: false,
+      });
+    }
+    await sync();
+
+    // All 15 PRs merge and become read on GitHub while /notifications returns 304.
+    // Thread m_02 fails transiently with 500 on the first pass.
+    const mergedAt = NOW + 90_000;
+    standIn.setThreads(
+      prThreads.map((t) => ({
+        ...t,
+        unread: false,
+        updated_at: new Date(mergedAt).toISOString(),
+      }))
+    );
+    for (let num = 1; num <= 15; num += 1) {
+      standIn.setSubject(`/repos/acme/web/pulls/${num}`, {
+        html_url: `https://github.com/acme/web/pull/${num}`,
+        state: "closed",
+        merged: true,
+      });
+    }
+    standIn.setScenario("/notifications", { status: 304 });
+    standIn.setScenario("/notifications/threads/m_02", { status: 500 });
+    process.env.GHN_NOW = String(NOW + 120_000);
+
+    const beforeFirst = standIn.requests.length;
+    await sync();
+    const firstThreadChecks = standIn.requests
+      .slice(beforeFirst)
+      .filter((r) => r.path.startsWith("/notifications/threads/"));
+    expect(firstThreadChecks).toHaveLength(12);
+
+    // All 15 PRs already flipped to prMerged = 1; 11 succeeded, m_02 failed, m_13..m_15 overflowed.
+    const afterFirst = await db.select().from(notifications);
+    expect(afterFirst.every((n) => n.prMerged === 1)).toBe(true);
+    expect(await row("m_02")).toMatchObject({ isRead: 0 });
+    expect(await row("m_13")).toMatchObject({ isRead: 0 });
+    expect(await syncStateValue("threadCheck:m_02")).not.toBeNull();
+    expect(await syncStateValue("threadCheck:m_13")).not.toBeNull();
+    expect(await syncStateValue("threadCheck:m_14")).not.toBeNull();
+    expect(await syncStateValue("threadCheck:m_15")).not.toBeNull();
+
+    // Also seed one corrupt threadCheck entry and mark m_15 done locally to verify pruning.
+    await db.insert(syncState).values({ key: "threadCheck:bad", value: "{not-json" });
+    await db.update(notifications).set({ isDone: 1 }).where(eq(notifications.id, "m_15"));
+
+    // Next incremental sync (after backoff window): GraphQL sees 0 non-merged PRs,
+    // yet m_13, m_14, and recovered m_02 still drain and become isRead = 1.
+    standIn.setScenario("/notifications/threads/m_02", null);
+    process.env.GHN_NOW = String(NOW + 240_000);
+
+    const beforeSecond = standIn.requests.length;
+    await sync();
+    const secondGql = standIn.requests.slice(beforeSecond).filter((r) => r.path === "/graphql");
+    const secondThreadChecks = standIn.requests
+      .slice(beforeSecond)
+      .filter((r) => r.path.startsWith("/notifications/threads/"))
+      .map((r) => r.path)
+      .sort();
+    expect(secondGql).toHaveLength(0);
+    expect(secondThreadChecks).toEqual([
+      "/notifications/threads/m_02",
+      "/notifications/threads/m_13",
+      "/notifications/threads/m_14",
+    ]);
+
+    expect(await row("m_02")).toMatchObject({ isRead: 1 });
+    expect(await row("m_13")).toMatchObject({ isRead: 1 });
+    expect(await row("m_14")).toMatchObject({ isRead: 1 });
+    expect(await syncStateValue("threadCheck:m_02")).toBeNull();
+    expect(await syncStateValue("threadCheck:m_13")).toBeNull();
+    expect(await syncStateValue("threadCheck:m_14")).toBeNull();
+    expect(await syncStateValue("threadCheck:m_15")).toBeNull();
+    expect(await syncStateValue("threadCheck:bad")).toBeNull();
+  });
+
+  test("permanently failing thread checks stop retrying after max attempts", async () => {
+    const prPath = "/repos/acme/web/pulls/11";
+    standIn.setSubject(prPath, {
+      html_url: "https://github.com/acme/web/pull/11",
+      state: "open",
+      merged: false,
+    });
+    await sync();
+
+    standIn.setSubject(prPath, {
+      html_url: "https://github.com/acme/web/pull/11",
+      state: "closed",
+      merged: true,
+    });
+    standIn.setScenario("/notifications", { status: 304 });
+    standIn.setScenario("/notifications/threads/t_001", { status: 403 });
+
+    // Advance well past exponential backoff on each poll across 5 failed attempts.
+    let clock = NOW;
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      clock += 7_200_000;
+      process.env.GHN_NOW = String(clock);
+      await sync();
+    }
+
+    expect(await syncStateValue("threadCheck:t_001")).toBeNull();
+    const beforeSixth = standIn.requests.length;
+    clock += 7_200_000;
+    process.env.GHN_NOW = String(clock);
+    await sync();
+    const sixthChecks = standIn.requests
+      .slice(beforeSixth)
+      .filter((r) => r.path === "/notifications/threads/t_001");
+    expect(sixthChecks).toHaveLength(0);
+  });
 });
