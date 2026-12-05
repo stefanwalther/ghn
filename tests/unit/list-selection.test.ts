@@ -110,7 +110,13 @@ describe("selectionDiff and selectionKey", () => {
 
   test("the key ignores order", () => {
     expect(selectionKey(["b", "a"])).toBe(selectionKey(["a", "b"]));
-    expect(selectionKey([])).toBe("");
+    expect(selectionKey([])).toBe("[]");
+  });
+
+  test("the key never merges different selections", () => {
+    expect(selectionKey(["a\u0000b"])).not.toBe(selectionKey(["a", "b"]));
+    expect(selectionKey(["a,b"])).not.toBe(selectionKey(["a", "b"]));
+    expect(JSON.parse(selectionKey(["b", "a\u0000c"]))).toEqual(["a\u0000c", "b"]);
   });
 });
 

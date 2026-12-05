@@ -50,6 +50,8 @@ export interface RepoFacet {
 /** Bulk intent handlers plus the resolved selection, or null for single menus. */
 export interface RepoBulkContext {
   members: RepoBulkTarget[];
+  /** The members' ids in the same order, shared by every bulk menu. */
+  memberIds: string[];
   summary: RepoSelectionSummary;
   onSnooze: (ids: string[], snoozedUntil: number | null) => void;
   onRhythm: (ids: string[], rhythm: string) => void;
@@ -790,6 +792,7 @@ function RepoFilterRow({
         groupTarget && bulk ? (
           <RepoBulkMenu
             targets={bulk.members}
+            targetIds={bulk.memberIds}
             summary={bulk.summary}
             anchorId={r.id}
             disabled={snoozeDisabled}
@@ -960,8 +963,9 @@ export function FilterSidebar({
       ? []
       : [activeRepo];
   const activeRepoKey = selectionKey(activeRepoList);
+  // Keyed on the selection key, which parses back to the exact ids.
   const activeRepoSet = React.useMemo(
-    () => new Set(activeRepoKey ? activeRepoKey.split("\u0000") : []),
+    () => new Set(JSON.parse(activeRepoKey) as string[]),
     [activeRepoKey]
   );
   const activeTypeSet = new Set(activeTypeList);
@@ -1140,11 +1144,13 @@ export function FilterSidebar({
     ...repoOrder.filter((id) => activeRepoSet.has(id)),
     ...activeRepoList.filter((id) => !visibleIdSet.has(id)),
   ];
-  // Keyed on the joined ids: memberIds is a new array every render.
-  const memberKey = memberIds.join("\u0000");
+  // Keyed on the encoded ids: memberIds is a new array every render. JSON
+  // keeps each id whole, so the menus target exactly the selected repos.
+  const memberKey = JSON.stringify(memberIds);
+  const sharedMemberIds = React.useMemo(() => JSON.parse(memberKey) as string[], [memberKey]);
   const bulkMembers = React.useMemo(
     () =>
-      (memberKey ? memberKey.split("\u0000") : []).map((id) => {
+      sharedMemberIds.map((id) => {
         const facet = repoById.get(id);
         return {
           id,
@@ -1153,16 +1159,17 @@ export function FilterSidebar({
           rhythm: facet?.rhythm,
         };
       }),
-    [memberKey, repoById]
+    [sharedMemberIds, repoById]
   );
   const bulkSummary = React.useMemo(
-    () => summarizeRepoSelection(repos, memberKey ? memberKey.split("\u0000") : []),
-    [memberKey, repos]
+    () => summarizeRepoSelection(repos, sharedMemberIds),
+    [sharedMemberIds, repos]
   );
   const bulk: RepoBulkContext | null =
     onBulkSnooze && onBulkRhythm && onBulkDone && onBulkRead && memberIds.length > 1
       ? {
           members: bulkMembers,
+          memberIds: sharedMemberIds,
           summary: bulkSummary,
           onSnooze: onBulkSnooze,
           onRhythm: onBulkRhythm,
@@ -1286,6 +1293,7 @@ export function FilterSidebar({
             bulk ? (
               <RepoBulkMenu
                 targets={bulk.members}
+                targetIds={bulk.memberIds}
                 summary={bulk.summary}
                 anchorId={memberIds[0] as string}
                 disabled={snoozeDisabled}

@@ -129,9 +129,13 @@ export function selectionDiff(
   };
 }
 
-/** Stable identity of a selection, ignoring order. */
+/**
+ * Stable identity of a selection, ignoring order. JSON keeps every id
+ * intact, so no two different selections share a key, and `JSON.parse`
+ * gives the sorted ids back.
+ */
 export function selectionKey(ids: string[]): string {
-  return [...ids].sort().join("\u0000");
+  return JSON.stringify([...ids].sort());
 }
 
 /**

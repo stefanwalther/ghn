@@ -778,6 +778,7 @@ export interface RepoBulkTarget {
  */
 export function RepoBulkMenu({
   targets,
+  targetIds,
   summary,
   anchorId,
   disabled,
@@ -799,6 +800,11 @@ export function RepoBulkMenu({
   triggerText,
 }: {
   targets: RepoBulkTarget[];
+  /**
+   * The targets' ids in the same order. The caller builds this once and
+   * shares it, since every selected row mounts its own menu.
+   */
+  targetIds: string[];
   summary: RepoSelectionSummary;
   /** Row under the cursor; "Open repo" targets it alone. */
   anchorId: string;
@@ -822,7 +828,7 @@ export function RepoBulkMenu({
   /** Renders a labelled text button instead of the hover "..." icon. */
   triggerText?: string;
 }) {
-  const ids = targets.map((t) => t.id);
+  const ids = targetIds;
   const count = targets.length;
   const title = `${count} ${count === 1 ? "repository" : "repositories"}`;
   const [open, setOpen] = React.useState(false);
