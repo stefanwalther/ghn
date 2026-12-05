@@ -309,7 +309,35 @@ function InboxView() {
 
   const refresh = sync.refresh;
 
+  // Filter writes go through the router, so the URL (and `filters`) trails
+  // them. Requests still on their way, oldest first, with the URL they were
+  // made on top of: a fast second change builds on the newest request
+  // instead of the stale URL, and is compared against it. Once the URL shows
+  // one of them, the older ones are done; any other URL came from elsewhere
+  // and is the base again.
+  const requested = React.useRef<{ from: string; queue: { key: string; filters: Filters }[] }>({
+    from: "",
+    queue: [],
+  });
+  const urlKey = serializeInboxFilters(filters);
+
+  function settleRequests() {
+    const r = requested.current;
+    const idx = r.queue.findIndex((q) => q.key === urlKey);
+    if (idx !== -1) r.queue = r.queue.slice(idx + 1);
+    else if (r.from !== urlKey) r.queue = [];
+    r.from = urlKey;
+  }
+
+  /** The filter the next change should build on: the newest request, else the URL. */
+  function latestFilters(): Filters {
+    settleRequests();
+    return requested.current.queue.at(-1)?.filters ?? filters;
+  }
+
   function setFilters(next: Filters) {
+    settleRequests();
+    requested.current.queue.push({ key: serializeInboxFilters(next), filters: next });
     try {
       saveInboxFilters(next);
     } catch {
@@ -322,19 +350,23 @@ function InboxView() {
   const [quietView, setQuietView] = React.useState(false);
 
   // The sidebar lists own their selection gestures and hand back the
-  // complete next set; an empty list means "all". Activating the shown row
-  // in the Quiet view reports the same set: that leaves Quiet, but the URL
-  // already says this, so it is not written again.
+  // complete next set; an empty list means "all". Each one merges into the
+  // newest requested filter, so a quick type click then repo click keeps
+  // both, and a toggle that undoes a pending one is still written.
+  // Activating the shown row in the Quiet view reports the same set: that
+  // leaves Quiet, but with nothing new to say the URL is not written.
   function setTypeSelection(types: string[]) {
     setQuietView(false);
-    if (selectionKey(types) === selectionKey(filters.types)) return;
-    setFilters({ ...filters, types });
+    const base = latestFilters();
+    if (selectionKey(types) === selectionKey(base.types)) return;
+    setFilters({ ...base, types });
   }
 
   function setRepoSelection(repos: string[]) {
     setQuietView(false);
-    if (selectionKey(repos) === selectionKey(filters.repos)) return;
-    setFilters({ ...filters, repos });
+    const base = latestFilters();
+    if (selectionKey(repos) === selectionKey(base.repos)) return;
+    setFilters({ ...base, repos });
   }
 
   function showQuietDigests() {

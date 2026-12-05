@@ -370,6 +370,33 @@ describe("inbox screen", () => {
     expect(nav.replace).toHaveBeenCalledWith("/?repo=acme--api", { scroll: false });
   });
 
+  test("a toggle that undoes a pending repository change is still written", async () => {
+    installFetch();
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    // The route has not caught up between the two clicks.
+    const web = screen.getByRole("button", { name: "Filter by acme/web" });
+    fireEvent.click(web, { metaKey: true });
+    fireEvent.click(web, { metaKey: true });
+
+    expect(nav.replace).toHaveBeenNthCalledWith(1, "/?repo=acme--web", { scroll: false });
+    expect(nav.replace).toHaveBeenLastCalledWith("/", { scroll: false });
+  });
+
+  test("a quick type click then repository click keeps both filters", async () => {
+    installFetch();
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    fireEvent.click(screen.getByRole("button", { name: "Filter by Pull requests" }));
+    fireEvent.click(screen.getByRole("button", { name: "Filter by acme/web" }), { metaKey: true });
+
+    expect(nav.replace).toHaveBeenLastCalledWith("/?repo=acme--web&type=pull_request", {
+      scroll: false,
+    });
+  });
+
   test("the sidebar repository search box narrows the repo list on the live page", async () => {
     installFetch();
     renderWithQuery(<InboxPage />);
