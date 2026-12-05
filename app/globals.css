@@ -824,3 +824,13 @@ body {
     align-self: flex-start;
   }
 }
+
+/* Undo countdown under the sidebar selection bar's Undo button. */
+@keyframes ghn-undo-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}

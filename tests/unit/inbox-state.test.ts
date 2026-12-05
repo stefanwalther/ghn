@@ -8,7 +8,6 @@ import {
   nextRepoAfterMarkDone,
   nextSelection,
   pollWindow,
-  rangeSelection,
   summarizeRepoSelection,
   toggleAllSelection,
 } from "@/lib/inbox-state";
@@ -55,45 +54,6 @@ describe("selection", () => {
 
   test("selecting everything on an empty list clears the selection", () => {
     expect([...toggleAllSelection([], new Set(["a"]))]).toEqual([]);
-  });
-});
-
-describe("range selection", () => {
-  const visible = ["a", "b", "c", "d"];
-
-  test("null anchor behaves as a toggle of the target", () => {
-    expect([...rangeSelection(visible, null, "b", new Set(["a"]))]).toEqual(["a", "b"]);
-    expect([...rangeSelection(visible, null, "a", new Set(["a"]))]).toEqual([]);
-  });
-
-  test("shift-click extends a forward range from the anchor", () => {
-    expect([...rangeSelection(visible, "a", "c", new Set(["a"]))]).toEqual(["a", "b", "c"]);
-  });
-
-  test("shift-click extends a backward range from the anchor", () => {
-    expect([...rangeSelection(visible, "d", "b", new Set(["d"]))].sort()).toEqual(["b", "c", "d"]);
-  });
-
-  test("shift-click on the anchor changes nothing", () => {
-    expect([...rangeSelection(visible, "b", "b", new Set(["a", "b"]))]).toEqual(["a", "b"]);
-  });
-
-  test("range unions with the existing selection", () => {
-    expect([...rangeSelection(visible, "c", "d", new Set(["a"]))]).toEqual(["a", "c", "d"]);
-  });
-
-  test("target outside the visible list leaves the selection unchanged", () => {
-    expect([...rangeSelection(visible, "a", "zzz", new Set(["a"]))]).toEqual(["a"]);
-  });
-
-  test("anchor outside the visible list behaves as a toggle of the target", () => {
-    expect([...rangeSelection(visible, "zzz", "b", new Set(["a"]))]).toEqual(["a", "b"]);
-  });
-
-  test("range selection does not mutate the set it was given", () => {
-    const before = new Set(["a"]);
-    rangeSelection(visible, "a", "c", before);
-    expect([...before]).toEqual(["a"]);
   });
 });
 

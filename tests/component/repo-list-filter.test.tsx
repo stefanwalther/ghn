@@ -1,5 +1,7 @@
+import * as React from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { FilterSidebar } from "@/components/inbox/filter-sidebar";
 import { CommandPalette } from "@/components/search/command-palette";
@@ -114,8 +116,8 @@ describe("FilterSidebar repository search", () => {
       activeType: "all",
       repos: repoFacets,
       activeRepo: "all",
-      onType: vi.fn(),
-      onRepo: vi.fn(),
+      onTypesChange: vi.fn(),
+      onReposChange: vi.fn(),
       ...overrides,
     };
     render(<FilterSidebar {...props} />);
@@ -200,128 +202,235 @@ describe("FilterSidebar repository search", () => {
   });
 });
 
-describe("FilterSidebar multi-select", () => {
-  function renderSidebar(overrides = {}) {
-    const props = {
-      types: typeFacets,
-      activeType: "all",
-      repos: repoFacets,
-      activeRepo: "all",
-      onType: vi.fn(),
-      onRepo: vi.fn(),
-      ...overrides,
-    };
-    render(<FilterSidebar {...props} />);
-    return props;
-  }
+const selectableTypes = [
+  { value: "all", label: "All", count: 9 },
+  { value: "pr", label: "Pull requests", count: 4 },
+  { value: "mention", label: "Mention", count: 3 },
+  { value: "release", label: "Release", count: 2 },
+];
 
-  function row(name: string) {
-    return screen.getByRole("button", { name: `Filter by ${name}` });
-  }
+type SidebarProps = React.ComponentProps<typeof FilterSidebar>;
 
-  test("ctrl-click toggles selection without filtering", () => {
-    const props = renderSidebar();
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.click(row("other/docs"), { ctrlKey: true });
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "true");
-    expect(row("other/docs")).toHaveAttribute("aria-pressed", "true");
-    expect(props.onRepo).not.toHaveBeenCalled();
-  });
+/**
+ * The sidebar is controlled by the inbox filter. This harness plays the
+ * inbox: it stores whatever selection the sidebar hands back and renders it
+ * again, so each gesture is checked against the real round trip.
+ */
+function Harness({
+  initialRepos = [],
+  initialTypes = [],
+  onRepos,
+  onTypes,
+  ...rest
+}: Partial<SidebarProps> & {
+  initialRepos?: string[];
+  initialTypes?: string[];
+  onRepos?: (next: string[]) => void;
+  onTypes?: (next: string[]) => void;
+}) {
+  const [repos, setRepos] = React.useState<string[]>(initialRepos);
+  const [types, setTypes] = React.useState<string[]>(initialTypes);
+  return (
+    <FilterSidebar
+      types={selectableTypes}
+      repos={repoFacets}
+      {...rest}
+      activeType={types}
+      activeRepo={repos}
+      onTypesChange={(next) => {
+        setTypes(next);
+        onTypes?.(next);
+      }}
+      onReposChange={(next) => {
+        setRepos(next);
+        onRepos?.(next);
+      }}
+    />
+  );
+}
 
-  test("ctrl-click again deselects the row", () => {
-    renderSidebar();
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "false");
-  });
+function row(name: string) {
+  return screen.getByRole("button", { name: `Filter by ${name}` });
+}
 
-  test("ctrl-Enter on a focused row toggles it without filtering", () => {
-    const props = renderSidebar();
-    fireEvent.keyDown(row("acme/web"), { key: "Enter", ctrlKey: true });
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "true");
-    expect(props.onRepo).not.toHaveBeenCalled();
-  });
+function box(name: string) {
+  return screen.getByRole("checkbox", { name: `Select ${name}` });
+}
 
-  test("ctrl-Space on a focused row toggles it", () => {
-    renderSidebar();
-    fireEvent.keyDown(row("acme/web"), { key: " ", ctrlKey: true });
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "true");
-  });
+function selectedRepos() {
+  return ["acme/web", "other/docs", "acme/api"].filter(
+    (n) => row(n).getAttribute("aria-pressed") === "true"
+  );
+}
 
-  test("modified Enter toggles alongside a kept selection", () => {
-    renderSidebar();
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.click(row("other/docs"), { ctrlKey: true });
-    fireEvent.keyDown(row("acme/api"), { key: "Enter", metaKey: true });
-    expect(row("acme/api")).toHaveAttribute("aria-pressed", "true");
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "true");
-    expect(row("other/docs")).toHaveAttribute("aria-pressed", "true");
-    fireEvent.keyDown(row("acme/api"), { key: "Enter", metaKey: true });
-    expect(row("acme/api")).toHaveAttribute("aria-pressed", "false");
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "true");
-  });
-
-  test("modified keys off the row button never toggle it", () => {
-    renderSidebar();
-    fireEvent.keyDown(row("acme/web").parentElement as HTMLElement, {
-      key: "Enter",
-      metaKey: true,
-    });
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "false");
-  });
-
-  test("shift-click extends a range from the anchor in display order", () => {
-    renderSidebar();
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.click(row("acme/api"), { shiftKey: true });
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "true");
-    expect(row("other/docs")).toHaveAttribute("aria-pressed", "true");
-    expect(row("acme/api")).toHaveAttribute("aria-pressed", "true");
-  });
-
-  test("plain click clears the selection and filters as today", () => {
-    const props = renderSidebar();
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
+describe("FilterSidebar selection", () => {
+  test("plain click selects only that repository", () => {
+    const onRepos = vi.fn();
+    render(<Harness onRepos={onRepos} />);
+    fireEvent.click(row("acme/web"));
+    expect(onRepos).toHaveBeenLastCalledWith(["acme--web"]);
     fireEvent.click(row("other/docs"));
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "false");
-    expect(props.onRepo).toHaveBeenCalledWith("other--docs");
+    expect(onRepos).toHaveBeenLastCalledWith(["other--docs"]);
+    expect(selectedRepos()).toEqual(["other/docs"]);
   });
 
-  test("escape clears the selection without filtering", () => {
-    const props = renderSidebar();
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.keyDown(row("acme/web"), { key: "Escape" });
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "false");
-    expect(props.onRepo).not.toHaveBeenCalled();
+  test("plain click on a selected row replaces a multi-selection", () => {
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    fireEvent.click(row("other/docs"));
+    expect(selectedRepos()).toEqual(["other/docs"]);
   });
 
-  test("clicking empty sidebar space clears the selection without filtering", () => {
-    const props = renderSidebar();
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.click(screen.getByLabelText("Repository filters"));
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "false");
-    expect(props.onRepo).not.toHaveBeenCalled();
+  test("plain click on the only selected row changes nothing", () => {
+    const onRepos = vi.fn();
+    render(<Harness initialRepos={["acme--web"]} onRepos={onRepos} />);
+    fireEvent.click(row("acme/web"));
+    expect(onRepos).not.toHaveBeenCalled();
   });
 
-  test("shift-arrow extends a range from the anchor", () => {
-    renderSidebar();
+  test("the row checkbox adds and removes without touching the rest", () => {
+    render(<Harness />);
+    fireEvent.click(box("acme/web"));
+    fireEvent.click(box("other/docs"));
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs"]);
+    expect(box("acme/web")).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(box("acme/web"));
+    expect(selectedRepos()).toEqual(["other/docs"]);
+  });
+
+  test("Ctrl+click and Cmd+click toggle rows", () => {
+    render(<Harness />);
     fireEvent.click(row("acme/web"), { ctrlKey: true });
+    fireEvent.click(row("other/docs"), { metaKey: true });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs"]);
+    fireEvent.click(row("acme/web"), { metaKey: true });
+    expect(selectedRepos()).toEqual(["other/docs"]);
+  });
+
+  test("macOS Ctrl+click toggles instead of opening a menu", () => {
+    render(<Harness onSnooze={vi.fn()} />);
+    fireEvent.click(row("acme/web"));
+    // macOS sends Ctrl+click as a primary-button context-menu event.
+    fireEvent.contextMenu(row("other/docs"), { ctrlKey: true, button: 0 });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs"]);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    // A trailing click with Ctrl held must not undo the toggle.
+    fireEvent.click(row("other/docs"), { ctrlKey: true });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs"]);
+  });
+
+  test("Shift+click selects a range in display order and can shrink it", () => {
+    render(<Harness />);
+    fireEvent.click(row("acme/web"));
+    // Display order is regular rows, then snoozed rows.
+    fireEvent.click(row("acme/api"), { shiftKey: true });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs", "acme/api"]);
+    fireEvent.click(row("other/docs"), { shiftKey: true });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs"]);
+  });
+
+  test("Shift+click on a checkbox extends the range too", () => {
+    render(<Harness />);
+    fireEvent.click(box("acme/web"));
+    fireEvent.click(box("acme/api"), { shiftKey: true });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs", "acme/api"]);
+  });
+
+  test("Shift+click after a filter set elsewhere ranges from that repository", () => {
+    render(<Harness initialRepos={["acme--web"]} />);
+    fireEvent.click(row("acme/api"), { shiftKey: true });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs", "acme/api"]);
+  });
+
+  test("Enter selects only, Space and Ctrl+Enter toggle", () => {
+    render(<Harness initialRepos={["acme--api"]} />);
+    fireEvent.keyDown(row("acme/web"), { key: "Enter" });
+    expect(selectedRepos()).toEqual(["acme/web"]);
+    fireEvent.keyDown(row("other/docs"), { key: " " });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs"]);
+    fireEvent.keyDown(row("acme/web"), { key: "Enter", ctrlKey: true });
+    expect(selectedRepos()).toEqual(["other/docs"]);
+  });
+
+  test("arrow keys move focus and Shift+Arrow extends the range", () => {
+    render(<Harness />);
+    fireEvent.click(row("acme/web"));
     row("acme/web").focus();
+    fireEvent.keyDown(row("acme/web"), { key: "ArrowDown" });
+    expect(row("other/docs")).toHaveFocus();
+    expect(selectedRepos()).toEqual(["acme/web"]);
+    fireEvent.keyDown(row("other/docs"), { key: "ArrowDown", shiftKey: true });
+    expect(row("acme/api")).toHaveFocus();
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs", "acme/api"]);
+  });
+
+  test("arrow keys stay inside the sidebar", () => {
+    const onOuterKeyDown = vi.fn();
+    render(
+      <div onKeyDown={onOuterKeyDown}>
+        <Harness />
+      </div>
+    );
+    fireEvent.keyDown(row("acme/web"), { key: "ArrowDown" });
     fireEvent.keyDown(row("acme/web"), { key: "ArrowDown", shiftKey: true });
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "true");
-    expect(row("other/docs")).toHaveAttribute("aria-pressed", "true");
+    expect(onOuterKeyDown).not.toHaveBeenCalled();
+    fireEvent.keyDown(row("acme/web"), { key: "j" });
+    expect(onOuterKeyDown).toHaveBeenCalledTimes(1);
+  });
+
+  test("All repositories and Clear both reset to everything", () => {
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Clear repository selection" }));
+    expect(selectedRepos()).toEqual([]);
+    expect(screen.getByRole("button", { name: "Show all repositories" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    fireEvent.click(row("acme/web"));
+    fireEvent.click(screen.getByRole("button", { name: "Show all repositories" }));
+    expect(selectedRepos()).toEqual([]);
+  });
+
+  test("the selection count is announced as it changes", () => {
+    render(<Harness />);
+    const live = screen
+      .getAllByRole("status")
+      .find((s) => s.closest('section[aria-label="Repository filters"]'))!;
+    expect(live).toBeEmptyDOMElement();
+    fireEvent.click(row("acme/web"));
+    expect(live).toHaveTextContent("1 selected repository");
+    fireEvent.click(box("other/docs"));
+    expect(live).toHaveTextContent("2 selected repositories");
+  });
+
+  test("type filters use the same gestures", () => {
+    const onTypes = vi.fn();
+    render(<Harness onTypes={onTypes} />);
+    fireEvent.click(row("Pull requests"));
+    expect(onTypes).toHaveBeenLastCalledWith(["pr"]);
+    fireEvent.click(row("Release"), { metaKey: true });
+    expect(onTypes).toHaveBeenLastCalledWith(["pr", "release"]);
+    fireEvent.click(row("Mention"));
+    expect(onTypes).toHaveBeenLastCalledWith(["mention"]);
+    fireEvent.click(row("Release"), { shiftKey: true });
+    expect(onTypes).toHaveBeenLastCalledWith(["mention", "release"]);
+    fireEvent.click(box("Pull requests"));
+    expect(onTypes).toHaveBeenLastCalledWith(["pr", "mention", "release"]);
+    fireEvent.click(screen.getByRole("button", { name: "Show all" }));
+    expect(onTypes).toHaveBeenLastCalledWith([]);
+  });
+
+  test("type and repository selections are independent", () => {
+    render(<Harness />);
+    fireEvent.click(row("acme/web"));
+    fireEvent.click(row("Mention"));
+    expect(selectedRepos()).toEqual(["acme/web"]);
+    expect(row("Mention")).toHaveAttribute("aria-pressed", "true");
   });
 });
 
-describe("FilterSidebar bulk menu", () => {
-  function renderBulkSidebar(overrides = {}) {
+describe("FilterSidebar group actions", () => {
+  function renderGroup(overrides: Partial<React.ComponentProps<typeof Harness>> = {}) {
     const props = {
-      types: typeFacets,
-      activeType: "all",
-      repos: repoFacets,
-      activeRepo: "all",
-      onType: vi.fn(),
-      onRepo: vi.fn(),
       onSnooze: vi.fn(),
       onRhythm: vi.fn(),
       onBulkSnooze: vi.fn(),
@@ -329,37 +438,117 @@ describe("FilterSidebar bulk menu", () => {
       onBulkDone: vi.fn(),
       onBulkRead: vi.fn(),
       onBulkCopied: vi.fn(),
-      ...overrides,
     };
-    render(<FilterSidebar {...props} />);
+    render(<Harness {...props} {...overrides} />);
     return props;
   }
 
-  function row(name: string) {
-    return screen.getByRole("button", { name: `Filter by ${name}` });
+  function selectTwo() {
+    fireEvent.click(row("acme/web"));
+    fireEvent.click(row("other/docs"), { metaKey: true });
   }
 
-  function selectTwo() {
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.click(row("other/docs"), { ctrlKey: true });
-  }
+  test("the selection bar offers actions once two repositories are selected", () => {
+    renderGroup();
+    fireEvent.click(row("acme/web"));
+    expect(screen.queryByRole("button", { name: /^Actions for \d+ repositories$/ })).toBeNull();
+    fireEvent.click(row("other/docs"), { metaKey: true });
+    const bar = screen.getAllByRole("button", { name: "Actions for 2 repositories" })[0]!;
+    expect(bar).toHaveTextContent("Actions");
+    fireEvent.click(bar);
+    expect(screen.getByRole("menu", { name: "Actions for 2 repositories" })).toBeInTheDocument();
+  });
 
   test("right-click on a selected row opens one menu for the whole selection", () => {
-    renderBulkSidebar();
+    renderGroup();
     selectTwo();
     fireEvent.contextMenu(row("acme/web"));
     expect(screen.getByRole("menu", { name: "Actions for 2 repositories" })).toBeInTheDocument();
   });
 
+  test("right-click on an unselected row targets that row and keeps the selection", () => {
+    const props = renderGroup();
+    selectTwo();
+    fireEvent.contextMenu(row("acme/api"));
+    expect(screen.getByRole("menu", { name: "Actions for acme/api" })).toBeInTheDocument();
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs"]);
+    expect(props.onBulkSnooze).not.toHaveBeenCalled();
+  });
+
+  test("a single selected repository keeps the single-row menu", () => {
+    renderGroup();
+    fireEvent.click(row("acme/web"));
+    fireEvent.contextMenu(row("acme/web"));
+    expect(screen.getByRole("menu", { name: "Actions for acme/web" })).toBeInTheDocument();
+  });
+
   test("choosing a snooze preset fans out to every selected repository", () => {
-    const props = renderBulkSidebar();
+    const props = renderGroup();
     selectTwo();
     fireEvent.contextMenu(row("acme/web"));
     fireEvent.click(screen.getByRole("menuitem", { name: /^In 1 hour/ }));
     expect(props.onBulkSnooze).toHaveBeenCalledTimes(1);
-    const [ids, at] = props.onBulkSnooze.mock.calls[0];
-    expect([...ids].sort()).toEqual(["acme--web", "other--docs"]);
+    const [ids, at] = props.onBulkSnooze.mock.calls[0]!;
+    expect(ids).toEqual(["acme--web", "other--docs"]);
     expect(typeof at).toBe("number");
+  });
+
+  test("a pruned repository left in the filter is never an action target", () => {
+    const props = renderGroup({ initialRepos: ["acme--web", "other--docs", "acme--old"] });
+    // The filter still holds it, so the bar counts it and Clear can drop it.
+    expect(screen.getAllByRole("status")[1]).toHaveTextContent("3 selected");
+    fireEvent.contextMenu(row("acme/web"));
+    expect(screen.getByRole("menu", { name: "Actions for 2 repositories" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: /^In 1 hour/ }));
+    expect(props.onBulkSnooze.mock.calls[0]![0]).toEqual(["acme--web", "other--docs"]);
+  });
+
+  test("rhythm, done, and read entries fan out to the whole selection", () => {
+    const props = renderGroup();
+    selectTwo();
+    fireEvent.contextMenu(row("acme/web"));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Weekly" }));
+    expect(props.onBulkRhythm.mock.calls[0]).toEqual([["acme--web", "other--docs"], "weekly"]);
+
+    fireEvent.contextMenu(row("acme/web"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Mark all as done (5)" }));
+    expect(props.onBulkDone.mock.calls[0]).toEqual([["acme--web", "other--docs"]]);
+
+    fireEvent.contextMenu(row("acme/web"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Mark all as read (5)" }));
+    expect(props.onBulkRead.mock.calls[0]).toEqual([["acme--web", "other--docs"]]);
+  });
+
+  test("group actions cover selections hidden by a collapsed section", () => {
+    const props = renderGroup();
+    selectTwo();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse repository filters" }));
+    expect(screen.queryByRole("button", { name: "Filter by acme/web" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Actions for 2 repositories" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^In 1 hour/ }));
+    expect(props.onBulkSnooze.mock.calls[0]![0]).toEqual(["acme--web", "other--docs"]);
+  });
+
+  test("Escape on a selected row's actions button keeps focus on the row", () => {
+    renderGroup();
+    selectTwo();
+    const trigger = within(rowShell("acme/web")).getByRole("button", {
+      name: "Actions for 2 repositories",
+    });
+    act(() => trigger.focus());
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    expect(selectedRepos()).toEqual([]);
+    // The group trigger is gone; focus stayed in the sidebar on the row.
+    expect(row("acme/web")).toHaveFocus();
+  });
+
+  test("Escape on the row button itself leaves focus there", () => {
+    renderGroup();
+    selectTwo();
+    act(() => row("other/docs").focus());
+    fireEvent.keyDown(row("other/docs"), { key: "Escape" });
+    expect(selectedRepos()).toEqual([]);
+    expect(row("other/docs")).toHaveFocus();
   });
 
   test("disagreeing rhythms show as mixed", () => {
@@ -367,68 +556,36 @@ describe("FilterSidebar bulk menu", () => {
       { id: "acme--web", fullName: "acme/web", main: 3, quiet: 0, isSnoozed: false, rhythm: "immediate" },
       { id: "other--docs", fullName: "other/docs", main: 2, quiet: 0, isSnoozed: false, rhythm: "weekly" },
     ];
-    renderBulkSidebar({ repos });
+    renderGroup({ repos });
     selectTwo();
     fireEvent.contextMenu(row("acme/web"));
     expect(screen.getByText("Mixed")).toBeInTheDocument();
   });
 
-  test("all-snoozed selections name the snoozed state, mixed names mixed", () => {
+  test("partially known rhythm keeps the known choice enabled", () => {
     const repos = [
-      { id: "acme--web", fullName: "acme/web", main: 3, quiet: 0, isSnoozed: true },
-      { id: "acme--api", fullName: "acme/api", main: 0, quiet: 4, isSnoozed: true },
+      { id: "acme--web", fullName: "acme/web", main: 3, quiet: 0, isSnoozed: false, rhythm: "immediate" },
+      { id: "other--docs", fullName: "other/docs", main: 2, quiet: 0, isSnoozed: false },
     ];
-    renderBulkSidebar({ repos });
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.contextMenu(row("acme/web"));
-    expect(
-      screen.getByRole("menu", { name: "Actions for 1 repository" })
-    ).toBeInTheDocument();
-    expect(screen.getByText("Snoozed")).toBeInTheDocument();
-  });
-
-  test("right-click on an unselected row clears the selection and targets one repo", () => {
-    const props = renderBulkSidebar();
-    selectTwo();
-    fireEvent.contextMenu(row("acme/api"));
-    expect(
-      screen.getByRole("menu", { name: "Actions for acme/api" })
-    ).toBeInTheDocument();
-    expect(props.onBulkSnooze).not.toHaveBeenCalled();
-  });
-
-  test("trigger button opens the combined menu", () => {
-    renderBulkSidebar();
-    selectTwo();
-    const triggers = screen.getAllByRole("button", { name: "Actions for 2 repositories" });
-    expect(triggers).toHaveLength(2);
-    fireEvent.click(triggers[0]!);
-    expect(screen.getByRole("menu", { name: "Actions for 2 repositories" })).toBeInTheDocument();
-  });
-
-  test("rhythm, done, and read entries fan out to the whole selection", () => {
-    const props = renderBulkSidebar();
+    renderGroup({ repos });
     selectTwo();
     fireEvent.contextMenu(row("acme/web"));
-    fireEvent.click(screen.getByRole("menuitemradio", { name: "Weekly" }));
-    expect(props.onBulkRhythm).toHaveBeenCalledTimes(1);
-    expect(props.onBulkRhythm.mock.calls[0]).toEqual([["acme--web", "other--docs"], "weekly"]);
-
-    fireEvent.contextMenu(row("acme/web"));
-    const reopened = screen.getByRole("menu", { name: "Actions for 2 repositories" });
-    expect(reopened).toBeInTheDocument();
-    fireEvent.click(within(reopened).getByRole("menuitem", { name: "Mark all as done (5)" }));
-    expect(props.onBulkDone).toHaveBeenCalledTimes(1);
-    expect(props.onBulkDone.mock.calls[0]).toEqual([["acme--web", "other--docs"]]);
-
-    fireEvent.contextMenu(row("acme/web"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Mark all as read (5)" }));
-    expect(props.onBulkRead).toHaveBeenCalledTimes(1);
-    expect(props.onBulkRead.mock.calls[0]).toEqual([["acme--web", "other--docs"]]);
+    const menu = screen.getByRole("menu", { name: "Actions for 2 repositories" });
+    expect(within(menu).getByRole("menuitemradio", { name: "Immediate" })).toBeEnabled();
+    expect(within(menu).queryByText("Mixed")).not.toBeInTheDocument();
   });
 
-  test("copy joins every selected link and open targets the anchor row", async () => {
-    const props = renderBulkSidebar();
+  test("unsnooze appears when any selected repo is snoozed", () => {
+    const props = renderGroup();
+    fireEvent.click(row("acme/web"));
+    fireEvent.click(row("acme/api"), { metaKey: true });
+    fireEvent.contextMenu(row("acme/web"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Unsnooze all" }));
+    expect(props.onBulkSnooze.mock.calls[0]).toEqual([["acme--web", "acme--api"], null]);
+  });
+
+  test("copy joins every selected link and open targets the clicked row", async () => {
+    const props = renderGroup();
     const writeSpy = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(window.navigator, "clipboard", {
       value: { writeText: writeSpy },
@@ -450,103 +607,25 @@ describe("FilterSidebar bulk menu", () => {
       fireEvent.click(screen.getByRole("menuitem", { name: /Open repo/ }));
       expect(openSpy).toHaveBeenCalledWith("https://github.com/other/docs", "_blank", "noopener");
     } finally {
-      vi.unstubAllGlobals();
       openSpy.mockRestore();
     }
   });
 
-  test("unsnooze appears when any selected repo is snoozed", () => {
-    const props = renderBulkSidebar();
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.click(row("acme/api"), { ctrlKey: true });
-    fireEvent.contextMenu(row("acme/web"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Unsnooze all" }));
-    expect(props.onBulkSnooze).toHaveBeenCalledTimes(1);
-    expect(props.onBulkSnooze.mock.calls[0]).toEqual([["acme--web", "acme--api"], null]);
-  });
-
-  test("escape closes the combined menu", () => {
-    renderBulkSidebar();
-    selectTwo();
-    fireEvent.contextMenu(row("acme/web"));
-    expect(screen.getByRole("menu", { name: "Actions for 2 repositories" })).toBeInTheDocument();
-    fireEvent.keyDown(document.documentElement, { key: "Escape" });
-    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-  });
-
-  test("escape on the trigger moves focus to the row before clearing", () => {
-    const props = renderBulkSidebar();
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.contextMenu(row("acme/web"));
-    expect(screen.getByRole("menu", { name: "Actions for 1 repository" })).toBeInTheDocument();
-    fireEvent.keyDown(document.documentElement, { key: "Escape" });
-    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-    const trigger = screen.getByRole("button", { name: "Actions for 1 repository" });
-    trigger.focus();
-    fireEvent.keyDown(trigger, { key: "Escape" });
-    expect(document.activeElement).toBe(row("acme/web"));
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "false");
-    expect(props.onRepo).not.toHaveBeenCalled();
-  });
-
-  test("selection count is announced as it changes", () => {
-    renderBulkSidebar();
-    // Mounted from the start so the first selection is announced reliably.
-    const live = screen.getByRole("status");
-    expect(live).toBeEmptyDOMElement();
-    const r = row("acme/web");
-    fireEvent.click(r, { ctrlKey: true });
-    expect(live).toHaveTextContent("1 repository selected");
-    fireEvent.click(row("other/docs"), { ctrlKey: true });
-    expect(live).toHaveTextContent("2 repositories selected");
-    fireEvent.click(row("other/docs"), { ctrlKey: true });
-    expect(live).toHaveTextContent("1 repository selected");
-  });
-
-  test("menu keystrokes never reach the row selection", () => {
-    renderBulkSidebar();
+  test("menu keystrokes never reshape the selection, Escape keeps it", () => {
+    renderGroup();
     selectTwo();
     fireEvent.contextMenu(row("acme/web"));
     const menu = screen.getByRole("menu", { name: "Actions for 2 repositories" });
     const done = within(menu).getByRole("menuitem", { name: "Mark all as done (5)" });
     done.focus();
-    // Shift+Arrow on the open menu must not reshape the row selection.
     fireEvent.keyDown(done, { key: "ArrowDown", shiftKey: true });
-    expect(screen.getByRole("status")).toHaveTextContent("2 repositories selected");
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "true");
-    expect(row("other/docs")).toHaveAttribute("aria-pressed", "true");
-    // Escape closes the menu but keeps the selection behind it.
     fireEvent.keyDown(done, { key: "Escape" });
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("2 repositories selected");
-  });
-
-  test("single-repo updates disable bulk snooze and rhythm entries", () => {
-    renderBulkSidebar({ snoozeDisabled: true });
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.click(row("other/docs"), { ctrlKey: true });
-    fireEvent.contextMenu(row("acme/web"));
-    const menu = screen.getByRole("menu", { name: "Actions for 2 repositories" });
-    expect(within(menu).getByRole("menuitem", { name: /^In 1 hour/ })).toBeDisabled();
-    expect(within(menu).getByRole("menuitemradio", { name: "Weekly" })).toBeDisabled();
-  });
-
-  test("partially known rhythm keeps the known choice enabled", () => {
-    const repos = [
-      { id: "acme--web", fullName: "acme/web", main: 3, quiet: 0, isSnoozed: false, rhythm: "immediate" },
-      { id: "other--docs", fullName: "other/docs", main: 2, quiet: 0, isSnoozed: false },
-    ];
-    renderBulkSidebar({ repos });
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.click(row("other/docs"), { ctrlKey: true });
-    fireEvent.contextMenu(row("acme/web"));
-    const menu = screen.getByRole("menu", { name: "Actions for 2 repositories" });
-    expect(within(menu).getByRole("menuitemradio", { name: "Immediate" })).toBeEnabled();
-    expect(within(menu).queryByText("Mixed")).not.toBeInTheDocument();
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs"]);
   });
 
   test("arrow keys move focus between combined entries", () => {
-    renderBulkSidebar();
+    renderGroup();
     selectTwo();
     fireEvent.contextMenu(row("acme/web"));
     const menu = screen.getByRole("menu", { name: "Actions for 2 repositories" });
@@ -559,115 +638,35 @@ describe("FilterSidebar bulk menu", () => {
     expect(done).toHaveFocus();
   });
 
-  test("clicking outside closes the combined menu", () => {
-    renderBulkSidebar();
+  test("clicking outside or scrolling closes the combined menu", () => {
+    renderGroup();
     selectTwo();
     fireEvent.contextMenu(row("acme/web"));
-    expect(screen.getByRole("menu", { name: "Actions for 2 repositories" })).toBeInTheDocument();
     fireEvent.mouseDown(document.body);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-  });
-
-  test("scrolling closes the combined menu", () => {
-    renderBulkSidebar();
-    selectTwo();
     fireEvent.contextMenu(row("acme/web"));
+    fireEvent.scroll(screen.getByRole("menu", { name: "Actions for 2 repositories" }));
     expect(screen.getByRole("menu", { name: "Actions for 2 repositories" })).toBeInTheDocument();
     fireEvent.scroll(window);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
-  test("scrolling inside the combined menu keeps it open", () => {
-    renderBulkSidebar();
+  test("single-repo updates disable bulk snooze and rhythm entries", () => {
+    renderGroup({ snoozeDisabled: true });
     selectTwo();
     fireEvent.contextMenu(row("acme/web"));
     const menu = screen.getByRole("menu", { name: "Actions for 2 repositories" });
-    fireEvent.scroll(menu);
-    expect(screen.getByRole("menu", { name: "Actions for 2 repositories" })).toBeInTheDocument();
-  });
-
-  test("ctrl-shift-click extends the range without moving the anchor", () => {
-    renderBulkSidebar();
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    // Display order is regular rows then snoozed rows, so a range from the
-    // anchor to the snoozed row spans all three; a plain toggle would not.
-    fireEvent.click(row("acme/api"), { ctrlKey: true, shiftKey: true });
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "true");
-    expect(row("other/docs")).toHaveAttribute("aria-pressed", "true");
-    expect(row("acme/api")).toHaveAttribute("aria-pressed", "true");
-  });
-
-  test("hidden rows keep their selection across collapse and search", () => {
-    renderBulkSidebar();
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.click(screen.getByRole("button", { name: "Collapse repository filters" }));
-    expect(screen.queryByRole("button", { name: "Filter by acme/web" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Expand repository filters" }));
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "true");
-  });
-
-  test("bulk actions include selections hidden by the search box", () => {
-    const props = renderBulkSidebar();
-    fireEvent.click(row("acme/web"), { ctrlKey: true });
-    fireEvent.click(row("other/docs"), { ctrlKey: true });
-    fireEvent.change(screen.getByRole("searchbox", { name: "Filter repositories" }), {
-      target: { value: "web" },
-    });
-    expect(screen.queryByRole("button", { name: "Filter by other/docs" })).not.toBeInTheDocument();
-    fireEvent.contextMenu(row("acme/web"));
-    fireEvent.click(screen.getByRole("menuitem", { name: /^In 1 hour/ }));
-    expect(props.onBulkSnooze).toHaveBeenCalledTimes(1);
-    expect(props.onBulkSnooze.mock.calls[0][0]).toEqual(["acme--web", "other--docs"]);
-  });
-
-  test("escape on the trigger after menu close clears the selection", () => {
-    const props = renderBulkSidebar();
-    selectTwo();
-    fireEvent.contextMenu(row("acme/web"));
-    fireEvent.keyDown(document.documentElement, { key: "Escape" });
-    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-    const trigger = screen.getAllByRole("button", { name: "Actions for 2 repositories" })[0]!;
-    (document.activeElement as HTMLElement | null)?.blur?.();
-    trigger.focus();
-    fireEvent.keyDown(trigger, { key: "Escape" });
-    expect(row("acme/web")).toHaveAttribute("aria-pressed", "false");
-    expect(props.onRepo).not.toHaveBeenCalled();
+    expect(within(menu).getByRole("menuitem", { name: /^In 1 hour/ })).toBeDisabled();
+    expect(within(menu).getByRole("menuitemradio", { name: "Weekly" })).toBeDisabled();
   });
 
   test("busy targets disable bulk triage entries", () => {
-    renderBulkSidebar({ busyRepoIds: new Set(["acme--web"]) });
+    renderGroup({ busyRepoIds: new Set(["acme--web"]) });
     selectTwo();
     fireEvent.contextMenu(row("other/docs"));
     const menu = screen.getByRole("menu", { name: "Actions for 2 repositories" });
     expect(within(menu).getByRole("menuitem", { name: "Mark all as done (5)" })).toBeDisabled();
     expect(within(menu).getByRole("menuitem", { name: "Mark all as read (5)" })).toBeDisabled();
-  });
-
-  test("shift-arrow does not reach outer key handlers", () => {
-    const onOuterKeyDown = vi.fn();
-    render(
-      <div onKeyDown={onOuterKeyDown}>
-        <FilterSidebar
-          types={typeFacets}
-          activeType="all"
-          repos={repoFacets}
-          activeRepo="all"
-          onType={vi.fn()}
-          onRepo={vi.fn()}
-          onBulkSnooze={vi.fn()}
-          onBulkRhythm={vi.fn()}
-          onBulkDone={vi.fn()}
-          onBulkRead={vi.fn()}
-        />
-      </div>
-    );
-    const target = screen.getByRole("button", { name: "Filter by acme/web" });
-    fireEvent.click(target, { ctrlKey: true });
-    target.focus();
-    fireEvent.keyDown(target, { key: "ArrowDown", shiftKey: true });
-    expect(onOuterKeyDown).not.toHaveBeenCalled();
-    fireEvent.keyDown(target, { key: "ArrowDown" });
-    expect(onOuterKeyDown).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -906,5 +905,521 @@ describe("CommandPalette repository filtering", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Types/ }));
     expect(input.value).toBe("type:");
     expect(await screen.findByRole("option", { name: /^Release/ })).toBeInTheDocument();
+  });
+});
+
+function rowShell(name: string) {
+  return row(name).parentElement as HTMLElement;
+}
+
+describe("FilterSidebar previews, undo, and list keys", () => {
+  test("holding Shift over a row previews the range it would select", () => {
+    render(<Harness initialRepos={["acme--web"]} />);
+    fireEvent.mouseEnter(row("acme/api"), { shiftKey: true });
+    expect(rowShell("other/docs")).toHaveAttribute("data-preview", "add");
+    expect(rowShell("acme/api")).toHaveAttribute("data-preview", "add");
+    expect(rowShell("acme/web")).not.toHaveAttribute("data-preview");
+    expect(screen.getByText("→ 3")).toBeInTheDocument();
+    // Nothing changes until the click.
+    expect(selectedRepos()).toEqual(["acme/web"]);
+  });
+
+  test("the preview follows the modifier keys and the pointer", () => {
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    fireEvent.mouseEnter(row("other/docs"));
+    expect(rowShell("other/docs")).not.toHaveAttribute("data-preview");
+    fireEvent.keyDown(window, { key: "Meta", metaKey: true });
+    expect(rowShell("other/docs")).toHaveAttribute("data-preview", "remove");
+    fireEvent.keyUp(window, { key: "Meta", metaKey: false });
+    expect(rowShell("other/docs")).not.toHaveAttribute("data-preview");
+    fireEvent.keyDown(window, { key: "Meta", metaKey: true });
+    fireEvent.mouseLeave(row("other/docs"));
+    expect(rowShell("other/docs")).not.toHaveAttribute("data-preview");
+  });
+
+  test("a plain click that wipes a multi-selection can be undone", () => {
+    render(<Harness initialRepos={["acme--web", "other--docs", "acme--api"]} />);
+    fireEvent.click(row("other/docs"));
+    expect(selectedRepos()).toEqual(["other/docs"]);
+    fireEvent.click(screen.getByRole("button", { name: "Undo: restore 3 repositories" }));
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs", "acme/api"]);
+    expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+  });
+
+  test("Cmd+Z in the sidebar undoes a cleared selection", () => {
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Clear repository selection" }));
+    expect(selectedRepos()).toEqual([]);
+    expect(screen.getByText("Selection cleared")).toBeInTheDocument();
+    fireEvent.keyDown(row("acme/web"), { key: "z", metaKey: true });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs"]);
+  });
+
+  test("dropping a single row offers no undo", () => {
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    fireEvent.click(box("acme/web"));
+    expect(selectedRepos()).toEqual(["other/docs"]);
+    expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+  });
+
+  test("undo expires after ten seconds", () => {
+    vi.useFakeTimers();
+    try {
+      render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+      fireEvent.click(row("acme/api"));
+      expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("the undo countdown pauses while the pointer is on the bar", () => {
+    vi.useFakeTimers();
+    try {
+      render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+      fireEvent.click(row("acme/api"));
+      const undo = screen.getByRole("button", { name: /^Undo/ });
+      act(() => {
+        vi.advanceTimersByTime(4_000);
+      });
+      fireEvent.mouseEnter(undo);
+      act(() => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+      fireEvent.mouseLeave(undo);
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(1_500);
+      });
+      expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("the undo countdown stays paused while Undo keeps focus", () => {
+    vi.useFakeTimers();
+    try {
+      render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+      fireEvent.click(row("acme/api"));
+      const undo = screen.getByRole("button", { name: /^Undo/ });
+      act(() => undo.focus());
+      fireEvent.mouseEnter(undo);
+      fireEvent.mouseLeave(undo);
+      act(() => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("plain hover previews nothing until a modifier is pressed", () => {
+    render(<Harness initialRepos={["acme--web"]} />);
+    fireEvent.mouseEnter(row("acme/api"));
+    expect(document.querySelector("[data-preview]")).toBeNull();
+    fireEvent.keyDown(window, { key: "Shift", shiftKey: true });
+    expect(rowShell("other/docs")).toHaveAttribute("data-preview", "add");
+    fireEvent.mouseLeave(row("acme/api"));
+    expect(document.querySelector("[data-preview]")).toBeNull();
+  });
+
+  test("Escape on a row clears the list, then falls through when empty", () => {
+    const onRepos = vi.fn();
+    render(<Harness initialRepos={["acme--web"]} onRepos={onRepos} />);
+    fireEvent.keyDown(row("acme/web"), { key: "Escape" });
+    expect(onRepos).toHaveBeenLastCalledWith([]);
+    const outer = vi.fn();
+    window.addEventListener("keydown", outer);
+    try {
+      fireEvent.keyDown(row("acme/web"), { key: "Escape" });
+      expect(outer).toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", outer);
+    }
+  });
+
+  test("Cmd+A selects every visible row of that list only", () => {
+    render(<Harness initialTypes={["mention"]} />);
+    fireEvent.keyDown(row("acme/web"), { key: "a", metaKey: true });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs", "acme/api"]);
+    expect(row("Mention")).toHaveAttribute("aria-pressed", "true");
+  });
+
+  test("Home and End jump to the ends of the list", () => {
+    render(<Harness />);
+    row("other/docs").focus();
+    fireEvent.keyDown(row("other/docs"), { key: "End" });
+    expect(row("acme/api")).toHaveFocus();
+    fireEvent.keyDown(row("acme/api"), { key: "Home", shiftKey: true });
+    expect(row("acme/web")).toHaveFocus();
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs", "acme/api"]);
+  });
+
+  test("Shift+Down with nothing selected takes the row it started on", () => {
+    render(<Harness />);
+    row("acme/web").focus();
+    fireEvent.keyDown(row("acme/web"), { key: "ArrowDown", shiftKey: true });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs"]);
+  });
+
+  test("fast Shift+Down repeats build on the update still in flight", () => {
+    // The page applies filters through the router, so the prop can lag.
+    const sent: string[][] = [];
+    function Deferred() {
+      const [repos, setRepos] = React.useState<string[]>([]);
+      const queue = React.useRef<string[] | null>(null);
+      React.useEffect(() => {
+        flush = () => {
+          if (queue.current) setRepos(queue.current);
+        };
+      });
+      return (
+        <FilterSidebar
+          types={selectableTypes}
+          repos={repoFacets}
+          activeType={[]}
+          activeRepo={repos}
+          onTypesChange={() => {}}
+          onReposChange={(next) => {
+            sent.push(next);
+            queue.current = next;
+          }}
+        />
+      );
+    }
+    let flush = () => {};
+    render(<Deferred />);
+    row("acme/web").focus();
+    fireEvent.keyDown(row("acme/web"), { key: "ArrowDown", shiftKey: true });
+    fireEvent.keyDown(row("other/docs"), { key: "ArrowDown", shiftKey: true });
+    expect(sent.at(-1)).toEqual(["acme--web", "other--docs", "acme--api"]);
+    act(() => flush());
+    fireEvent.keyDown(row("acme/api"), { key: "ArrowUp", shiftKey: true });
+    expect(sent.at(-1)).toEqual(["acme--web", "other--docs"]);
+  });
+
+  /** Sidebar whose repo prop only changes when the test delivers a value. */
+  function routed(initial: string[] = []) {
+    const sent: string[][] = [];
+    let deliver: (next: string[]) => void = () => {};
+    function Routed() {
+      const [repos, setRepos] = React.useState<string[]>(initial);
+      deliver = (next) => act(() => setRepos(next));
+      return (
+        <FilterSidebar
+          types={selectableTypes}
+          repos={repoFacets}
+          activeType={[]}
+          activeRepo={repos}
+          onTypesChange={() => {}}
+          onReposChange={(next) => sent.push(next)}
+        />
+      );
+    }
+    render(<Routed />);
+    return { sent, deliver: (next: string[]) => deliver(next) };
+  }
+
+  test("a cleared selection is not revived by the next toggle", () => {
+    const { sent, deliver } = routed();
+    fireEvent.click(row("acme/web"));
+    deliver(["acme--web"]);
+    // "All" (or Clear, Undo, the palette) changes the filter elsewhere.
+    deliver([]);
+    fireEvent.click(box("other/docs"));
+    expect(sent.at(-1)).toEqual(["other--docs"]);
+  });
+
+  test("an intermediate router update keeps the range anchor", () => {
+    const { sent, deliver } = routed();
+    row("acme/web").focus();
+    fireEvent.keyDown(row("acme/web"), { key: "ArrowDown", shiftKey: true });
+    fireEvent.keyDown(row("other/docs"), { key: "ArrowDown", shiftKey: true });
+    deliver(["acme--web", "other--docs"]);
+    deliver(["acme--web", "other--docs", "acme--api"]);
+    fireEvent.keyDown(row("acme/api"), { key: "ArrowUp", shiftKey: true });
+    expect(sent.at(-1)).toEqual(["acme--web", "other--docs"]);
+  });
+
+  test("a gesture between router updates builds on the newest selection", () => {
+    const { sent, deliver } = routed();
+    row("acme/web").focus();
+    fireEvent.keyDown(row("acme/web"), { key: "ArrowDown", shiftKey: true });
+    fireEvent.keyDown(row("other/docs"), { key: "ArrowDown", shiftKey: true });
+    deliver(["acme--web", "other--docs"]);
+    fireEvent.keyDown(row("acme/api"), { key: "ArrowUp", shiftKey: true });
+    expect(sent.at(-1)).toEqual(["acme--web", "other--docs"]);
+  });
+
+  test("Clear from the keyboard hands focus to Undo", () => {
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    const clear = screen.getByRole("button", { name: "Clear repository selection" });
+    act(() => clear.focus());
+    // Enter/Space activation fires a click with detail 0.
+    fireEvent.click(clear, { detail: 0 });
+    expect(screen.getByRole("button", { name: /^Undo/ })).toHaveFocus();
+  });
+
+  test("Clear from the keyboard with nothing to undo focuses All repositories", () => {
+    render(<Harness initialRepos={["acme--web"]} />);
+    const clear = screen.getByRole("button", { name: "Clear repository selection" });
+    act(() => clear.focus());
+    fireEvent.click(clear, { detail: 0 });
+    expect(screen.getByRole("button", { name: "Show all repositories" })).toHaveFocus();
+  });
+
+  test("a pointer Clear leaves focus alone", () => {
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    const search = screen.getByRole("searchbox", { name: "Filter repositories" });
+    act(() => search.focus());
+    fireEvent.click(screen.getByRole("button", { name: "Clear repository selection" }), {
+      detail: 1,
+    });
+    expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+    expect(search).toHaveFocus();
+  });
+
+  test("a keyboard Clear does not take focus back once the user moved on", () => {
+    const { deliver } = routed(["acme--web", "other--docs"]);
+    const clear = screen.getByRole("button", { name: "Clear repository selection" });
+    act(() => clear.focus());
+    fireEvent.click(clear, { detail: 0 });
+    // Tab to the search box before the route shows the cleared selection.
+    const search = screen.getByRole("searchbox", { name: "Filter repositories" });
+    act(() => search.focus());
+    deliver([]);
+    expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+    expect(search).toHaveFocus();
+  });
+
+  test("the undo countdown starts when Undo appears, not at the click", () => {
+    vi.useFakeTimers();
+    try {
+      const { deliver } = routed(["acme--web", "other--docs"]);
+      fireEvent.click(screen.getByRole("button", { name: "Clear repository selection" }), {
+        detail: 1,
+      });
+      // The route is slow: nothing to undo yet, and the clock is not running.
+      act(() => {
+        vi.advanceTimersByTime(12_000);
+      });
+      expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+      deliver([]);
+      expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(9_000);
+      });
+      expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(1_500);
+      });
+      expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("undo restores the selection a click replaced before the route caught up", () => {
+    const { sent, deliver } = routed();
+    fireEvent.click(row("acme/web"));
+    fireEvent.click(row("other/docs"), { metaKey: true });
+    // The filter still shows All; the click replaces the pending two rows.
+    fireEvent.click(row("acme/api"));
+    expect(sent.at(-1)).toEqual(["acme--api"]);
+    deliver(["acme--api"]);
+    fireEvent.click(screen.getByRole("button", { name: "Undo: restore 2 repositories" }));
+    expect(sent.at(-1)).toEqual(["acme--web", "other--docs"]);
+  });
+
+  test("undo is retired once the list moves on, and does not come back", () => {
+    const { deliver } = routed(["acme--web", "acme--api"]);
+    fireEvent.click(row("other/docs"));
+    deliver(["other--docs"]);
+    expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+    // Another entry point (the palette, a thread menu) picks something else,
+    // then lands back on the same row.
+    deliver(["acme--web"]);
+    expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+    deliver(["other--docs"]);
+    expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+  });
+
+  test("the preview and the next click agree after an intermediate router update", () => {
+    const { sent, deliver } = routed();
+    fireEvent.click(row("acme/web"), { metaKey: true });
+    fireEvent.click(row("other/docs"), { metaKey: true });
+    fireEvent.mouseEnter(row("acme/api"), { metaKey: true });
+    // The route shows the first selection while the second is still on its way.
+    deliver(["acme--web"]);
+    expect(screen.getByText("→ 3")).toBeInTheDocument();
+    fireEvent.click(row("acme/api"), { metaKey: true });
+    expect(sent.at(-1)).toEqual(["acme--web", "other--docs", "acme--api"]);
+  });
+
+  test("an outside change drops the range anchor even if the selection comes back", () => {
+    const { sent, deliver } = routed();
+    fireEvent.click(row("acme/web"));
+    deliver(["acme--web"]);
+    fireEvent.click(row("acme/api"), { metaKey: true });
+    deliver(["acme--web", "acme--api"]);
+    // The palette picks docs, then puts the same two back.
+    deliver(["other--docs"]);
+    deliver(["acme--web", "acme--api"]);
+    fireEvent.click(row("acme/web"), { shiftKey: true });
+    expect(sent.at(-1)).toEqual(["acme--web", "acme--api"]);
+  });
+
+  test("a toggle right after Clear builds on the cleared selection", () => {
+    const { sent } = routed(["acme--web"]);
+    fireEvent.click(screen.getByRole("button", { name: "Clear repository selection" }), {
+      detail: 1,
+    });
+    fireEvent.click(row("other/docs"), { metaKey: true });
+    expect(sent).toEqual([[], ["other--docs"]]);
+  });
+
+  test("an undo still waiting for the route is retired by an outside change", () => {
+    const { deliver } = routed(["acme--web", "other--docs", "acme--api"]);
+    fireEvent.click(row("acme/web"));
+    // The palette replaces the selection before the route shows the click,
+    // and later lands on the same row.
+    deliver(["other--docs"]);
+    deliver(["acme--web"]);
+    expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+  });
+
+  test("pressing Clear with the pointer does not take focus", () => {
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    const clear = screen.getByRole("button", { name: "Clear repository selection" });
+    // fireEvent returns false when the default (focusing the button) was prevented.
+    expect(fireEvent.mouseDown(clear)).toBe(false);
+  });
+
+  test("a full pointer click on Clear keeps focus in the search box", async () => {
+    // user-event runs the whole pointer sequence and, like a browser, moves
+    // focus on press unless the press is default-prevented.
+    const user = userEvent.setup();
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    const search = screen.getByRole("searchbox", { name: "Filter repositories" });
+    await user.click(search);
+    expect(search).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "Clear repository selection" }));
+    expect(selectedRepos()).toEqual([]);
+    expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+    expect(search).toHaveFocus();
+  });
+
+  test("Escape clears a selection the route has not shown yet", () => {
+    const { sent } = routed();
+    fireEvent.click(row("acme/web"));
+    expect(sent.at(-1)).toEqual(["acme--web"]);
+    const esc = fireEvent.keyDown(row("acme/web"), { key: "Escape" });
+    expect(esc).toBe(false);
+    expect(sent.at(-1)).toEqual([]);
+  });
+
+  test("a second modifier click on the hovered row sees the first one in its preview", () => {
+    const { sent } = routed();
+    fireEvent.mouseEnter(row("acme/api"), { metaKey: true });
+    expect(rowShell("acme/api")).toHaveAttribute("data-preview", "add");
+    fireEvent.click(row("acme/api"), { metaKey: true });
+    // The route has not rendered the first click; the preview must still flip.
+    expect(rowShell("acme/api")).toHaveAttribute("data-preview", "remove");
+    fireEvent.click(row("acme/api"), { metaKey: true });
+    expect(sent).toEqual([["acme--api"], []]);
+  });
+
+  test("the preview diffs against the pending selection, not the rendered one", () => {
+    routed();
+    fireEvent.click(row("acme/web"));
+    // Held over the row the route has not shown as selected yet.
+    fireEvent.mouseEnter(row("acme/web"), { metaKey: true });
+    expect(rowShell("acme/web")).toHaveAttribute("data-preview", "remove");
+    expect(screen.getByText("→ 0")).toBeInTheDocument();
+  });
+
+  test("Undo after Escape waits for the route to show the clear itself", () => {
+    const { sent, deliver } = routed();
+    fireEvent.click(row("acme/web"));
+    fireEvent.click(row("other/docs"), { metaKey: true });
+    fireEvent.keyDown(row("other/docs"), { key: "Escape" });
+    expect(sent.at(-1)).toEqual([]);
+    // The old [] render is not the clear being shown.
+    expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+    deliver(["acme--web"]);
+    expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+    deliver([]);
+    expect(screen.getByRole("button", { name: "Undo: restore 2 repositories" })).toBeInTheDocument();
+  });
+
+  test("the All row takes the list keys: arrows, Escape, and Cmd+A", () => {
+    render(<Harness initialRepos={["acme--web"]} />);
+    const all = screen.getByRole("button", { name: "Show all repositories" });
+    act(() => all.focus());
+    fireEvent.keyDown(all, { key: "Escape" });
+    expect(selectedRepos()).toEqual([]);
+    expect(all).toHaveFocus();
+    fireEvent.keyDown(all, { key: "a", metaKey: true });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs", "acme/api"]);
+    const down = fireEvent.keyDown(all, { key: "ArrowDown" });
+    expect(down).toBe(false);
+    expect(row("acme/web")).toHaveFocus();
+    act(() => all.focus());
+    fireEvent.keyDown(all, { key: "End" });
+    expect(row("acme/api")).toHaveFocus();
+  });
+
+  test("clicking the shown row in the Quiet view still reports, to leave Quiet", () => {
+    const onRepos = vi.fn();
+    render(<Harness initialRepos={["acme--web"]} onRepos={onRepos} quietActive />);
+    fireEvent.click(row("acme/web"));
+    expect(onRepos).toHaveBeenCalledWith(["acme--web"]);
+    fireEvent.keyDown(row("acme/web"), { key: "Enter" });
+    expect(onRepos).toHaveBeenCalledTimes(2);
+  });
+
+  test("Shift+Down on a row's actions button stays in the sidebar", () => {
+    const outer = vi.fn();
+    render(<Harness onSnooze={vi.fn()} />);
+    const trigger = screen.getByRole("button", { name: "Actions for acme/web" });
+    trigger.focus();
+    window.addEventListener("keydown", outer);
+    try {
+      fireEvent.keyDown(trigger, { key: "ArrowDown", shiftKey: true });
+    } finally {
+      window.removeEventListener("keydown", outer);
+    }
+    expect(outer).not.toHaveBeenCalled();
+    expect(row("other/docs")).toHaveFocus();
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs"]);
+  });
+
+  test("macOS Ctrl+click on the checkbox toggles once", () => {
+    render(<Harness />);
+    fireEvent.contextMenu(box("acme/web"), { ctrlKey: true, button: 0 });
+    fireEvent.click(box("acme/web"), { ctrlKey: true });
+    expect(selectedRepos()).toEqual(["acme/web"]);
+  });
+
+  test("one selected row hints at the add gesture", () => {
+    render(<Harness initialRepos={["acme--web"]} />);
+    expect(screen.getByText("⌘-click to add more")).toBeInTheDocument();
+  });
+
+  test("type filters get their own clear and undo", () => {
+    render(<Harness initialTypes={["mention", "pr"]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Clear type filters" }));
+    fireEvent.click(screen.getByRole("button", { name: "Undo: restore 2 filters" }));
+    expect(row("Mention")).toHaveAttribute("aria-pressed", "true");
   });
 });

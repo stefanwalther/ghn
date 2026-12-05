@@ -304,10 +304,10 @@ test.describe("inbox filter", () => {
       expect(await inboxNotificationIds(page)).toEqual(type.ids);
     }
 
-    // Two types combine: the union of both rows.
+    // Two types combine: click one, tick the other's checkbox.
     await page.getByRole("button", { name: "Show all", exact: true }).click();
     await page.getByRole("button", { name: "Filter by Pull requests" }).click();
-    await page.getByRole("button", { name: "Filter by Merged" }).click();
+    await page.getByRole("checkbox", { name: "Select Merged" }).click();
     await expect(page).toHaveURL(/type=merged/);
     await expect(page).toHaveURL(/type=pull_request/);
   });
@@ -345,7 +345,7 @@ test.describe("inbox filter", () => {
     // Two repos combine: twenty rows instead of ten.
     await page.getByRole("button", { name: "Show all repositories" }).click();
     await page.getByRole("button", { name: "Filter by acme/web" }).click();
-    await page.getByRole("button", { name: "Filter by acme/api" }).click();
+    await page.getByRole("checkbox", { name: "Select acme/api" }).click();
     await expect(page).toHaveURL(/repo=acme--web/);
     await expect(page).toHaveURL(/repo=acme--api/);
     await expect(inboxRows(page)).toHaveCount(20);
