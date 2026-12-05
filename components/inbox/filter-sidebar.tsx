@@ -557,6 +557,7 @@ function AllRow({
   onClick,
   showCheck = true,
   list,
+  keys,
 }: {
   checked: boolean;
   ariaLabel: string;
@@ -567,11 +568,40 @@ function AllRow({
   showCheck?: boolean;
   /** The filter list this row clears; lets Clear hand focus here. */
   list?: ListName;
+  /** The list's keyboard commands; absent for view switches like Quiet. */
+  keys?: ListKeys;
 }) {
   return (
     <button
       type="button"
       data-all-row={list}
+      onKeyDown={
+        list && keys
+          ? (e) => {
+              // Same list commands as the rows below. Enter and Space stay
+              // native button activation.
+              if (e.key === "ArrowDown" || e.key === "Home" || e.key === "End" || e.key === "ArrowUp") {
+                e.preventDefault();
+                // The inbox list owns window-level arrow keys; keep these here.
+                e.stopPropagation();
+                if (e.key !== "ArrowUp") focusSibling(list, "", e.key === "End" ? "last" : "first");
+                return;
+              }
+              if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "a") {
+                e.preventDefault();
+                e.stopPropagation();
+                keys.selectAll();
+                return;
+              }
+              // This row stays mounted, so focus can stay here after Escape.
+              if (e.key === "Escape" && keys.hasSelection()) {
+                e.preventDefault();
+                e.stopPropagation();
+                keys.clear();
+              }
+            }
+          : undefined
+      }
       aria-label={ariaLabel}
       aria-pressed={checked}
       aria-current={checked ? "true" : undefined}
@@ -1377,6 +1407,7 @@ export function FilterSidebar({
               count={allTypesCount}
               onClick={() => typeSelection.replace([])}
               list="types"
+              keys={typeKeys}
             />
             {typeRows.map((t) => (
               <SelectableRow
@@ -1491,6 +1522,7 @@ export function FilterSidebar({
               count={repos.reduce((n, r) => n + r.main, 0)}
               onClick={() => repoSelection.replace([])}
               list="repos"
+              keys={repoKeys}
             />
             {regularRepos.map((r) => (
               <RepoFilterRow

@@ -1328,6 +1328,23 @@ describe("FilterSidebar previews, undo, and list keys", () => {
     expect(sent.at(-1)).toEqual([]);
   });
 
+  test("the All row takes the list keys: arrows, Escape, and Cmd+A", () => {
+    render(<Harness initialRepos={["acme--web"]} />);
+    const all = screen.getByRole("button", { name: "Show all repositories" });
+    act(() => all.focus());
+    fireEvent.keyDown(all, { key: "Escape" });
+    expect(selectedRepos()).toEqual([]);
+    expect(all).toHaveFocus();
+    fireEvent.keyDown(all, { key: "a", metaKey: true });
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs", "acme/api"]);
+    const down = fireEvent.keyDown(all, { key: "ArrowDown" });
+    expect(down).toBe(false);
+    expect(row("acme/web")).toHaveFocus();
+    act(() => all.focus());
+    fireEvent.keyDown(all, { key: "End" });
+    expect(row("acme/api")).toHaveFocus();
+  });
+
   test("clicking the shown row in the Quiet view still reports, to leave Quiet", () => {
     const onRepos = vi.fn();
     render(<Harness initialRepos={["acme--web"]} onRepos={onRepos} quietActive />);
