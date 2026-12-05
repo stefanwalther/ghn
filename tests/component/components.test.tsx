@@ -1032,7 +1032,7 @@ describe("FilterSidebar", () => {
   });
 
   test("selects every type from the show-all entry", () => {
-    const props = renderSidebar();
+    const props = renderSidebar({ activeType: ["pull_request"] });
 
     fireEvent.click(screen.getByRole("button", { name: "Show all" }));
 
@@ -1040,11 +1040,21 @@ describe("FilterSidebar", () => {
   });
 
   test("selects every repository from the show-all entry", () => {
-    const props = renderSidebar();
+    const props = renderSidebar({ activeRepo: ["acme--web"] });
 
     fireEvent.click(screen.getByRole("button", { name: "Show all repositories" }));
 
     expect(props.onReposChange).toHaveBeenCalledWith([]);
+  });
+
+  test("the show-all entry reports nothing when everything is already shown", () => {
+    const props = renderSidebar();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show all" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show all repositories" }));
+
+    expect(props.onTypesChange).not.toHaveBeenCalled();
+    expect(props.onReposChange).not.toHaveBeenCalled();
   });
 
   test("collapses and expands the repositories section", () => {
