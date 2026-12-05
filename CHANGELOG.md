@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/stefanwalther/ghn/compare/ghn-v0.14.1...ghn-v0.15.0) (2026-12-05)
+
+
+### Features
+
+* **contributions:** auto-refresh today's count ([#163](https://github.com/stefanwalther/ghn/issues/163)) ([7343964](https://github.com/stefanwalther/ghn/commit/7343964e72c1c7042ecb90a5005a07ae7a8f055c))
+
 ## [0.14.1](https://github.com/stefanwalther/ghn/compare/ghn-v0.14.0...ghn-v0.14.1) (2026-11-30)
 
 
