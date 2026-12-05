@@ -493,6 +493,16 @@ describe("FilterSidebar group actions", () => {
     expect(typeof at).toBe("number");
   });
 
+  test("a pruned repository left in the filter is never an action target", () => {
+    const props = renderGroup({ initialRepos: ["acme--web", "other--docs", "acme--old"] });
+    // The filter still holds it, so the bar counts it and Clear can drop it.
+    expect(screen.getAllByRole("status")[1]).toHaveTextContent("3 selected");
+    fireEvent.contextMenu(row("acme/web"));
+    expect(screen.getByRole("menu", { name: "Actions for 2 repositories" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: /^In 1 hour/ }));
+    expect(props.onBulkSnooze.mock.calls[0]![0]).toEqual(["acme--web", "other--docs"]);
+  });
+
   test("rhythm, done, and read entries fan out to the whole selection", () => {
     const props = renderGroup();
     selectTwo();

@@ -1264,12 +1264,15 @@ export function FilterSidebar({
     extend: repoSelection.extend,
   };
 
-  // Group actions cover every selected repository, visible or not, in
-  // display order, so the menu always matches the "N selected" bar.
+  // Group actions cover every selected repository the inbox still knows,
+  // visible or not (hidden by search or a collapsed section), in display
+  // order. An id a saved filter kept after sync pruned the repository stays
+  // in the filter so it can be cleared, but is never an action target: it
+  // would make a broken link and a snooze request that fails.
   const visibleIdSet = new Set(repoOrder);
   const memberIds = [
     ...repoOrder.filter((id) => activeRepoSet.has(id)),
-    ...activeRepoList.filter((id) => !visibleIdSet.has(id)),
+    ...activeRepoList.filter((id) => !visibleIdSet.has(id) && repoById.has(id)),
   ];
   // Keyed on the encoded ids: memberIds is a new array every render. JSON
   // keeps each id whole, so the menus target exactly the selected repos.
@@ -1277,14 +1280,11 @@ export function FilterSidebar({
   const sharedMemberIds = React.useMemo(() => JSON.parse(memberKey) as string[], [memberKey]);
   const bulkMembers = React.useMemo(
     () =>
-      sharedMemberIds.map((id) => {
+      sharedMemberIds.flatMap((id) => {
         const facet = repoById.get(id);
-        return {
-          id,
-          fullName: facet?.fullName ?? id,
-          isSnoozed: facet?.isSnoozed ?? false,
-          rhythm: facet?.rhythm,
-        };
+        return facet
+          ? [{ id, fullName: facet.fullName, isSnoozed: facet.isSnoozed, rhythm: facet.rhythm }]
+          : [];
       }),
     [sharedMemberIds, repoById]
   );
