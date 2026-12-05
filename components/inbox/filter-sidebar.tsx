@@ -108,15 +108,22 @@ function CheckGlyph({ checked, preview = null }: { checked: boolean; preview?: R
 
 const UNDO_MS = 10_000;
 
-/** True while the pointer or focus is on a selection bar. */
-function isSelectionBarHeld(): boolean {
-  const active = document.activeElement;
-  if (active?.closest?.("[data-selection-bar]")) return true;
+/** Whether the pointer and the focus are on a selection bar, read from the DOM. */
+function selectionBarHold(): UndoHold {
+  const focus = Boolean(document.activeElement?.closest?.("[data-selection-bar]"));
+  let hover = false;
   try {
-    return document.querySelector("[data-selection-bar]:hover") !== null;
+    hover = document.querySelector("[data-selection-bar]:hover") !== null;
   } catch {
-    return false;
+    hover = false;
   }
+  return { hover, focus };
+}
+
+/** Pointer and focus hold on the selection bar, tracked apart. */
+interface UndoHold {
+  hover: boolean;
+  focus: boolean;
 }
 
 /**
@@ -557,7 +564,7 @@ function SelectionBar({
   /** Freezes the undo countdown line. */
   undoPaused?: boolean;
   /** Reports pointer or focus entering and leaving the bar. */
-  onHoldChange?: (held: boolean) => void;
+  onHoldChange?: (kind: keyof UndoHold, held: boolean) => void;
   onClear: () => void;
   clearLabel: string;
   actions?: React.ReactNode;
@@ -568,11 +575,13 @@ function SelectionBar({
   return (
     <div
       data-selection-bar
-      onMouseEnter={() => onHoldChange?.(true)}
-      onMouseLeave={() => onHoldChange?.(false)}
-      onFocus={() => onHoldChange?.(true)}
+      onMouseEnter={() => onHoldChange?.("hover", true)}
+      onMouseLeave={() => onHoldChange?.("hover", false)}
+      onFocus={() => onHoldChange?.("focus", true)}
       onBlur={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) onHoldChange?.(false);
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          onHoldChange?.("focus", false);
+        }
       }}
       className={cn(
         "flex items-center gap-1 px-1 transition-[min-height] duration-150",
@@ -1023,14 +1032,20 @@ export function FilterSidebar({
   const undoSeq = React.useRef(0);
   // The countdown pauses while the pointer or focus is on the bar, so
   // reaching for Undo never races the timer.
-  const [undoHeld, setUndoHeld] = React.useState(false);
+  // Hover and focus are tracked apart: the countdown resumes only once
+  // both have left the bar.
+  const [undoHold, setUndoHold] = React.useState<UndoHold>({ hover: false, focus: false });
+  const undoHeld = undoHold.hover || undoHold.focus;
+  const holdUndo = React.useCallback((kind: keyof UndoHold, held: boolean) => {
+    setUndoHold((prev) => (prev[kind] === held ? prev : { ...prev, [kind]: held }));
+  }, []);
   usePausableExpiry(undo, UNDO_MS, undoHeld, () => setUndo(null));
   // Re-read the hold for each new undo: the button that was focused may
   // have unmounted (Clear, Undo itself) without ever firing blur.
   const undoId = undo?.id;
   React.useEffect(() => {
     if (undoId === undefined) return;
-    setUndoHeld(isSelectionBarHeld());
+    setUndoHold(selectionBarHold());
   }, [undoId]);
 
   function committer(list: ListName, current: string[], onChange: (next: string[]) => void) {
@@ -1213,7 +1228,7 @@ export function FilterSidebar({
           undoId={typeUndo?.id}
           onUndo={() => typeUndo && restore(typeUndo)}
           undoPaused={undoHeld}
-          onHoldChange={setUndoHeld}
+          onHoldChange={holdUndo}
           onClear={() => commitTypes([])}
           clearLabel="Clear type filters"
         />
@@ -1264,7 +1279,7 @@ export function FilterSidebar({
           undoId={repoUndo?.id}
           onUndo={() => repoUndo && restore(repoUndo)}
           undoPaused={undoHeld}
-          onHoldChange={setUndoHeld}
+          onHoldChange={holdUndo}
           onClear={() => commitRepos([])}
           clearLabel="Clear repository selection"
           actions={

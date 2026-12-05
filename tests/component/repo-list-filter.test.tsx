@@ -972,6 +972,24 @@ describe("FilterSidebar previews, undo, and list keys", () => {
     }
   });
 
+  test("the undo countdown stays paused while Undo keeps focus", () => {
+    vi.useFakeTimers();
+    try {
+      render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+      fireEvent.click(row("acme/api"));
+      const undo = screen.getByRole("button", { name: /^Undo/ });
+      act(() => undo.focus());
+      fireEvent.mouseEnter(undo);
+      fireEvent.mouseLeave(undo);
+      act(() => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("plain hover previews nothing until a modifier is pressed", () => {
     render(<Harness initialRepos={["acme--web"]} />);
     fireEvent.mouseEnter(row("acme/api"));
