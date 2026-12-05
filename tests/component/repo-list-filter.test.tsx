@@ -1076,11 +1076,11 @@ describe("FilterSidebar previews, undo, and list keys", () => {
   });
 
   /** Sidebar whose repo prop only changes when the test delivers a value. */
-  function routed() {
+  function routed(initial: string[] = []) {
     const sent: string[][] = [];
     let deliver: (next: string[]) => void = () => {};
     function Routed() {
-      const [repos, setRepos] = React.useState<string[]>([]);
+      const [repos, setRepos] = React.useState<string[]>(initial);
       deliver = (next) => act(() => setRepos(next));
       return (
         <FilterSidebar
@@ -1151,6 +1151,58 @@ describe("FilterSidebar previews, undo, and list keys", () => {
       detail: 1,
     });
     expect(screen.getByRole("button", { name: /^Undo/ })).not.toHaveFocus();
+  });
+
+  test("the undo countdown starts when Undo appears, not at the click", () => {
+    vi.useFakeTimers();
+    try {
+      const { deliver } = routed(["acme--web", "other--docs"]);
+      fireEvent.click(screen.getByRole("button", { name: "Clear repository selection" }), {
+        detail: 1,
+      });
+      // The route is slow: nothing to undo yet, and the clock is not running.
+      act(() => {
+        vi.advanceTimersByTime(12_000);
+      });
+      expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+      deliver([]);
+      expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(9_000);
+      });
+      expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(1_500);
+      });
+      expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("undo restores the selection a click replaced before the route caught up", () => {
+    const { sent, deliver } = routed();
+    fireEvent.click(row("acme/web"));
+    fireEvent.click(row("other/docs"), { metaKey: true });
+    // The filter still shows All; the click replaces the pending two rows.
+    fireEvent.click(row("acme/api"));
+    expect(sent.at(-1)).toEqual(["acme--api"]);
+    deliver(["acme--api"]);
+    fireEvent.click(screen.getByRole("button", { name: "Undo: restore 2 repositories" }));
+    expect(sent.at(-1)).toEqual(["acme--web", "other--docs"]);
+  });
+
+  test("undo is retired once the list moves on, and does not come back", () => {
+    const { deliver } = routed(["acme--web", "acme--api"]);
+    fireEvent.click(row("other/docs"));
+    deliver(["other--docs"]);
+    expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+    // Another entry point (the palette, a thread menu) picks something else,
+    // then lands back on the same row.
+    deliver(["acme--web"]);
+    expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+    deliver(["other--docs"]);
+    expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
   });
 
   test("clicking the shown row in the Quiet view still reports, to leave Quiet", () => {

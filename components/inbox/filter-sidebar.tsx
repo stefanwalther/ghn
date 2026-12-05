@@ -195,7 +195,8 @@ const useIsoLayoutEffect = typeof window !== "undefined" ? React.useLayoutEffect
 function useListSelection(
   order: string[],
   selected: string[],
-  onChange: (next: string[]) => void,
+  /** Receives the new selection and the one the gesture replaced. */
+  onChange: (next: string[], previous: string[]) => void,
   /** Report every gesture, even one that keeps the selection (Quiet view). */
   reportUnchanged = false
 ) {
@@ -253,12 +254,12 @@ function useListSelection(
     if (!changed) {
       // Clicking the row that is already shown still means "show this":
       // in the Quiet view the page uses it to leave Quiet.
-      if (reportUnchanged) onChange(next.selected);
+      if (reportUnchanged) onChange(next.selected, from.selected);
       return;
     }
     if (m.inflight.length === 0) m.sentFrom = key;
     m.inflight = [...m.inflight, nextKey];
-    onChange(next.selected);
+    onChange(next.selected, from.selected);
   }
 
   function run(step: (state: ListSelection) => ListSelection) {
@@ -1073,21 +1074,40 @@ export function FilterSidebar({
   const holdUndo = React.useCallback((kind: keyof UndoHold, held: boolean) => {
     setUndoHold((prev) => (prev[kind] === held ? prev : { ...prev, [kind]: held }));
   }, []);
-  usePausableExpiry(undo, UNDO_MS, undoHeld, () => setUndo(null));
+  // The entry shows once the filter reaches the selection it recorded; the
+  // URL-backed filter can lag the click. From then on any other selection
+  // in that list retires it, so Undo never reverts a later choice. Before
+  // that it waits out the route, and the other list never touches it.
+  const undoListKey = undo
+    ? selectionKey(undo.list === "types" ? activeTypeList : activeRepoList)
+    : null;
+  const shownUndo = undo && undo.after === undoListKey ? undo : null;
+  const ackedUndo = React.useRef<number | null>(null);
+  React.useEffect(() => {
+    if (!undo) return;
+    if (undo.after === undoListKey) ackedUndo.current = undo.id;
+    else if (ackedUndo.current === undo.id) setUndo(null);
+  }, [undo, undoListKey]);
+  // The ten seconds start when Undo appears, not when the click happened,
+  // so a slow route never eats into the time to reach it.
+  usePausableExpiry(shownUndo, UNDO_MS, undoHeld, () => setUndo(null));
   // Re-read the hold for each new undo: the button that was focused may
   // have unmounted (Clear, Undo itself) without ever firing blur.
-  const undoId = undo?.id;
+  const undoId = shownUndo?.id;
   React.useEffect(() => {
     if (undoId === undefined) return;
     setUndoHold(selectionBarHold());
   }, [undoId]);
 
   function committer(list: ListName, current: string[], onChange: (next: string[]) => void) {
-    return (next: string[]) => {
-      const { removed } = selectionDiff(current, next);
+    // A gesture passes the selection it replaced, which can be ahead of the
+    // rendered filter while the route catches up; Clear and "All" replace
+    // what is on screen.
+    return (next: string[], previous: string[] = current) => {
+      const { removed } = selectionDiff(previous, next);
       if (removed.length >= 2) {
         undoSeq.current += 1;
-        setUndo({ id: undoSeq.current, list, previous: current, after: selectionKey(next) });
+        setUndo({ id: undoSeq.current, list, previous, after: selectionKey(next) });
       } else {
         setUndo((prev) => (prev?.list === list ? null : prev));
       }
@@ -1096,10 +1116,8 @@ export function FilterSidebar({
   }
   const commitTypes = committer("types", activeTypeList, onTypesChange);
   const commitRepos = committer("repos", activeRepoList, onReposChange);
-  const typeUndo =
-    undo?.list === "types" && undo.after === selectionKey(activeTypeList) ? undo : null;
-  const repoUndo =
-    undo?.list === "repos" && undo.after === selectionKey(activeRepoList) ? undo : null;
+  const typeUndo = shownUndo?.list === "types" ? shownUndo : null;
+  const repoUndo = shownUndo?.list === "repos" ? shownUndo : null;
   function restore(entry: { list: ListName; previous: string[] }) {
     setUndo(null);
     (entry.list === "types" ? onTypesChange : onReposChange)(entry.previous);
