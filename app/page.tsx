@@ -329,6 +329,13 @@ function InboxView() {
     r.from = urlKey;
   }
 
+  // Settle on every URL the page renders, not only on the next write: an
+  // outside navigation (say from ?repo=A back to /) must drop a request
+  // that already landed, or the next change would bring repo=A back.
+  useIsomorphicLayoutEffect(() => {
+    settleRequests();
+  }, [urlKey]);
+
   /** The filter the next change should build on: the newest request, else the URL. */
   function latestFilters(): Filters {
     settleRequests();

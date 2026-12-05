@@ -384,6 +384,28 @@ describe("inbox screen", () => {
     expect(nav.replace).toHaveBeenLastCalledWith("/", { scroll: false });
   });
 
+  test("an outside return to all repositories drops a request that already landed", async () => {
+    installFetch();
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    withLiveRoute(() => {
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Filter by acme/web" }));
+      });
+    });
+    expect(nav.params.toString()).toBe("repo=acme--web");
+    // Back to everything from outside the sidebar (browser back, a link).
+    act(() => {
+      nav.params = new URLSearchParams("");
+      for (const listener of nav.listeners) listener();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Filter by Pull requests" }));
+
+    expect(nav.replace).toHaveBeenLastCalledWith("/?type=pull_request", { scroll: false });
+  });
+
   test("a quick type click then repository click keeps both filters", async () => {
     installFetch();
     renderWithQuery(<InboxPage />);
