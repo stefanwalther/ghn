@@ -186,7 +186,9 @@ const useIsoLayoutEffect = typeof window !== "undefined" ? React.useLayoutEffect
 function useListSelection(
   order: string[],
   selected: string[],
-  onChange: (next: string[]) => void
+  onChange: (next: string[]) => void,
+  /** Report every gesture, even one that keeps the selection (Quiet view). */
+  reportUnchanged = false
 ) {
   const memo = React.useRef<{
     anchor: string | null;
@@ -239,7 +241,12 @@ function useListSelection(
     m.base = next.base;
     m.emitted = nextKey;
     m.pending = next.selected;
-    if (!changed) return;
+    if (!changed) {
+      // Clicking the row that is already shown still means "show this":
+      // in the Quiet view the page uses it to leave Quiet.
+      if (reportUnchanged) onChange(next.selected);
+      return;
+    }
     if (m.inflight.length === 0) m.sentFrom = key;
     m.inflight = [...m.inflight, nextKey];
     onChange(next.selected);
@@ -1049,8 +1056,8 @@ export function FilterSidebar({
     (entry.list === "types" ? onTypesChange : onReposChange)(entry.previous);
   }
 
-  const typeSelection = useListSelection(typeOrder, activeTypeList, commitTypes);
-  const repoSelection = useListSelection(repoOrder, activeRepoList, commitRepos);
+  const typeSelection = useListSelection(typeOrder, activeTypeList, commitTypes, quietActive);
+  const repoSelection = useListSelection(repoOrder, activeRepoList, commitRepos, quietActive);
 
   // Live preview: while Shift or Cmd/Ctrl is held over a row, every row
   // shows what that click would do before it happens. The hovered row

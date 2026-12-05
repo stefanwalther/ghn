@@ -1110,6 +1110,15 @@ describe("FilterSidebar previews, undo, and list keys", () => {
     expect(sent.at(-1)).toEqual(["acme--web", "other--docs"]);
   });
 
+  test("clicking the shown row in the Quiet view still reports, to leave Quiet", () => {
+    const onRepos = vi.fn();
+    render(<Harness initialRepos={["acme--web"]} onRepos={onRepos} quietActive />);
+    fireEvent.click(row("acme/web"));
+    expect(onRepos).toHaveBeenCalledWith(["acme--web"]);
+    fireEvent.keyDown(row("acme/web"), { key: "Enter" });
+    expect(onRepos).toHaveBeenCalledTimes(2);
+  });
+
   test("macOS Ctrl+click on the checkbox toggles once", () => {
     render(<Harness />);
     fireEvent.contextMenu(box("acme/web"), { ctrlKey: true, button: 0 });
