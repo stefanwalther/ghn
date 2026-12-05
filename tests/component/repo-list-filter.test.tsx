@@ -1057,6 +1057,59 @@ describe("FilterSidebar previews, undo, and list keys", () => {
     expect(sent.at(-1)).toEqual(["acme--web", "other--docs"]);
   });
 
+  /** Sidebar whose repo prop only changes when the test delivers a value. */
+  function routed() {
+    const sent: string[][] = [];
+    let deliver: (next: string[]) => void = () => {};
+    function Routed() {
+      const [repos, setRepos] = React.useState<string[]>([]);
+      deliver = (next) => act(() => setRepos(next));
+      return (
+        <FilterSidebar
+          types={selectableTypes}
+          repos={repoFacets}
+          activeType={[]}
+          activeRepo={repos}
+          onTypesChange={() => {}}
+          onReposChange={(next) => sent.push(next)}
+        />
+      );
+    }
+    render(<Routed />);
+    return { sent, deliver: (next: string[]) => deliver(next) };
+  }
+
+  test("a cleared selection is not revived by the next toggle", () => {
+    const { sent, deliver } = routed();
+    fireEvent.click(row("acme/web"));
+    deliver(["acme--web"]);
+    // "All" (or Clear, Undo, the palette) changes the filter elsewhere.
+    deliver([]);
+    fireEvent.click(box("other/docs"));
+    expect(sent.at(-1)).toEqual(["other--docs"]);
+  });
+
+  test("an intermediate router update keeps the range anchor", () => {
+    const { sent, deliver } = routed();
+    row("acme/web").focus();
+    fireEvent.keyDown(row("acme/web"), { key: "ArrowDown", shiftKey: true });
+    fireEvent.keyDown(row("other/docs"), { key: "ArrowDown", shiftKey: true });
+    deliver(["acme--web", "other--docs"]);
+    deliver(["acme--web", "other--docs", "acme--api"]);
+    fireEvent.keyDown(row("acme/api"), { key: "ArrowUp", shiftKey: true });
+    expect(sent.at(-1)).toEqual(["acme--web", "other--docs"]);
+  });
+
+  test("a gesture between router updates builds on the newest selection", () => {
+    const { sent, deliver } = routed();
+    row("acme/web").focus();
+    fireEvent.keyDown(row("acme/web"), { key: "ArrowDown", shiftKey: true });
+    fireEvent.keyDown(row("other/docs"), { key: "ArrowDown", shiftKey: true });
+    deliver(["acme--web", "other--docs"]);
+    fireEvent.keyDown(row("acme/api"), { key: "ArrowUp", shiftKey: true });
+    expect(sent.at(-1)).toEqual(["acme--web", "other--docs"]);
+  });
+
   test("macOS Ctrl+click on the checkbox toggles once", () => {
     render(<Harness />);
     fireEvent.contextMenu(box("acme/web"), { ctrlKey: true, button: 0 });

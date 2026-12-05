@@ -173,6 +173,10 @@ function useHeldModifiers(active: boolean) {
   return { held, sync };
 }
 
+// Layout effect on the client so the in-flight queue is settled before the
+// next gesture; plain effect on the server, where it never runs anyway.
+const useIsoLayoutEffect = typeof window !== "undefined" ? React.useLayoutEffect : React.useEffect;
+
 /**
  * Selection state for one sidebar list. The selected ids come from the
  * inbox filter (the URL); only the anchor and the range base live here.
@@ -191,35 +195,54 @@ function useListSelection(
     emitted: string | null;
     /** That selection itself, used until the prop catches up. */
     pending: string[];
-    /** Key of the prop when it was sent. */
+    /** Keys sent to onChange that the prop has not shown yet, oldest first. */
+    inflight: string[];
+    /** Prop key the in-flight selections were sent on top of. */
     sentFrom: string | null;
-  }>({ anchor: null, base: [], emitted: null, pending: [], sentFrom: null });
+  }>({ anchor: null, base: [], emitted: null, pending: [], inflight: [], sentFrom: null });
   const key = selectionKey(selected);
+
+  // The page applies the filter through the router, so the prop trails our
+  // own updates and can step through several of them. Retire every in-flight
+  // selection the prop has now shown; any other prop value is a change from
+  // somewhere else (All, Clear, Undo, the palette) and drops the queue.
+  useIsoLayoutEffect(() => {
+    const m = memo.current;
+    const idx = m.inflight.indexOf(key);
+    if (idx !== -1) {
+      m.inflight = m.inflight.slice(idx + 1);
+      m.sentFrom = m.inflight.length > 0 ? key : null;
+    } else if (key !== m.sentFrom) {
+      m.inflight = [];
+      m.sentFrom = null;
+    }
+  }, [key]);
 
   function current(): ListSelection {
     const m = memo.current;
-    if (m.emitted === key) return { selected, anchor: m.anchor, base: m.base };
-    // The page applies the filter through the router, so the prop can lag
-    // a fast second gesture (key repeat on Shift+Down). While the prop still
-    // shows what it showed when we sent, build on what we sent.
-    if (m.emitted !== null && m.sentFrom === key) {
+    // A fast second gesture (key repeat on Shift+Down) builds on what we
+    // sent, as long as the prop still shows a state from before it.
+    if (m.inflight.length > 0 && m.sentFrom === key) {
       return { selected: m.pending, anchor: m.anchor, base: m.base };
     }
+    if (m.emitted === key) return { selected, anchor: m.anchor, base: m.base };
     // The filter changed elsewhere. A single selection still makes a
     // natural anchor so Shift+click right after works as expected.
     return { selected, anchor: selected.length === 1 ? (selected[0] as string) : null, base: [] };
   }
 
   function emit(from: ListSelection, next: ListSelection) {
+    const m = memo.current;
     const nextKey = selectionKey(next.selected);
-    memo.current = {
-      anchor: next.anchor,
-      base: next.base,
-      emitted: nextKey,
-      pending: next.selected,
-      sentFrom: key,
-    };
-    if (nextKey !== selectionKey(from.selected)) onChange(next.selected);
+    const changed = nextKey !== selectionKey(from.selected);
+    m.anchor = next.anchor;
+    m.base = next.base;
+    m.emitted = nextKey;
+    m.pending = next.selected;
+    if (!changed) return;
+    if (m.inflight.length === 0) m.sentFrom = key;
+    m.inflight = [...m.inflight, nextKey];
+    onChange(next.selected);
   }
 
   function run(step: (state: ListSelection) => ListSelection) {
