@@ -57,6 +57,7 @@ export function ContributionsChip() {
   const [days, setDays] = React.useState<HeatDay[] | null>(null);
   const [loadingDays, setLoadingDays] = React.useState(false);
   const [open, setOpen] = React.useState(false);
+  const [, setToday] = React.useState(localToday);
   const closeTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   // A click that immediately follows a hover-open must keep the overlay
   // open: the toggle would otherwise read open === true and close it in
@@ -64,22 +65,59 @@ export function ContributionsChip() {
   // the browser emits a compatibility mouseenter before click).
   const hoverOpened = React.useRef(false);
 
-  React.useEffect(() => {
-    let cancelled = false;
-    fetch(`/api/contributions?date=${localToday()}`, { cache: "no-store" })
+  const fetchToday = React.useCallback((date: string, signal?: AbortSignal) => {
+    fetch(`/api/contributions?date=${date}`, { cache: "no-store", signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (cancelled || !data) return;
+        if (signal?.aborted || !data) return;
         if (typeof data.count === "number") setCount(data.count);
         if (typeof data.login === "string" && data.login) setLogin(data.login);
       })
       .catch(() => {
         // stay quiet when offline or unauthenticated
       });
-    return () => {
-      cancelled = true;
-    };
   }, []);
+
+  React.useEffect(() => {
+    const controller = new AbortController();
+    fetchToday(localToday(), controller.signal);
+
+    const onFocusRefresh = () => {
+      // Catch midnight rollover while the tab was hidden, then refresh.
+      // The server's 5-min TTL for today absorbs focus spam.
+      const now = localToday();
+      setToday((prev) => (prev === now ? prev : now));
+      fetchToday(now);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") onFocusRefresh();
+    };
+    const onSyncSettled = () => fetchToday(localToday());
+
+    // Poll for date rollover so a tab left open past midnight flips to the
+    // new day without a full reload.
+    const dateTimer = setInterval(() => {
+      const now = localToday();
+      setToday((prev) => {
+        if (prev !== now) {
+          fetchToday(now);
+          return now;
+        }
+        return prev;
+      });
+    }, 30_000);
+
+    window.addEventListener("focus", onFocusRefresh);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("ghn:sync-settled", onSyncSettled);
+    return () => {
+      controller.abort();
+      clearInterval(dateTimer);
+      window.removeEventListener("focus", onFocusRefresh);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("ghn:sync-settled", onSyncSettled);
+    };
+  }, [fetchToday]);
 
   const loadDays = React.useCallback(() => {
     if (days || loadingDays) return;
@@ -88,14 +126,17 @@ export function ContributionsChip() {
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (Array.isArray(data?.days)) {
-          setDays(
-            data.days.filter(
-              (d: unknown): d is HeatDay =>
-                typeof (d as HeatDay)?.date === "string" &&
-                typeof (d as HeatDay)?.count === "number"
-            )
+          const cleaned: HeatDay[] = data.days.filter(
+            (d: unknown): d is HeatDay =>
+              typeof (d as HeatDay)?.date === "string" &&
+              typeof (d as HeatDay)?.count === "number"
           );
+          setDays(cleaned);
           if (typeof data.login === "string" && data.login) setLogin(data.login);
+          // The range already contains today, so hovering refreshes the badge for free.
+          const now = localToday();
+          const entry = cleaned.find((d: HeatDay) => d.date === now);
+          if (entry && typeof entry.count === "number") setCount(entry.count);
         }
       })
       .catch(() => {})
