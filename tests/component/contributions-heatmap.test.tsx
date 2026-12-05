@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, within, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, within, cleanup, waitFor, act } from "@testing-library/react";
 import { describe, expect, test, vi, afterEach } from "vitest";
 import { ContributionsChip } from "@/components/contributions-chip";
 
@@ -129,5 +129,115 @@ describe("contributions heatmap overlay", () => {
     fireEvent.keyDown(document, { key: "Escape", bubbles: true });
     expect(screen.queryByRole("region", { name: "Contributions in the last 180 days" })).toBeNull();
     expect(trigger).toHaveFocus();
+  });
+
+  test("window focus refetches today's count", async () => {
+    mockFetch([]);
+    render(<ContributionsChip />);
+    expect(await screen.findByText("84 today")).toBeTruthy();
+
+    const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+    const callsBefore = fetchMock.mock.calls.length;
+    fireEvent(window, new Event("focus"));
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.length).toBeGreaterThan(callsBefore);
+    });
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes("?date="))
+    ).toBe(true);
+  });
+
+  test("a notification sync settles refetches today's count", async () => {
+    mockFetch([]);
+    render(<ContributionsChip />);
+    expect(await screen.findByText("84 today")).toBeTruthy();
+
+    const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+    const callsBefore = fetchMock.mock.calls.length;
+    window.dispatchEvent(new CustomEvent("ghn:sync-settled"));
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.length).toBeGreaterThan(callsBefore);
+    });
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes("?date="))
+    ).toBe(true);
+  });
+
+  test("hovering syncs the badge from the 180-day range", async () => {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const d = new Date();
+    const today = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const days = Array.from({ length: 180 }, (_, i) => {
+      const base = Date.parse("2026-10-23T00:00:00Z") - (179 - i) * 86400000;
+      const date = new Date(base).toISOString().slice(0, 10);
+      return { date, count: date === today ? 7 : 1 };
+    });
+    // Today may fall outside the fixed fixture window; pin it in.
+    if (!days.some((day) => day.date === today)) days[days.length - 1] = { date: today, count: 7 };
+    mockFetch(days);
+    render(<ContributionsChip />);
+    expect(await screen.findByText("84 today")).toBeTruthy();
+
+    fireEvent.mouseEnter(screen.getByText("84 today"));
+    expect(await screen.findByText("7 today")).toBeTruthy();
+  });
+
+  test("visible tab refetches today's count", async () => {
+    mockFetch([]);
+    render(<ContributionsChip />);
+    expect(await screen.findByText("84 today")).toBeTruthy();
+
+    const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+    const callsBefore = fetchMock.mock.calls.length;
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    try {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await waitFor(() => {
+        expect(fetchMock.mock.calls.length).toBeGreaterThan(callsBefore);
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes("?date="))
+    ).toBe(true);
+  });
+
+  test("midnight rollover refetches for the new day", async () => {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const fmt = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const tomorrowDate = new Date(Date.now() + 86400000);
+    const tomorrow = fmt(tomorrowDate);
+    (globalThis as Record<string, unknown>).fetch = vi.fn((url: unknown) => {
+      const u = String(url);
+      if (u.includes(`date=${tomorrow}`)) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ count: 5, login: "someone" }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ count: 84, login: "someone" }) });
+    });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<ContributionsChip />);
+      expect(await screen.findByText("84 today")).toBeTruthy();
+
+      const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+      // Same-day tick exercises the no-change path without refetching.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(
+        fetchMock.mock.calls.some(([url]) => String(url).includes(`date=${tomorrow}`))
+      ).toBe(false);
+      await act(async () => {
+        vi.setSystemTime(tomorrowDate);
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(
+        fetchMock.mock.calls.some(([url]) => String(url).includes(`date=${tomorrow}`))
+      ).toBe(true);
+      expect(await screen.findByText("5 today")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

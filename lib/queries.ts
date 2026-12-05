@@ -513,6 +513,16 @@ export function useSyncFlow(filters: InboxFilters) {
       client.invalidateQueries({ queryKey: ["notifications"] });
       client.invalidateQueries({ queryKey: queryKeys.repositories() });
       client.invalidateQueries({ queryKey: queryKeys.connection() });
+      // Ambient header chip listens for this to refresh today's contributions
+      // alongside the notification sync. Guarded for SSR; server TTL (5 min
+      // for today) absorbs duplicate syncs.
+      try {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("ghn:sync-settled"));
+        }
+      } catch {
+        // never let ambient refresh break sync
+      }
     },
   });
 
