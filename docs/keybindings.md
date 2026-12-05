@@ -17,7 +17,19 @@ means `Ctrl` on Linux.
 | `[` / `]` | Jump to the previous / next thread while details are open |
 | `o` | Open the focused thread in a new tab |
 | `Shift+D` | Open the focused thread details in the side panel |
-| `Ctrl / Cmd + click` | Toggle repository rows in the filter sidebar; `Shift+click` extends a range, right-click acts on the whole selection |
+| `Ctrl / Cmd + click` | In the filter sidebar, click shows only that row, `Ctrl/Cmd+click` or the checkbox adds or removes it, `Shift+click` selects a range; right-click a selected repo to act on all selected |
+
+In the sidebar lists themselves, `Enter` shows only the focused row, `Space`
+adds or removes it, the arrow keys and `Home`/`End` move between rows,
+`Shift+Arrow` extends the selection, `Cmd/Ctrl+A` adds every visible row in
+that list (rows in a collapsed section are not added, but ones already
+selected stay selected), and `Esc` clears it.
+
+Holding `Shift` or `Cmd/Ctrl` over a row previews the click before it
+happens: rows it would add get a dashed outline, rows it would drop fade and
+strike through. When a click, `Esc`, or Clear drops two or more selected
+rows, the bar above the list offers Undo for ten seconds (`Cmd/Ctrl+Z`
+while the sidebar has focus).
 
 ## Triage
 

@@ -49,37 +49,6 @@ export function toggleAllSelection(
 }
 
 /**
- * Extends the selection with the visible range between the anchor and the
- * target, unioned with the existing selection.
- *
- * Selection is by identity, not position: hidden rows stay selected because
- * only visible ids can enter through a range. A null anchor (or an anchor
- * or target outside the visible list) degrades to a plain toggle of the
- * target so Shift-click never clears or surprises.
- */
-export function rangeSelection(
-  visibleIds: string[],
-  anchorId: string | null,
-  targetId: string,
-  selected: Set<string>
-): Set<string> {
-  const next = new Set(selected);
-  const anchorIdx = anchorId === null ? -1 : visibleIds.indexOf(anchorId);
-  const targetIdx = visibleIds.indexOf(targetId);
-  if (anchorIdx === -1 || targetIdx === -1) {
-    if (targetIdx !== -1) {
-      if (next.has(targetId)) next.delete(targetId);
-      else next.add(targetId);
-    }
-    return next;
-  }
-  const [from, to] =
-    anchorIdx <= targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx];
-  for (let i = from; i <= to; i++) next.add(visibleIds[i] as string);
-  return next;
-}
-
-/**
  * The optimistic update for a triage action.
  *
  * "done" and "unsubscribe" remove the rows from the list. "read" marks them
