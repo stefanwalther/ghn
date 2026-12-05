@@ -75,6 +75,24 @@ describe("shortcuts", () => {
     expect(keys).toContain("Ctrl / Cmd + click");
   });
 
+  test("help lists the sidebar list keys and says they need sidebar focus", () => {
+    const byKey = new Map(SHORTCUTS.map((s) => [s.key, s]));
+    for (const k of [
+      "Shift+Arrow / Home / End",
+      "Cmd / Ctrl + A (sidebar)",
+      "Esc (sidebar)",
+      "Cmd / Ctrl + Z (sidebar)",
+    ]) {
+      expect(byKey.get(k)?.description).toMatch(/sidebar focus required/);
+    }
+    // The ? dialog searches key, label, and description; "undo" must find it.
+    const undo = SHORTCUTS.filter((s) =>
+      [s.key, s.label, s.description].some((v) => v.toLowerCase().includes("undo"))
+    );
+    expect(undo.map((s) => s.key)).toContain("Cmd / Ctrl + Z (sidebar)");
+    expect(new Set(SHORTCUTS.map((s) => s.key)).size).toBe(SHORTCUTS.length);
+  });
+
   test("theme cycle fires on Cmd+F12 and Ctrl+F12 only", () => {
     expect(isCycleThemeEvent(keyEvent({ key: "F12", metaKey: true }))).toBe(true);
     expect(isCycleThemeEvent(keyEvent({ key: "F12", ctrlKey: true }))).toBe(true);
