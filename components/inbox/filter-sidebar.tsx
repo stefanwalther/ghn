@@ -187,16 +187,21 @@ function useHeldModifiers(active: boolean) {
 const useIsoLayoutEffect = typeof window !== "undefined" ? React.useLayoutEffect : React.useEffect;
 
 /**
- * Selection state for one sidebar list. The selected ids come from the
- * inbox filter (the URL); only the anchor and the range base live here.
- * They reset whenever the filter changes from somewhere else (palette,
- * thread menu, "All"), so a stale anchor never shapes the next range.
+ * Selection state for one sidebar list, and the only path that writes it:
+ * row gestures, Clear, "All", Escape, and Undo all go through here. The
+ * selected ids come from the inbox filter (the URL); only the anchor and
+ * the range base live here. They reset whenever the filter changes from
+ * somewhere else (palette, thread menu), so a stale anchor never shapes
+ * the next range.
  */
 function useListSelection(
   order: string[],
   selected: string[],
-  /** Receives the new selection and the one the gesture replaced. */
-  onChange: (next: string[], previous: string[]) => void,
+  /**
+   * Receives the new selection, the one it replaced, and whether the
+   * change may offer Undo (false when it is the Undo itself).
+   */
+  onChange: (next: string[], previous: string[], recordUndo: boolean) => void,
   /** Report every gesture, even one that keeps the selection (Quiet view). */
   reportUnchanged = false
 ) {
@@ -217,33 +222,61 @@ function useListSelection(
   // The page applies the filter through the router, so the prop trails our
   // own updates and can step through several of them. Retire every in-flight
   // selection the prop has now shown; any other prop value is a change from
-  // somewhere else (All, Clear, Undo, the palette) and drops the queue.
+  // somewhere else (the palette, a thread menu) and drops the queue along
+  // with the range history, so an old anchor never comes back with it.
   useIsoLayoutEffect(() => {
     const m = memo.current;
     const idx = m.inflight.indexOf(key);
     if (idx !== -1) {
       m.inflight = m.inflight.slice(idx + 1);
       m.sentFrom = m.inflight.length > 0 ? key : null;
-    } else if (key !== m.sentFrom) {
+    } else if (!(m.inflight.length > 0 && key === m.sentFrom)) {
       m.inflight = [];
       m.sentFrom = null;
+      m.emitted = null;
+      m.anchor = null;
+      m.base = [];
     }
   }, [key]);
 
-  function current(): ListSelection {
+  // Where the prop stands against what we sent. Read straight from the
+  // queue rather than from the effect's bookkeeping, so a render that sees
+  // a new prop (and its preview) agrees with the gesture that follows.
+  function standing(): "pending" | "shown" | "external" {
     const m = memo.current;
-    // A fast second gesture (key repeat on Shift+Down) builds on what we
-    // sent, as long as the prop still shows a state from before it.
-    if (m.inflight.length > 0 && m.sentFrom === key) {
-      return { selected: m.pending, anchor: m.anchor, base: m.base };
-    }
-    if (m.emitted === key) return { selected, anchor: m.anchor, base: m.base };
-    // The filter changed elsewhere. A single selection still makes a
-    // natural anchor so Shift+click right after works as expected.
-    return { selected, anchor: selected.length === 1 ? (selected[0] as string) : null, base: [] };
+    const idx = m.inflight.indexOf(key);
+    if (idx !== -1) return idx < m.inflight.length - 1 ? "pending" : "shown";
+    if (m.inflight.length > 0 && m.sentFrom === key) return "pending";
+    return m.emitted === key ? "shown" : "external";
   }
 
-  function emit(from: ListSelection, next: ListSelection) {
+  function current(): ListSelection {
+    const m = memo.current;
+    switch (standing()) {
+      // A fast second gesture (key repeat on Shift+Down) builds on the
+      // newest selection we sent while the prop still trails it.
+      case "pending":
+        return { selected: m.pending, anchor: m.anchor, base: m.base };
+      case "shown":
+        return { selected, anchor: m.anchor, base: m.base };
+      default:
+        // The filter changed elsewhere. A single selection still makes a
+        // natural anchor so Shift+click right after works as expected.
+        return {
+          selected,
+          anchor: selected.length === 1 ? (selected[0] as string) : null,
+          base: [],
+        };
+    }
+  }
+
+  /** True while `k` is a selection this list sent and is still settling. */
+  const owns = React.useCallback((k: string) => {
+    const m = memo.current;
+    return m.inflight.includes(k) || (m.inflight.length > 0 && m.sentFrom === k);
+  }, []);
+
+  function emit(from: ListSelection, next: ListSelection, recordUndo = true) {
     const m = memo.current;
     const nextKey = selectionKey(next.selected);
     const changed = nextKey !== selectionKey(from.selected);
@@ -254,17 +287,17 @@ function useListSelection(
     if (!changed) {
       // Clicking the row that is already shown still means "show this":
       // in the Quiet view the page uses it to leave Quiet.
-      if (reportUnchanged) onChange(next.selected, from.selected);
+      if (reportUnchanged) onChange(next.selected, from.selected, recordUndo);
       return;
     }
     if (m.inflight.length === 0) m.sentFrom = key;
     m.inflight = [...m.inflight, nextKey];
-    onChange(next.selected, from.selected);
+    onChange(next.selected, from.selected, recordUndo);
   }
 
-  function run(step: (state: ListSelection) => ListSelection) {
+  function run(step: (state: ListSelection) => ListSelection, recordUndo = true) {
     const state = current();
-    emit(state, step(state));
+    emit(state, step(state), recordUndo);
   }
 
   return {
@@ -277,6 +310,17 @@ function useListSelection(
     preview: (target: string, gesture: SelectionGesture) =>
       applySelectionGesture(order, current(), target, gesture).selected,
     selectAll: () => run((state) => selectAllVisible(order, state)),
+    /** Sets the whole selection: Clear, "All", Escape ([]) and Undo. */
+    replace: (next: string[], recordUndo = true) =>
+      run(
+        () => ({
+          selected: next,
+          anchor: next.length === 1 ? (next[0] as string) : null,
+          base: [],
+        }),
+        recordUndo
+      ),
+    owns,
   };
 }
 
@@ -1067,6 +1111,8 @@ export function FilterSidebar({
     list: ListName;
     previous: string[];
     after: string;
+    /** Key of the selection on screen when the change was made. */
+    from: string;
   } | null>(null);
   const undoSeq = React.useRef(0);
   // The countdown pauses while the pointer or focus is on the bar, so
@@ -1079,19 +1125,12 @@ export function FilterSidebar({
     setUndoHold((prev) => (prev[kind] === held ? prev : { ...prev, [kind]: held }));
   }, []);
   // The entry shows once the filter reaches the selection it recorded; the
-  // URL-backed filter can lag the click. From then on any other selection
-  // in that list retires it, so Undo never reverts a later choice. Before
-  // that it waits out the route, and the other list never touches it.
+  // URL-backed filter can lag the click. The rules that retire it early
+  // live next to the list selections below.
   const undoListKey = undo
     ? selectionKey(undo.list === "types" ? activeTypeList : activeRepoList)
     : null;
   const shownUndo = undo && undo.after === undoListKey ? undo : null;
-  const ackedUndo = React.useRef<number | null>(null);
-  React.useEffect(() => {
-    if (!undo) return;
-    if (undo.after === undoListKey) ackedUndo.current = undo.id;
-    else if (ackedUndo.current === undo.id) setUndo(null);
-  }, [undo, undoListKey]);
   // The ten seconds start when Undo appears, not when the click happened,
   // so a slow route never eats into the time to reach it.
   usePausableExpiry(shownUndo, UNDO_MS, undoHeld, () => setUndo(null));
@@ -1104,14 +1143,20 @@ export function FilterSidebar({
   }, [undoId]);
 
   function committer(list: ListName, current: string[], onChange: (next: string[]) => void) {
-    // A gesture passes the selection it replaced, which can be ahead of the
-    // rendered filter while the route catches up; Clear and "All" replace
-    // what is on screen.
-    return (next: string[], previous: string[] = current) => {
+    // `previous` is the selection the change replaced, which can be ahead
+    // of the rendered filter while the route catches up: it is what the
+    // user built, so it is what Undo brings back.
+    return (next: string[], previous: string[], recordUndo: boolean) => {
       const { removed } = selectionDiff(previous, next);
-      if (removed.length >= 2) {
+      if (recordUndo && removed.length >= 2) {
         undoSeq.current += 1;
-        setUndo({ id: undoSeq.current, list, previous, after: selectionKey(next) });
+        setUndo({
+          id: undoSeq.current,
+          list,
+          previous,
+          after: selectionKey(next),
+          from: selectionKey(current),
+        });
       } else {
         setUndo((prev) => (prev?.list === list ? null : prev));
       }
@@ -1122,13 +1167,32 @@ export function FilterSidebar({
   const commitRepos = committer("repos", activeRepoList, onReposChange);
   const typeUndo = shownUndo?.list === "types" ? shownUndo : null;
   const repoUndo = shownUndo?.list === "repos" ? shownUndo : null;
-  function restore(entry: { list: ListName; previous: string[] }) {
-    setUndo(null);
-    (entry.list === "types" ? onTypesChange : onReposChange)(entry.previous);
-  }
 
   const typeSelection = useListSelection(typeOrder, activeTypeList, commitTypes, quietActive);
   const repoSelection = useListSelection(repoOrder, activeRepoList, commitRepos, quietActive);
+  function restore(entry: { list: ListName; previous: string[] }) {
+    setUndo(null);
+    (entry.list === "types" ? typeSelection : repoSelection).replace(entry.previous, false);
+  }
+
+  // Before the entry shows, it waits out the route: the list may still
+  // show the selection that was on screen, or one this list sent on the
+  // way. Any other selection came from elsewhere (the palette, a thread
+  // menu), even a return to the old one, and retires it. Once shown, any
+  // change in that list retires it, so Undo never reverts a later choice.
+  // The other list never touches it.
+  const ackedUndo = React.useRef<number | null>(null);
+  const undoOwns = undo ? (undo.list === "types" ? typeSelection : repoSelection).owns : null;
+  React.useEffect(() => {
+    if (!undo || undoListKey === null) return;
+    if (undo.after === undoListKey) {
+      ackedUndo.current = undo.id;
+      return;
+    }
+    if (ackedUndo.current === undo.id || (undoListKey !== undo.from && !undoOwns?.(undoListKey))) {
+      setUndo(null);
+    }
+  }, [undo, undoListKey, undoOwns]);
 
   // Live preview: while Shift or Cmd/Ctrl is held over a row, every row
   // shows what that click would do before it happens. The hovered row
@@ -1179,13 +1243,13 @@ export function FilterSidebar({
   const typeKeys: ListKeys = {
     hasSelection: activeTypeList.length > 0,
     selectAll: typeSelection.selectAll,
-    clear: () => commitTypes([]),
+    clear: () => typeSelection.replace([]),
     extend: typeSelection.extend,
   };
   const repoKeys: ListKeys = {
     hasSelection: activeRepoList.length > 0,
     selectAll: repoSelection.selectAll,
-    clear: () => commitRepos([]),
+    clear: () => repoSelection.replace([]),
     extend: repoSelection.extend,
   };
 
@@ -1290,7 +1354,7 @@ export function FilterSidebar({
           onUndo={() => typeUndo && restore(typeUndo)}
           undoPaused={undoHeld}
           onHoldChange={holdUndo}
-          onClear={() => commitTypes([])}
+          onClear={() => typeSelection.replace([])}
           clearLabel="Clear type filters"
         />
         {collapsed.types ? null : (
@@ -1300,7 +1364,7 @@ export function FilterSidebar({
               ariaLabel="Show all"
               label="All"
               count={allTypesCount}
-              onClick={() => commitTypes([])}
+              onClick={() => typeSelection.replace([])}
               list="types"
             />
             {typeRows.map((t) => (
@@ -1344,7 +1408,7 @@ export function FilterSidebar({
           onUndo={() => repoUndo && restore(repoUndo)}
           undoPaused={undoHeld}
           onHoldChange={holdUndo}
-          onClear={() => commitRepos([])}
+          onClear={() => repoSelection.replace([])}
           clearLabel="Clear repository selection"
           actions={
             bulk ? (
@@ -1414,7 +1478,7 @@ export function FilterSidebar({
               ariaLabel="Show all repositories"
               label="All repositories"
               count={repos.reduce((n, r) => n + r.main, 0)}
-              onClick={() => commitRepos([])}
+              onClick={() => repoSelection.replace([])}
               list="repos"
             />
             {regularRepos.map((r) => (

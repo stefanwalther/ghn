@@ -1221,6 +1221,50 @@ describe("FilterSidebar previews, undo, and list keys", () => {
     expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
   });
 
+  test("the preview and the next click agree after an intermediate router update", () => {
+    const { sent, deliver } = routed();
+    fireEvent.click(row("acme/web"), { metaKey: true });
+    fireEvent.click(row("other/docs"), { metaKey: true });
+    fireEvent.mouseEnter(row("acme/api"), { metaKey: true });
+    // The route shows the first selection while the second is still on its way.
+    deliver(["acme--web"]);
+    expect(screen.getByText("→ 3")).toBeInTheDocument();
+    fireEvent.click(row("acme/api"), { metaKey: true });
+    expect(sent.at(-1)).toEqual(["acme--web", "other--docs", "acme--api"]);
+  });
+
+  test("an outside change drops the range anchor even if the selection comes back", () => {
+    const { sent, deliver } = routed();
+    fireEvent.click(row("acme/web"));
+    deliver(["acme--web"]);
+    fireEvent.click(row("acme/api"), { metaKey: true });
+    deliver(["acme--web", "acme--api"]);
+    // The palette picks docs, then puts the same two back.
+    deliver(["other--docs"]);
+    deliver(["acme--web", "acme--api"]);
+    fireEvent.click(row("acme/web"), { shiftKey: true });
+    expect(sent.at(-1)).toEqual(["acme--web", "acme--api"]);
+  });
+
+  test("a toggle right after Clear builds on the cleared selection", () => {
+    const { sent } = routed(["acme--web"]);
+    fireEvent.click(screen.getByRole("button", { name: "Clear repository selection" }), {
+      detail: 1,
+    });
+    fireEvent.click(row("other/docs"), { metaKey: true });
+    expect(sent).toEqual([[], ["other--docs"]]);
+  });
+
+  test("an undo still waiting for the route is retired by an outside change", () => {
+    const { deliver } = routed(["acme--web", "other--docs", "acme--api"]);
+    fireEvent.click(row("acme/web"));
+    // The palette replaces the selection before the route shows the click,
+    // and later lands on the same row.
+    deliver(["other--docs"]);
+    deliver(["acme--web"]);
+    expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+  });
+
   test("clicking the shown row in the Quiet view still reports, to leave Quiet", () => {
     const onRepos = vi.fn();
     render(<Harness initialRepos={["acme--web"]} onRepos={onRepos} quietActive />);
