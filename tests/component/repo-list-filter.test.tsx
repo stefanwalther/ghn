@@ -1328,6 +1328,40 @@ describe("FilterSidebar previews, undo, and list keys", () => {
     expect(sent.at(-1)).toEqual([]);
   });
 
+  test("a second modifier click on the hovered row sees the first one in its preview", () => {
+    const { sent } = routed();
+    fireEvent.mouseEnter(row("acme/api"), { metaKey: true });
+    expect(rowShell("acme/api")).toHaveAttribute("data-preview", "add");
+    fireEvent.click(row("acme/api"), { metaKey: true });
+    // The route has not rendered the first click; the preview must still flip.
+    expect(rowShell("acme/api")).toHaveAttribute("data-preview", "remove");
+    fireEvent.click(row("acme/api"), { metaKey: true });
+    expect(sent).toEqual([["acme--api"], []]);
+  });
+
+  test("the preview diffs against the pending selection, not the rendered one", () => {
+    routed();
+    fireEvent.click(row("acme/web"));
+    // Held over the row the route has not shown as selected yet.
+    fireEvent.mouseEnter(row("acme/web"), { metaKey: true });
+    expect(rowShell("acme/web")).toHaveAttribute("data-preview", "remove");
+    expect(screen.getByText("→ 0")).toBeInTheDocument();
+  });
+
+  test("Undo after Escape waits for the route to show the clear itself", () => {
+    const { sent, deliver } = routed();
+    fireEvent.click(row("acme/web"));
+    fireEvent.click(row("other/docs"), { metaKey: true });
+    fireEvent.keyDown(row("other/docs"), { key: "Escape" });
+    expect(sent.at(-1)).toEqual([]);
+    // The old [] render is not the clear being shown.
+    expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+    deliver(["acme--web"]);
+    expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
+    deliver([]);
+    expect(screen.getByRole("button", { name: "Undo: restore 2 repositories" })).toBeInTheDocument();
+  });
+
   test("the All row takes the list keys: arrows, Escape, and Cmd+A", () => {
     render(<Harness initialRepos={["acme--web"]} />);
     const all = screen.getByRole("button", { name: "Show all repositories" });

@@ -203,8 +203,15 @@ function useListSelection(
    */
   onChange: (next: string[], previous: string[], recordUndo: boolean) => void,
   /** Report every gesture, even one that keeps the selection (Quiet view). */
-  reportUnchanged = false
+  reportUnchanged = false,
+  /**
+   * True while a held-modifier preview is showing for this list. A gesture
+   * the route has not rendered yet then re-renders once, so the preview
+   * reflects the new pending selection; otherwise gestures stay render-free.
+   */
+  previewing?: () => boolean
 ) {
+  const [, setRevision] = React.useState(0);
   const memo = React.useRef<{
     anchor: string | null;
     base: string[];
@@ -244,9 +251,12 @@ function useListSelection(
   // a new prop (and its preview) agrees with the gesture that follows.
   function standing(): "pending" | "shown" | "external" {
     const m = memo.current;
+    // The prop has not moved since we started sending: still the old
+    // render, even when a request we sent has the same key (Escape back to
+    // [] from a pending [A, B] while the prop still shows []).
+    if (m.inflight.length > 0 && m.sentFrom === key) return "pending";
     const idx = m.inflight.indexOf(key);
     if (idx !== -1) return idx < m.inflight.length - 1 ? "pending" : "shown";
-    if (m.inflight.length > 0 && m.sentFrom === key) return "pending";
     return m.emitted === key ? "shown" : "external";
   }
 
@@ -293,6 +303,7 @@ function useListSelection(
     if (m.inflight.length === 0) m.sentFrom = key;
     m.inflight = [...m.inflight, nextKey];
     onChange(next.selected, from.selected, recordUndo);
+    if (previewing?.()) setRevision((r) => r + 1);
   }
 
   function run(step: (state: ListSelection) => ListSelection, recordUndo = true) {
@@ -312,6 +323,8 @@ function useListSelection(
     selectAll: () => run((state) => selectAllVisible(order, state)),
     /** The live selection, including one the route has not shown yet. */
     selected: () => current().selected,
+    /** True once the route shows the newest selection this list sent. */
+    settled: () => standing() !== "pending",
     /** Sets the whole selection: Clear, "All", Escape ([]) and Undo. */
     replace: (next: string[], recordUndo = true) =>
       run(
@@ -1165,24 +1178,6 @@ export function FilterSidebar({
   const holdUndo = React.useCallback((kind: keyof UndoHold, held: boolean) => {
     setUndoHold((prev) => (prev[kind] === held ? prev : { ...prev, [kind]: held }));
   }, []);
-  // The entry shows once the filter reaches the selection it recorded; the
-  // URL-backed filter can lag the click. The rules that retire it early
-  // live next to the list selections below.
-  const undoListKey = undo
-    ? selectionKey(undo.list === "types" ? activeTypeList : activeRepoList)
-    : null;
-  const shownUndo = undo && undo.after === undoListKey ? undo : null;
-  // The ten seconds start when Undo appears, not when the click happened,
-  // so a slow route never eats into the time to reach it.
-  usePausableExpiry(shownUndo, UNDO_MS, undoHeld, () => setUndo(null));
-  // Re-read the hold for each new undo: the button that was focused may
-  // have unmounted (Clear, Undo itself) without ever firing blur.
-  const undoId = shownUndo?.id;
-  React.useEffect(() => {
-    if (undoId === undefined) return;
-    setUndoHold(selectionBarHold());
-  }, [undoId]);
-
   function committer(list: ListName, current: string[], onChange: (next: string[]) => void) {
     // `previous` is the selection the change replaced, which can be ahead
     // of the rendered filter while the route catches up: it is what the
@@ -1206,34 +1201,74 @@ export function FilterSidebar({
   }
   const commitTypes = committer("types", activeTypeList, onTypesChange);
   const commitRepos = committer("repos", activeRepoList, onReposChange);
-  const typeUndo = shownUndo?.list === "types" ? shownUndo : null;
-  const repoUndo = shownUndo?.list === "repos" ? shownUndo : null;
 
-  const typeSelection = useListSelection(typeOrder, activeTypeList, commitTypes, quietActive);
-  const repoSelection = useListSelection(repoOrder, activeRepoList, commitRepos, quietActive);
+  // Which list shows a held-modifier preview right now; set during render
+  // below, read when a gesture lands so only then it forces a re-render.
+  const previewingList = React.useRef<ListName | null>(null);
+  const typeSelection = useListSelection(
+    typeOrder,
+    activeTypeList,
+    commitTypes,
+    quietActive,
+    () => previewingList.current === "types"
+  );
+  const repoSelection = useListSelection(
+    repoOrder,
+    activeRepoList,
+    commitRepos,
+    quietActive,
+    () => previewingList.current === "repos"
+  );
   function restore(entry: { list: ListName; previous: string[] }) {
     setUndo(null);
     (entry.list === "types" ? typeSelection : repoSelection).replace(entry.previous, false);
   }
 
+  // The entry shows once the route has shown the change it recorded. A
+  // matching key alone is not enough: Escape from a pending [A, B] back to
+  // [] matches the old [] render before the route has done anything, so
+  // the list must also have settled every selection it sent.
+  const undoSelection = undo ? (undo.list === "types" ? typeSelection : repoSelection) : null;
+  const undoListKey = undo
+    ? selectionKey(undo.list === "types" ? activeTypeList : activeRepoList)
+    : null;
+  const undoShown = !!undo && undo.after === undoListKey && !!undoSelection?.settled();
+  const shownUndo = undoShown ? undo : null;
+  // The ten seconds start when Undo appears, not when the click happened,
+  // so a slow route never eats into the time to reach it.
+  usePausableExpiry(shownUndo, UNDO_MS, undoHeld, () => setUndo(null));
+  // Re-read the hold for each new undo: the button that was focused may
+  // have unmounted (Clear, Undo itself) without ever firing blur.
+  const undoId = shownUndo?.id;
+  React.useEffect(() => {
+    if (undoId === undefined) return;
+    setUndoHold(selectionBarHold());
+  }, [undoId]);
+  const typeUndo = shownUndo?.list === "types" ? shownUndo : null;
+  const repoUndo = shownUndo?.list === "repos" ? shownUndo : null;
+
   // Before the entry shows, it waits out the route: the list may still
   // show the selection that was on screen, or one this list sent on the
-  // way. Any other selection came from elsewhere (the palette, a thread
-  // menu), even a return to the old one, and retires it. Once shown, any
-  // change in that list retires it, so Undo never reverts a later choice.
-  // The other list never touches it.
+  // way ([A] on the way to []). Any other selection came from elsewhere
+  // (the palette, a thread menu), even a return to the old one, and
+  // retires it. Once shown, any change in that list retires it, so Undo
+  // never reverts a later choice. The other list never touches it.
   const ackedUndo = React.useRef<number | null>(null);
-  const undoOwns = undo ? (undo.list === "types" ? typeSelection : repoSelection).owns : null;
+  const undoOwns = undoSelection?.owns ?? null;
   React.useEffect(() => {
     if (!undo || undoListKey === null) return;
-    if (undo.after === undoListKey) {
+    if (undoShown) {
       ackedUndo.current = undo.id;
       return;
     }
-    if (ackedUndo.current === undo.id || (undoListKey !== undo.from && !undoOwns?.(undoListKey))) {
+    if (ackedUndo.current === undo.id) {
+      setUndo(null);
+      return;
+    }
+    if (undoListKey !== undo.from && undoListKey !== undo.after && !undoOwns?.(undoListKey)) {
       setUndo(null);
     }
-  }, [undo, undoListKey, undoOwns]);
+  }, [undo, undoListKey, undoOwns, undoShown]);
 
   // Live preview: while Shift or Cmd/Ctrl is held over a row, every row
   // shows what that click would do before it happens. The hovered row
@@ -1262,19 +1297,19 @@ export function FilterSidebar({
       },
     };
   }
-  function previewFor(
-    list: ListName,
-    selection: ReturnType<typeof useListSelection>,
-    current: string[]
-  ) {
+  previewingList.current = hover && previewGesture ? hover.list : null;
+  function previewFor(list: ListName, selection: ReturnType<typeof useListSelection>) {
     if (!hover || hover.list !== list || !previewGesture) return null;
+    // Predict and diff from the same live selection the click will use,
+    // which is ahead of the rendered filter while the route catches up.
+    const base = selection.selected();
     const next = selection.preview(hover.id, previewGesture);
-    const { added, removed } = selectionDiff(current, next);
+    const { added, removed } = selectionDiff(base, next);
     if (added.length === 0 && removed.length === 0) return null;
     return { count: next.length, added: new Set(added), removed: new Set(removed) };
   }
-  const typePreview = previewFor("types", typeSelection, activeTypeList);
-  const repoPreview = previewFor("repos", repoSelection, activeRepoList);
+  const typePreview = previewFor("types", typeSelection);
+  const repoPreview = previewFor("repos", repoSelection);
   const rowPreview = (
     p: { added: Set<string>; removed: Set<string> } | null,
     id: string
