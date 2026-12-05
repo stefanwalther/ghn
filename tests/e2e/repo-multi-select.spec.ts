@@ -81,6 +81,9 @@ test.describe("sidebar multi-select", () => {
       .click({ modifiers: ["Shift"] });
     await expect(sidebar.getByRole("status").first()).toHaveText(/3 selected/);
 
+    // The status updates before the filtered list finishes loading; wait for
+    // the rows so the baseline is the loaded list, not the loading state.
+    await expect(inboxRows(page)).toHaveCount(30);
     const before = await inboxRows(page).count();
     await sidebar
       .getByRole("button", { name: "Filter by acme/api" })
