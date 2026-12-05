@@ -590,6 +590,10 @@ function SelectionBar({
   React.useEffect(() => {
     if (!refocus.current || count > 0) return;
     refocus.current = false;
+    // Only when focus went down with Clear: if the user has moved on (Tab
+    // to the search box), leave it where they put it.
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
     const target =
       undoRef.current ??
       document.querySelector<HTMLElement>(`[data-all-row="${list}"]`) ??

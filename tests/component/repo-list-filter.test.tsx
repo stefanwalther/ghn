@@ -1147,10 +1147,26 @@ describe("FilterSidebar previews, undo, and list keys", () => {
 
   test("a pointer Clear leaves focus alone", () => {
     render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    const search = screen.getByRole("searchbox", { name: "Filter repositories" });
+    act(() => search.focus());
     fireEvent.click(screen.getByRole("button", { name: "Clear repository selection" }), {
       detail: 1,
     });
-    expect(screen.getByRole("button", { name: /^Undo/ })).not.toHaveFocus();
+    expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+    expect(search).toHaveFocus();
+  });
+
+  test("a keyboard Clear does not take focus back once the user moved on", () => {
+    const { deliver } = routed(["acme--web", "other--docs"]);
+    const clear = screen.getByRole("button", { name: "Clear repository selection" });
+    act(() => clear.focus());
+    fireEvent.click(clear, { detail: 0 });
+    // Tab to the search box before the route shows the cleared selection.
+    const search = screen.getByRole("searchbox", { name: "Filter repositories" });
+    act(() => search.focus());
+    deliver([]);
+    expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+    expect(search).toHaveFocus();
   });
 
   test("the undo countdown starts when Undo appears, not at the click", () => {
