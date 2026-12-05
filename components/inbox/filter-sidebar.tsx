@@ -310,6 +310,8 @@ function useListSelection(
     preview: (target: string, gesture: SelectionGesture) =>
       applySelectionGesture(order, current(), target, gesture).selected,
     selectAll: () => run((state) => selectAllVisible(order, state)),
+    /** The live selection, including one the route has not shown yet. */
+    selected: () => current().selected,
     /** Sets the whole selection: Clear, "All", Escape ([]) and Undo. */
     replace: (next: string[], recordUndo = true) =>
       run(
@@ -432,7 +434,7 @@ function SelectableRow({
         }
         // Escape clears this list; with nothing selected it falls through
         // so it can still close whatever else is open.
-        if (e.key === "Escape" && keys?.hasSelection) {
+        if (e.key === "Escape" && keys?.hasSelection()) {
           e.preventDefault();
           e.stopPropagation();
           keys.clear();
@@ -533,7 +535,8 @@ interface RowPointer {
 
 /** Keyboard commands that act on a whole list. */
 interface ListKeys {
-  hasSelection: boolean;
+  /** Read when the key is pressed, so a selection still on its way counts. */
+  hasSelection: () => boolean;
   selectAll: () => void;
   clear: () => void;
   /** Keyboard range from the focused row to another row. */
@@ -712,6 +715,9 @@ function SelectionBar({
           type="button"
           aria-label={clearLabel}
           title="Clear selection (Esc)"
+          // A pointer press must not pull focus here first: Clear unmounts
+          // once the selection empties, and focus would drop to the page.
+          onMouseDown={(e) => e.preventDefault()}
           onClick={(e) => {
             // detail is 0 for Enter/Space activation, 1+ for a pointer click.
             refocus.current = e.detail === 0;
@@ -1241,13 +1247,13 @@ export function FilterSidebar({
   const typePointer = pointerFor("types");
   const repoPointer = pointerFor("repos");
   const typeKeys: ListKeys = {
-    hasSelection: activeTypeList.length > 0,
+    hasSelection: () => typeSelection.selected().length > 0,
     selectAll: typeSelection.selectAll,
     clear: () => typeSelection.replace([]),
     extend: typeSelection.extend,
   };
   const repoKeys: ListKeys = {
-    hasSelection: activeRepoList.length > 0,
+    hasSelection: () => repoSelection.selected().length > 0,
     selectAll: repoSelection.selectAll,
     clear: () => repoSelection.replace([]),
     extend: repoSelection.extend,

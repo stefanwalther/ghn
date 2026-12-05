@@ -1265,6 +1265,22 @@ describe("FilterSidebar previews, undo, and list keys", () => {
     expect(screen.queryByRole("button", { name: /^Undo/ })).not.toBeInTheDocument();
   });
 
+  test("pressing Clear with the pointer does not take focus", () => {
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    const clear = screen.getByRole("button", { name: "Clear repository selection" });
+    // fireEvent returns false when the default (focusing the button) was prevented.
+    expect(fireEvent.mouseDown(clear)).toBe(false);
+  });
+
+  test("Escape clears a selection the route has not shown yet", () => {
+    const { sent } = routed();
+    fireEvent.click(row("acme/web"));
+    expect(sent.at(-1)).toEqual(["acme--web"]);
+    const esc = fireEvent.keyDown(row("acme/web"), { key: "Escape" });
+    expect(esc).toBe(false);
+    expect(sent.at(-1)).toEqual([]);
+  });
+
   test("clicking the shown row in the Quiet view still reports, to leave Quiet", () => {
     const onRepos = vi.fn();
     render(<Harness initialRepos={["acme--web"]} onRepos={onRepos} quietActive />);
