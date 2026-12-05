@@ -320,22 +320,16 @@ function InboxView() {
   /** The quiet digest list takes over the main column until a real filter is picked. */
   const [quietView, setQuietView] = React.useState(false);
 
-  function selectType(type: string) {
+  // The sidebar lists own their selection gestures and hand back the
+  // complete next set; an empty list means "all".
+  function setTypeSelection(types: string[]) {
     setQuietView(false);
-    if (type === "all") {
-      setFilters({ ...filters, types: [] });
-      return;
-    }
-    setFilters({ ...filters, types: toggleInList(filters.types, type) });
+    setFilters({ ...filters, types });
   }
 
-  function selectRepo(repo: string) {
+  function setRepoSelection(repos: string[]) {
     setQuietView(false);
-    if (repo === "all") {
-      setFilters({ ...filters, repos: [] });
-      return;
-    }
-    setFilters({ ...filters, repos: toggleInList(filters.repos, repo) });
+    setFilters({ ...filters, repos });
   }
 
   function showQuietDigests() {
@@ -1445,8 +1439,8 @@ function InboxView() {
             activeType={filters.types}
             repos={repoFacets}
             activeRepo={filters.repos}
-            onType={selectType}
-            onRepo={selectRepo}
+            onTypesChange={setTypeSelection}
+            onReposChange={setRepoSelection}
             repoFilter={repoListFilter}
             onRepoFilterChange={setRepoListFilter}
             onSnooze={snoozeRepo}

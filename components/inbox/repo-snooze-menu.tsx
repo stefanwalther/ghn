@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { createPortal } from "react-dom";
-import { CalendarClock, Check, CheckCheck, ChevronRight, Clock, ExternalLink, Link2, MailOpen, MoreHorizontal } from "lucide-react";
+import { CalendarClock, Check, CheckCheck, ChevronDown, ChevronRight, Clock, ExternalLink, Link2, MailOpen, MoreHorizontal } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
 import { snoozePresets } from "@/lib/snooze";
@@ -796,6 +796,7 @@ export function RepoBulkMenu({
   contextAnchor,
   onContextClose,
   onVisibilityReset,
+  triggerText,
 }: {
   targets: RepoBulkTarget[];
   summary: RepoSelectionSummary;
@@ -818,6 +819,8 @@ export function RepoBulkMenu({
   contextAnchor?: { x: number; y: number } | null;
   onContextClose?: () => void;
   onVisibilityReset?: () => void;
+  /** Renders a labelled text button instead of the hover "..." icon. */
+  triggerText?: string;
 }) {
   const ids = targets.map((t) => t.id);
   const count = targets.length;
@@ -1004,11 +1007,20 @@ export function RepoBulkMenu({
             else openMenu();
           }}
           className={cn(
-            "shrink-0 cursor-pointer rounded-md p-1.5 text-muted-foreground transition-opacity duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+            triggerText
+              ? "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-input bg-card px-2 py-0.5 text-xs font-medium text-card-foreground transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              : "shrink-0 cursor-pointer rounded-md p-1.5 text-muted-foreground transition-opacity duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
             triggerClassName
           )}
         >
-          <MoreHorizontal className="h-4 w-4" aria-hidden />
+          {triggerText ? (
+            <>
+              <span>{triggerText}</span>
+              <ChevronDown className="h-3.5 w-3.5" aria-hidden />
+            </>
+          ) : (
+            <MoreHorizontal className="h-4 w-4" aria-hidden />
+          )}
         </button>
       </HintTooltip>
       {open

@@ -757,8 +757,8 @@ describe("FilterSidebar", () => {
       activeType: "all",
       repos: repoFacets,
       activeRepo: "all",
-      onType: vi.fn(),
-      onRepo: vi.fn(),
+      onTypesChange: vi.fn(),
+      onReposChange: vi.fn(),
       ...overrides,
     };
     render(<FilterSidebar {...props} />);
@@ -778,17 +778,15 @@ describe("FilterSidebar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Filter by Mention" }));
 
-    expect(props.onType).toHaveBeenCalledWith("mention");
+    expect(props.onTypesChange).toHaveBeenCalledWith(["mention"]);
   });
 
-  test("reports the toggle when the active type is chosen again", () => {
+  test("Cmd+click on the active type removes it, landing back on all", () => {
     const props = renderSidebar({ activeType: "mention" });
 
-    fireEvent.click(screen.getByRole("button", { name: "Filter by Mention" }));
+    fireEvent.click(screen.getByRole("button", { name: "Filter by Mention" }), { metaKey: true });
 
-    // Multi-select: the sidebar reports the toggled value; the parent
-    // removes it, which lands back on all when the set empties.
-    expect(props.onType).toHaveBeenCalledWith("mention");
+    expect(props.onTypesChange).toHaveBeenCalledWith([]);
   });
 
   test("marks the active type as current", () => {
@@ -1000,7 +998,7 @@ describe("FilterSidebar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Filter by acme/web" }));
 
-    expect(props.onRepo).toHaveBeenCalledWith("acme--web");
+    expect(props.onReposChange).toHaveBeenCalledWith(["acme--web"]);
   });
 
   test("a rhythm choice reports the repo and rhythm from the sidebar menu", () => {
@@ -1038,7 +1036,7 @@ describe("FilterSidebar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Show all" }));
 
-    expect(props.onType).toHaveBeenCalledWith("all");
+    expect(props.onTypesChange).toHaveBeenCalledWith([]);
   });
 
   test("selects every repository from the show-all entry", () => {
@@ -1046,7 +1044,7 @@ describe("FilterSidebar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Show all repositories" }));
 
-    expect(props.onRepo).toHaveBeenCalledWith("all");
+    expect(props.onReposChange).toHaveBeenCalledWith([]);
   });
 
   test("collapses and expands the repositories section", () => {
@@ -1818,8 +1816,8 @@ describe("RepoSnoozeMenu", () => {
         activeType="all"
         repos={[{ id: "acme--web", fullName: "acme/web", main: 1, quiet: 0, isSnoozed: false }]}
         activeRepo="all"
-        onType={vi.fn()}
-        onRepo={vi.fn()}
+        onTypesChange={vi.fn()}
+        onReposChange={vi.fn()}
         onSnooze={vi.fn()}
       />
     );
@@ -1839,8 +1837,8 @@ describe("RepoSnoozeMenu", () => {
         activeType="all"
         repos={[{ id: "acme--web", fullName: "acme/web", main: 1, quiet: 0, isSnoozed: false }]}
         activeRepo="all"
-        onType={vi.fn()}
-        onRepo={vi.fn()}
+        onTypesChange={vi.fn()}
+        onReposChange={vi.fn()}
         onSnooze={vi.fn()}
         onMarkAllDone={onMarkAllDone}
         onMarkAllRead={vi.fn()}

@@ -1,15 +1,25 @@
 "use client";
 
 import * as React from "react";
-import { ChevronDown } from "lucide-react";
+import { Check, ChevronDown, Minus, Plus, Undo2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { RepoBulkMenu, RepoSnoozeMenu, useRowVisibility } from "@/components/inbox/repo-snooze-menu";
 import type { RepoBulkTarget } from "@/components/inbox/repo-snooze-menu";
 import type { DigestGroup } from "@/components/inbox/digest-section";
 import { rankSearch } from "@/lib/search";
 import { stripScopePrefix } from "@/lib/palette-commands";
-import { nextSelection, rangeSelection, summarizeRepoSelection } from "@/lib/inbox-state";
+import { summarizeRepoSelection } from "@/lib/inbox-state";
 import type { RepoSelectionSummary } from "@/lib/inbox-state";
+import {
+  applySelectionGesture,
+  extendSelection,
+  gestureForClick,
+  selectAllVisible,
+  selectionDiff,
+  selectionKey,
+  type ListSelection,
+  type SelectionGesture,
+} from "@/lib/list-selection";
 import { cn } from "@/lib/utils";
 
 export interface TypeFacet {
@@ -37,45 +47,6 @@ export interface RepoFacet {
   rhythm?: string;
 }
 
-function SidebarButton({
-  active,
-  selected,
-  rowId,
-  onClick,
-  label,
-  children,
-  className,
-}: {
-  active: boolean;
-  selected?: boolean;
-  /** Repository id; rendered as data-repo-row for arrow-key focus moves. */
-  rowId?: string;
-  onClick: (e: React.MouseEvent) => void;
-  label: string;
-  children: React.ReactNode;
-  className?: string;
-}) {
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      aria-current={active ? "true" : undefined}
-      aria-pressed={rowId === undefined ? undefined : (selected ?? false)}
-      data-repo-row={rowId}
-      onClick={onClick}
-      className={cn(
-        "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-3 py-1.5 text-left text-sm transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-        active && "bg-sidebar-accent text-sidebar-accent-foreground",
-        selected && !active && "bg-accent/60 text-accent-foreground",
-        selected && active && "ring-2 ring-inset ring-ring",
-        className
-      )}
-    >
-      {children}
-    </button>
-  );
-}
-
 /** Bulk intent handlers plus the resolved selection, or null for single menus. */
 export interface RepoBulkContext {
   members: RepoBulkTarget[];
@@ -84,23 +55,603 @@ export interface RepoBulkContext {
   onRhythm: (ids: string[], rhythm: string) => void;
   rhythmDisabled?: boolean;
   onMarkAllDone: (ids: string[]) => void;
-  markAllDoneDisabled?: boolean;
   onMarkAllRead: (ids: string[]) => void;
-  markAllReadDisabled?: boolean;
   onCopied?: (ids: string[], ok: boolean) => void;
   /** True when any selected member has an update in flight. */
   anyBusy: boolean;
 }
 
-/** One repository filter row with hover actions and a right-click menu. */
+// One look for "this row narrows the inbox", shared by every list so a
+// selected type and a selected repository read the same. The tint, the
+// filled checkbox, and the weight each carry the state on their own, so it
+// stays visible in every theme, including ones whose accent is near-white.
+const ROW_BASE =
+  "group/row relative flex w-full select-none items-center rounded-md text-sm transition-colors duration-150 has-[[data-row-main]:focus-visible]:ring-2 has-[[data-row-main]:focus-visible]:ring-ring";
+const ROW_IDLE = "text-foreground/90 hover:bg-accent hover:text-accent-foreground";
+const ROW_SELECTED = "bg-primary/15 font-medium text-foreground hover:bg-primary/25";
+// Live preview while Shift or Cmd/Ctrl is held over a row: what the click
+// would add gets a dashed outline, what it would drop fades and strikes out.
+const ROW_PREVIEW_ADD =
+  "bg-primary/10 text-foreground outline-1 outline-dashed -outline-offset-1 outline-primary/60";
+const ROW_PREVIEW_REMOVE = "opacity-55";
+
+/** What a modified click on the hovered row would do to this row. */
+type RowPreview = "add" | "remove" | null;
+
+/** Square checkbox glyph; matches the multi-select dropdown checkboxes. */
+function CheckGlyph({ checked, preview = null }: { checked: boolean; preview?: RowPreview }) {
+  return (
+    <span
+      aria-hidden="true"
+      data-preview={preview ?? undefined}
+      className={cn(
+        "flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors duration-150",
+        preview === "add"
+          ? "border-primary bg-primary/25 text-primary"
+          : preview === "remove"
+            ? "border-primary bg-transparent text-primary"
+            : checked
+              ? "border-primary bg-primary text-primary-foreground"
+              : "border-muted-foreground/50 bg-transparent group-hover/row:border-accent-foreground/60"
+      )}
+    >
+      {preview === "add" ? (
+        <Plus className="h-3 w-3 stroke-[2.75]" />
+      ) : preview === "remove" ? (
+        <Minus className="h-3 w-3 stroke-[2.75]" />
+      ) : checked ? (
+        <Check className="h-3 w-3 stroke-[2.75]" />
+      ) : null}
+    </span>
+  );
+}
+
+const UNDO_MS = 10_000;
+
+/** True while the pointer or focus is on a selection bar. */
+function isSelectionBarHeld(): boolean {
+  const active = document.activeElement;
+  if (active?.closest?.("[data-selection-bar]")) return true;
+  try {
+    return document.querySelector("[data-selection-bar]:hover") !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Calls onExpire `ms` after `token` appears. Pausing keeps the time left,
+ * resuming continues from there, and a new token starts over.
+ */
+function usePausableExpiry(token: object | null, ms: number, paused: boolean, onExpire: () => void) {
+  const remaining = React.useRef(ms);
+  const expire = React.useRef(onExpire);
+  expire.current = onExpire;
+  React.useEffect(() => {
+    remaining.current = ms;
+  }, [token, ms]);
+  React.useEffect(() => {
+    if (!token || paused) return;
+    const started = Date.now();
+    const timer = window.setTimeout(() => expire.current(), remaining.current);
+    return () => {
+      window.clearTimeout(timer);
+      remaining.current = Math.max(0, remaining.current - (Date.now() - started));
+    };
+  }, [token, paused]);
+}
+
+/**
+ * Tracks whether Shift or Cmd/Ctrl is held, but only while the pointer is
+ * over the sidebar, so typing elsewhere never re-renders it.
+ */
+function useHeldModifiers(active: boolean) {
+  const [held, setHeld] = React.useState({ shift: false, mod: false });
+  const sync = React.useCallback(
+    (e: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }) => {
+      const shift = e.shiftKey;
+      const mod = e.metaKey || e.ctrlKey;
+      setHeld((prev) => (prev.shift === shift && prev.mod === mod ? prev : { shift, mod }));
+    },
+    []
+  );
+  React.useEffect(() => {
+    const reset = () => setHeld((prev) => (prev.shift || prev.mod ? { shift: false, mod: false } : prev));
+    if (!active) {
+      reset();
+      return;
+    }
+    window.addEventListener("keydown", sync);
+    window.addEventListener("keyup", sync);
+    window.addEventListener("blur", reset);
+    return () => {
+      window.removeEventListener("keydown", sync);
+      window.removeEventListener("keyup", sync);
+      window.removeEventListener("blur", reset);
+    };
+  }, [active, sync]);
+  return { held, sync };
+}
+
+/**
+ * Selection state for one sidebar list. The selected ids come from the
+ * inbox filter (the URL); only the anchor and the range base live here.
+ * They reset whenever the filter changes from somewhere else (palette,
+ * thread menu, "All"), so a stale anchor never shapes the next range.
+ */
+function useListSelection(
+  order: string[],
+  selected: string[],
+  onChange: (next: string[]) => void
+) {
+  const memo = React.useRef<{
+    anchor: string | null;
+    base: string[];
+    /** Key of the selection last sent to onChange, or null. */
+    emitted: string | null;
+    /** That selection itself, used until the prop catches up. */
+    pending: string[];
+    /** Key of the prop when it was sent. */
+    sentFrom: string | null;
+  }>({ anchor: null, base: [], emitted: null, pending: [], sentFrom: null });
+  const key = selectionKey(selected);
+
+  function current(): ListSelection {
+    const m = memo.current;
+    if (m.emitted === key) return { selected, anchor: m.anchor, base: m.base };
+    // The page applies the filter through the router, so the prop can lag
+    // a fast second gesture (key repeat on Shift+Down). While the prop still
+    // shows what it showed when we sent, build on what we sent.
+    if (m.emitted !== null && m.sentFrom === key) {
+      return { selected: m.pending, anchor: m.anchor, base: m.base };
+    }
+    // The filter changed elsewhere. A single selection still makes a
+    // natural anchor so Shift+click right after works as expected.
+    return { selected, anchor: selected.length === 1 ? (selected[0] as string) : null, base: [] };
+  }
+
+  function emit(from: ListSelection, next: ListSelection) {
+    const nextKey = selectionKey(next.selected);
+    memo.current = {
+      anchor: next.anchor,
+      base: next.base,
+      emitted: nextKey,
+      pending: next.selected,
+      sentFrom: key,
+    };
+    if (nextKey !== selectionKey(from.selected)) onChange(next.selected);
+  }
+
+  function run(step: (state: ListSelection) => ListSelection) {
+    const state = current();
+    emit(state, step(state));
+  }
+
+  return {
+    apply: (target: string, gesture: SelectionGesture) =>
+      run((state) => applySelectionGesture(order, state, target, gesture)),
+    /** Keyboard range from the focused row to `target`. */
+    extend: (origin: string, target: string) =>
+      run((state) => extendSelection(order, state, origin, target)),
+    /** The selection a gesture would produce, without applying it. */
+    preview: (target: string, gesture: SelectionGesture) =>
+      applySelectionGesture(order, current(), target, gesture).selected,
+    selectAll: () => run((state) => selectAllVisible(order, state)),
+  };
+}
+
+/** Moves focus within one list; returns the newly focused row's id. */
+function focusSibling(
+  list: string,
+  from: string,
+  delta: 1 | -1 | "first" | "last"
+): string | null {
+  const rows = [
+    ...document.querySelectorAll<HTMLElement>(`[data-filter-list="${list}"][data-filter-id]`),
+  ];
+  const idx = rows.findIndex((el) => el.dataset.filterId === from);
+  const next =
+    delta === "first"
+      ? rows[0]
+      : delta === "last"
+        ? rows[rows.length - 1]
+        : idx === -1
+          ? undefined
+          : rows[idx + delta];
+  if (!next || next.dataset.filterId === from) return null;
+  next.focus();
+  return next.dataset.filterId ?? null;
+}
+
+/**
+ * One selectable row: checkbox, label, counts, optional actions menu.
+ *
+ * Mouse: click selects only this row, the checkbox or Cmd/Ctrl+click adds or
+ * removes it, Shift+click selects a range. Keyboard on the focused row:
+ * Enter selects only it, Space toggles it, Shift+Arrow extends the range,
+ * Arrow keys and Home/End move between rows, Cmd/Ctrl+A selects every row,
+ * Escape clears the list.
+ */
+function SelectableRow({
+  list,
+  id,
+  name,
+  ariaLabel,
+  selected,
+  onGesture,
+  onContextMenu,
+  rowHandlers,
+  children,
+  trailing,
+  menu,
+  preview = null,
+  pointer,
+  keys,
+}: {
+  list: string;
+  id: string;
+  name: string;
+  ariaLabel: string;
+  selected: boolean;
+  onGesture: (id: string, gesture: SelectionGesture) => void;
+  /** What the modified click under the pointer would do to this row. */
+  preview?: RowPreview;
+  /** Hover tracking that drives the previews. */
+  pointer?: RowPointer;
+  /** List-wide keyboard commands. */
+  keys?: ListKeys;
+  /** Plain right-click; macOS Ctrl+click is turned into a toggle first. */
+  onContextMenu?: (e: React.MouseEvent) => void;
+  rowHandlers?: React.HTMLAttributes<HTMLDivElement>;
+  children: React.ReactNode;
+  trailing?: React.ReactNode;
+  menu?: React.ReactNode;
+}) {
+  // macOS reports Ctrl+click as a context-menu event, never as a click.
+  // Treat it as the toggle the user asked for; a later click event with
+  // Ctrl held (some browsers send both) must not toggle it straight back.
+  const ctrlToggleAt = React.useRef(0);
+
+  return (
+    <div
+      className={cn(
+        ROW_BASE,
+        selected ? ROW_SELECTED : ROW_IDLE,
+        preview === "add" && ROW_PREVIEW_ADD,
+        preview === "remove" && ROW_PREVIEW_REMOVE
+      )}
+      data-preview={preview ?? undefined}
+      {...rowHandlers}
+      onMouseEnter={(e) => {
+        rowHandlers?.onMouseEnter?.(e);
+        pointer?.enter(id, e);
+      }}
+      onMouseMove={(e) => pointer?.move(e)}
+      onMouseLeave={(e) => {
+        rowHandlers?.onMouseLeave?.(e);
+        pointer?.leave(id);
+      }}
+      onContextMenu={(e) => {
+        if ((e.target as HTMLElement | null)?.closest?.('[role="menu"]')) return;
+        if (e.ctrlKey && e.button === 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          ctrlToggleAt.current = Date.now();
+          onGesture(id, e.shiftKey ? "range" : "toggle");
+          return;
+        }
+        onContextMenu?.(e);
+      }}
+    >
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={selected}
+        aria-label={`Select ${name}`}
+        title={selected ? "Remove from filter (⌘-click)" : "Add to filter (⌘-click)"}
+        tabIndex={-1}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (e.ctrlKey && Date.now() - ctrlToggleAt.current < 500) return;
+          onGesture(id, e.shiftKey ? "range" : "toggle");
+        }}
+        className="flex shrink-0 cursor-pointer items-center self-stretch py-1.5 pr-2 pl-3"
+      >
+        <CheckGlyph checked={selected} preview={preview} />
+      </button>
+      <button
+        type="button"
+        data-row-main
+        data-filter-list={list}
+        data-filter-id={id}
+        data-repo-row={list === "repos" ? id : undefined}
+        aria-label={ariaLabel}
+        aria-pressed={selected}
+        aria-current={selected ? "true" : undefined}
+        onClick={(e) => {
+          if (e.ctrlKey && Date.now() - ctrlToggleAt.current < 500) return;
+          onGesture(id, gestureForClick(e));
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            // Handle activation here so modifier flags are never lost to a
+            // synthesized click.
+            e.preventDefault();
+            onGesture(
+              id,
+              e.shiftKey
+                ? "range"
+                : e.metaKey || e.ctrlKey || e.key === " "
+                  ? "toggle"
+                  : "only"
+            );
+            return;
+          }
+          if (
+            e.key === "ArrowDown" ||
+            e.key === "ArrowUp" ||
+            e.key === "Home" ||
+            e.key === "End"
+          ) {
+            e.preventDefault();
+            // The inbox list owns window-level arrow keys; keep these here.
+            e.stopPropagation();
+            const delta =
+              e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : e.key === "Home" ? "first" : "last";
+            const next = focusSibling(list, id, delta);
+            if (next && e.shiftKey) {
+              if (keys) keys.extend(id, next);
+              else onGesture(next, "range");
+            }
+            return;
+          }
+          if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "a" && keys) {
+            e.preventDefault();
+            e.stopPropagation();
+            keys.selectAll();
+            return;
+          }
+          // Escape clears this list; with nothing selected it falls through
+          // so it can still close whatever else is open.
+          if (e.key === "Escape" && keys?.hasSelection) {
+            e.preventDefault();
+            e.stopPropagation();
+            keys.clear();
+          }
+        }}
+        className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 py-1.5 pr-3 text-left focus-visible:outline-none"
+      >
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate",
+            preview === "remove" && "line-through decoration-foreground/50"
+          )}
+          title={name}
+        >
+          {children}
+        </span>
+        {trailing}
+      </button>
+      {menu}
+    </div>
+  );
+}
+
+type ListName = "types" | "repos";
+
+/** Pointer callbacks a row reports to its list for live previews. */
+interface RowPointer {
+  enter: (id: string, e: React.MouseEvent) => void;
+  move: (e: React.MouseEvent) => void;
+  leave: (id: string) => void;
+}
+
+/** Keyboard commands that act on a whole list. */
+interface ListKeys {
+  hasSelection: boolean;
+  selectAll: () => void;
+  clear: () => void;
+  /** Keyboard range from the focused row to another row. */
+  extend: (origin: string, target: string) => void;
+}
+
+/** "All" row at the top of a list: checked when nothing narrows it. */
+function AllRow({
+  checked,
+  ariaLabel,
+  label,
+  count,
+  onClick,
+  showCheck = true,
+}: {
+  checked: boolean;
+  ariaLabel: string;
+  label: string;
+  count: number;
+  onClick: () => void;
+  /** False for view switches that are not part of a filter selection. */
+  showCheck?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={ariaLabel}
+      aria-pressed={checked}
+      aria-current={checked ? "true" : undefined}
+      onClick={onClick}
+      className={cn(
+        ROW_BASE,
+        "cursor-pointer gap-2 py-1.5 pr-3 pl-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        checked ? ROW_SELECTED : ROW_IDLE
+      )}
+    >
+      {showCheck ? <CheckGlyph checked={checked} /> : null}
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      <Badge variant="muted">{count}</Badge>
+    </button>
+  );
+}
+
+/**
+ * Sits under a list header while that list narrows the inbox. Says how
+ * many rows are selected, previews what a held Shift or Cmd click would
+ * change, hints at the next gesture, and offers Undo after a click or
+ * Clear dropped several selections at once.
+ *
+ * The status line stays mounted: a live region that appears with its
+ * first message is not announced reliably.
+ */
+function SelectionBar({
+  count,
+  noun,
+  previewCount,
+  undo,
+  undoId,
+  onUndo,
+  undoPaused = false,
+  onHoldChange,
+  onClear,
+  clearLabel,
+  actions,
+}: {
+  count: number;
+  noun: [singular: string, plural: string];
+  /** Selection size the held-modifier click would produce, if different. */
+  previewCount: number | null;
+  /** How many rows the pending undo would bring back, or null. */
+  undo: number | null;
+  /** Identity of the pending undo; a new one restarts the countdown. */
+  undoId?: number;
+  onUndo: () => void;
+  /** Freezes the undo countdown line. */
+  undoPaused?: boolean;
+  /** Reports pointer or focus entering and leaving the bar. */
+  onHoldChange?: (held: boolean) => void;
+  onClear: () => void;
+  clearLabel: string;
+  actions?: React.ReactNode;
+}) {
+  const shown = count > 0 || undo !== null;
+  const hint =
+    previewCount === null && undo === null && count === 1 ? "⌘-click to add more" : null;
+  return (
+    <div
+      data-selection-bar
+      onMouseEnter={() => onHoldChange?.(true)}
+      onMouseLeave={() => onHoldChange?.(false)}
+      onFocus={() => onHoldChange?.(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) onHoldChange?.(false);
+      }}
+      className={cn(
+        "flex items-center gap-1 px-1 transition-[min-height] duration-150",
+        shown ? "mb-1 min-h-7" : "h-0 overflow-hidden"
+      )}
+    >
+      <p
+        role="status"
+        className="flex min-w-0 flex-1 items-baseline gap-1.5 truncate px-2 text-xs font-medium text-foreground"
+      >
+        {count > 0 ? (
+          <span className="shrink-0">
+            {count} selected
+            <span className="sr-only"> {count === 1 ? noun[0] : noun[1]}</span>
+          </span>
+        ) : undo !== null ? (
+          <span className="shrink-0">Selection cleared</span>
+        ) : null}
+        {previewCount !== null ? (
+          <span aria-hidden="true" className="shrink-0 text-primary" data-preview-count>
+            → {previewCount}
+          </span>
+        ) : hint ? (
+          <span aria-hidden="true" className="truncate font-normal text-muted-foreground">
+            {hint}
+          </span>
+        ) : null}
+      </p>
+      {undo !== null ? (
+        <button
+          type="button"
+          onClick={onUndo}
+          aria-label={`Undo: restore ${undo} ${undo === 1 ? noun[0] : noun[1]}`}
+          title="Restore the previous selection (⌘Z)"
+          className="relative inline-flex shrink-0 cursor-pointer items-center gap-1 overflow-hidden rounded-md bg-primary/15 px-1.5 py-0.5 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-primary/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Undo2 className="h-3.5 w-3.5" aria-hidden />
+          Undo
+          {/* Time left, draining left to right; freezes while held. */}
+          <span
+            key={undoId}
+            aria-hidden="true"
+            data-undo-countdown
+            className="absolute inset-x-0 bottom-0 h-0.5 origin-left bg-primary motion-reduce:hidden"
+            style={{
+              animation: `ghn-undo-countdown ${UNDO_MS}ms linear forwards`,
+              animationPlayState: undoPaused ? "paused" : "running",
+            }}
+          />
+        </button>
+      ) : null}
+      {actions}
+      {count > 0 ? (
+        <button
+          type="button"
+          aria-label={clearLabel}
+          title="Clear selection (Esc)"
+          onClick={onClear}
+          className="inline-flex shrink-0 cursor-pointer items-center rounded-md p-1 text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <X className="h-3.5 w-3.5" aria-hidden />
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function SectionHeader({
+  label,
+  summary,
+  collapsed,
+  ariaName,
+  onToggle,
+}: {
+  label: string;
+  summary?: string;
+  collapsed: boolean;
+  ariaName: string;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-expanded={!collapsed}
+      aria-label={collapsed ? `Expand ${ariaName}` : `Collapse ${ariaName}`}
+      onClick={onToggle}
+      className="mb-1 flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-3 py-1 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <span className="min-w-0 truncate text-left">
+        {label}
+        {collapsed && summary ? ` · ${summary}` : ""}
+      </span>
+      <ChevronDown
+        className={cn(
+          "h-3.5 w-3.5 shrink-0 transition-transform duration-150",
+          collapsed && "-rotate-90"
+        )}
+        aria-hidden
+      />
+    </button>
+  );
+}
+
+/** One repository row: selectable, with hover actions and a right-click menu. */
 function RepoFilterRow({
   repo: r,
-  active,
   selected,
   bulk,
-  onClearSelection,
-  onRowClick,
-  onRowKeyDown,
+  onGesture,
   onSnooze,
   snoozeDisabled,
   onRhythm,
@@ -112,16 +663,18 @@ function RepoFilterRow({
   onMarkAllRead,
   markAllReadBusy,
   onCopied,
+  preview,
+  pointer,
+  keys,
 }: {
   repo: RepoFacet;
-  active: boolean;
-  /** Whether this row is part of the multi-selection. */
   selected: boolean;
-  /** Resolved bulk context; null renders the single-row menu. */
+  preview?: RowPreview;
+  pointer?: RowPointer;
+  keys?: ListKeys;
+  /** Group context when several repositories are selected; null otherwise. */
   bulk: RepoBulkContext | null;
-  onClearSelection: () => void;
-  onRowClick: (repo: RepoFacet, e: React.MouseEvent) => void;
-  onRowKeyDown: (repo: RepoFacet, e: React.KeyboardEvent) => void;
+  onGesture: (id: string, gesture: SelectionGesture) => void;
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
   snoozeDisabled?: boolean;
   onRhythm?: (id: string, rhythm: string) => void;
@@ -137,119 +690,118 @@ function RepoFilterRow({
 }) {
   const { visible, reset, rowHandlers } = useRowVisibility();
   const [contextAnchor, setContextAnchor] = React.useState<{ x: number; y: number } | null>(null);
-  const [bulkAnchor, setBulkAnchor] = React.useState<{ x: number; y: number } | null>(null);
-  // A selected row with a bulk context opens the combined menu; anywhere
-  // else the prior selection clears and the single-row menu targets one repo.
-  const isBulkTarget = selected && bulk !== null;
+  // Acting on a selected row acts on the whole selection, the way Finder and
+  // every mail client behave. An unselected row only ever acts on itself
+  // and never changes the selection behind it.
+  const groupTarget = selected && bulk !== null;
+  const hasMenu = groupTarget || Boolean(onSnooze || onRhythm);
   const pendingTotal = r.main + r.quiet;
   // Actionable counts fall back to the visible total for payloads that
-  // predate the facet fields (tests, cached responses).
-  // Readable and pendingAll are repo-wide (ignore the current filter) so
-  // they stay correct for repos hidden by it; pending/unread describe the
-  // current view and come next in the fallback chain.
+  // predate the facet fields (tests, cached responses). Readable and
+  // pendingAll are repo-wide (ignore the current filter) so they stay
+  // correct for repos hidden by it.
   const doneable = r.pendingAll ?? r.pending ?? pendingTotal;
   const readable = r.readable ?? r.unread ?? pendingTotal;
   const repoBusy = busyRepoIds?.has(r.id) ?? false;
   const doneBusy = repoBusy || (markAllDoneBusy ?? false);
   const readBusy = repoBusy || (markAllReadBusy ?? false);
+  const triggerStyle: React.CSSProperties = {
+    position: "absolute",
+    top: "50%",
+    right: 4,
+    transform: "translateY(-50%)",
+  };
+  // The actions trigger sits where the counts are; hide the counts while it
+  // shows so the two never overlap on a tinted (selected) row.
+  const countsHidden = hasMenu && (visible || contextAnchor !== null);
+
   return (
-    <div
-      className="relative"
-      {...rowHandlers}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (isBulkTarget) setBulkAnchor({ x: e.clientX, y: e.clientY });
-        else {
-          onClearSelection();
-          setContextAnchor({ x: e.clientX, y: e.clientY });
-        }
-      }}
-      // Row-level keyboard handling covers the filter button and the
-      // hover "..." trigger alike: Escape with the trigger focused clears
-      // the selection after the menu closed, and Shift+Arrow never reaches
-      // the inbox list behind the sidebar.
-      onKeyDown={(e) => onRowKeyDown(r, e)}
-    >
-      <SidebarButton
-        active={active}
-        selected={selected}
-        rowId={r.id}
-        label={`Filter by ${r.fullName}`}
-        onClick={(e) => onRowClick(r, e)}
-        className="min-w-0 flex-1"
-      >
-        <span className="min-w-0 flex-1 truncate" title={r.fullName}>
-          {r.fullName}
-          {r.isSnoozed && !snoozedSection ? " · snoozed" : ""}
-        </span>
-        <span className="flex items-center gap-1">
-          {r.quiet > 0 ? (
-            <span className="text-xs text-muted-foreground">+{r.quiet}</span>
-          ) : null}
+    <SelectableRow
+      list="repos"
+      id={r.id}
+      name={r.fullName}
+      ariaLabel={`Filter by ${r.fullName}`}
+      selected={selected}
+      onGesture={onGesture}
+      preview={preview}
+      pointer={pointer}
+      keys={keys}
+      rowHandlers={rowHandlers}
+      onContextMenu={
+        hasMenu
+          ? (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setContextAnchor({ x: e.clientX, y: e.clientY });
+            }
+          : undefined
+      }
+      trailing={
+        <span
+          className={cn(
+            "flex items-center gap-1 transition-opacity duration-150",
+            countsHidden && "opacity-0"
+          )}
+        >
+          {r.quiet > 0 ? <span className="text-xs text-muted-foreground">+{r.quiet}</span> : null}
           <Badge variant="muted">{r.main}</Badge>
         </span>
-      </SidebarButton>
-      {isBulkTarget && bulk ? (
-        <RepoBulkMenu
-          targets={bulk.members}
-          summary={bulk.summary}
-          anchorId={r.id}
-          disabled={snoozeDisabled}
-          onSnooze={bulk.onSnooze}
-          onRhythm={bulk.onRhythm}
-          rhythmDisabled={bulk.rhythmDisabled ?? snoozeDisabled}
-          bulkBusy={bulk.anyBusy}
-          onMarkAllDone={bulk.onMarkAllDone}
-          markAllDoneDisabled={bulk.markAllDoneDisabled ?? (doneBusy || bulk.anyBusy)}
-          onMarkAllRead={bulk.onMarkAllRead}
-          markAllReadDisabled={bulk.markAllReadDisabled ?? (readBusy || bulk.anyBusy)}
-          onCopied={bulk.onCopied}
-          visible={visible}
-          contextAnchor={bulkAnchor}
-          onContextClose={() => setBulkAnchor(null)}
-          onVisibilityReset={reset}
-          triggerClassName="bg-background"
-          triggerStyle={{
-            position: "absolute",
-            top: "50%",
-            right: 4,
-            transform: "translateY(-50%)",
-          }}
-        />
-      ) : (onSnooze || onRhythm) ? (
-        <RepoSnoozeMenu
-          repoId={r.id}
-          fullName={r.fullName}
-          isSnoozed={r.isSnoozed}
-          disabled={snoozeDisabled}
-          onSnooze={onSnooze}
-          currentRhythm={r.rhythm}
-          onRhythm={onRhythm}
-          rhythmDisabled={rhythmDisabled ?? snoozeDisabled}
-          onMarkAllDone={onMarkAllDone}
-          markAllDoneDisabled={doneBusy || doneable === 0}
-          markAllDoneCount={doneable}
-          markAllDoneMain={r.main}
-          markAllDoneQuiet={r.quiet}
-          onMarkAllRead={onMarkAllRead}
-          markAllReadDisabled={readBusy || readable === 0}
-          markAllReadCount={readable}
-          onCopied={onCopied}
-          visible={visible}
-          contextAnchor={contextAnchor}
-          onContextClose={() => setContextAnchor(null)}
-          onVisibilityReset={reset}
-          triggerClassName="bg-background"
-          triggerStyle={{
-            position: "absolute",
-            top: "50%",
-            right: 4,
-            transform: "translateY(-50%)",
-          }}
-        />
+      }
+      menu={
+        groupTarget && bulk ? (
+          <RepoBulkMenu
+            targets={bulk.members}
+            summary={bulk.summary}
+            anchorId={r.id}
+            disabled={snoozeDisabled}
+            onSnooze={bulk.onSnooze}
+            onRhythm={bulk.onRhythm}
+            rhythmDisabled={bulk.rhythmDisabled ?? snoozeDisabled}
+            bulkBusy={bulk.anyBusy}
+            onMarkAllDone={bulk.onMarkAllDone}
+            markAllDoneDisabled={bulk.anyBusy || (markAllDoneBusy ?? false)}
+            onMarkAllRead={bulk.onMarkAllRead}
+            markAllReadDisabled={bulk.anyBusy || (markAllReadBusy ?? false)}
+            onCopied={bulk.onCopied}
+            visible={visible}
+            contextAnchor={contextAnchor}
+            onContextClose={() => setContextAnchor(null)}
+            onVisibilityReset={reset}
+            triggerStyle={triggerStyle}
+          />
+        ) : onSnooze || onRhythm ? (
+          <RepoSnoozeMenu
+            repoId={r.id}
+            fullName={r.fullName}
+            isSnoozed={r.isSnoozed}
+            disabled={snoozeDisabled}
+            onSnooze={onSnooze}
+            currentRhythm={r.rhythm}
+            onRhythm={onRhythm}
+            rhythmDisabled={rhythmDisabled ?? snoozeDisabled}
+            onMarkAllDone={onMarkAllDone}
+            markAllDoneDisabled={doneBusy || doneable === 0}
+            markAllDoneCount={doneable}
+            markAllDoneMain={r.main}
+            markAllDoneQuiet={r.quiet}
+            onMarkAllRead={onMarkAllRead}
+            markAllReadDisabled={readBusy || readable === 0}
+            markAllReadCount={readable}
+            onCopied={onCopied}
+            visible={visible}
+            contextAnchor={contextAnchor}
+            onContextClose={() => setContextAnchor(null)}
+            onVisibilityReset={reset}
+            triggerStyle={triggerStyle}
+          />
+        ) : null
+      }
+    >
+      {r.fullName}
+      {r.isSnoozed && !snoozedSection ? (
+        <span className="font-normal text-muted-foreground"> · snoozed</span>
       ) : null}
-    </div>
+    </SelectableRow>
   );
 }
 
@@ -259,8 +811,8 @@ export function FilterSidebar({
   activeType,
   repos,
   activeRepo,
-  onType,
-  onRepo,
+  onTypesChange,
+  onReposChange,
   onSnooze,
   snoozeDisabled,
   onRhythm,
@@ -288,8 +840,10 @@ export function FilterSidebar({
   repos: RepoFacet[];
   /** Single "all"/id for backward compat, or a multi-select list (empty = all). */
   activeRepo: string | string[];
-  onType: (type: string) => void;
-  onRepo: (repo: string) => void;
+  /** Receives the full next type selection; empty means all types. */
+  onTypesChange: (next: string[]) => void;
+  /** Receives the full next repository selection; empty means all. */
+  onReposChange: (next: string[]) => void;
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
   snoozeDisabled?: boolean;
   onRhythm?: (id: string, rhythm: string) => void;
@@ -301,7 +855,7 @@ export function FilterSidebar({
   onMarkAllRead?: (id: string) => void;
   markAllReadBusy?: boolean;
   onCopied?: (id: string, ok: boolean) => void;
-  /** Bulk fan-out intents; all four enable the combined menu for selections. */
+  /** Group intents; all four enable actions for a multi-repo selection. */
   onBulkSnooze?: (ids: string[], snoozedUntil: number | null) => void;
   onBulkRhythm?: (ids: string[], rhythm: string) => void;
   onBulkDone?: (ids: string[]) => void;
@@ -322,10 +876,6 @@ export function FilterSidebar({
     snoozed: false,
     quiet: false,
   });
-  // Multi-selection working set, independent of the active inbox filter.
-  // Empty means nothing selected; anchorId bases Shift-range extension.
-  const [selected, setSelected] = React.useState<Set<string>>(new Set());
-  const [anchorId, setAnchorId] = React.useState<string | null>(null);
   // Controlled when the inbox wires the palette handoff through; otherwise
   // local so the sidebar works standalone in tests and embeds.
   const [internalFilter, setInternalFilter] = React.useState("");
@@ -370,87 +920,205 @@ export function FilterSidebar({
     : activeRepo === "all"
       ? []
       : [activeRepo];
-  const activeRepoSet = new Set(activeRepoList);
+  const activeRepoKey = selectionKey(activeRepoList);
+  const activeRepoSet = React.useMemo(
+    () => new Set(activeRepoKey ? activeRepoKey.split("\u0000") : []),
+    [activeRepoKey]
+  );
   const activeTypeSet = new Set(activeTypeList);
+  const repoById = React.useMemo(() => new Map(repos.map((r) => [r.id, r])), [repos]);
+  const typeLabel = (v: string) => types.find((t) => t.value === v)?.label ?? v;
+  const repoName = (id: string) => repoById.get(id)?.fullName ?? id;
   const activeTypeLabel =
     activeTypeList.length === 1
-      ? types.find((t) => t.value === activeTypeList[0])?.label
+      ? typeLabel(activeTypeList[0] as string)
       : activeTypeList.length > 1
         ? `${activeTypeList.length} selected`
         : undefined;
   const activeRepoName =
     activeRepoList.length === 1
-      ? repos.find((r) => r.id === activeRepoList[0])?.fullName
+      ? repoName(activeRepoList[0] as string)
       : activeRepoList.length > 1
         ? `${activeRepoList.length} selected`
         : undefined;
-  // Badge shows main, so visibility follows main/quiet only. readable and
-  // pendingAll stay for the row actions (Mark all read/done) but must not
-  // keep a 0-badge row in the list. Every active repo stays pinned so the
-  // current filter never vanishes from under the user.
-  const visibleRepos = repos.filter(
-    (r) => activeRepoSet.has(r.id) || r.main > 0 || r.quiet > 0
-  );
   // Same fuzzy engine as the command palette, so a palette query handed
   // off here behaves identically. Scope qualifiers (`repo:`, `type:`…)
-  // are stripped: this box already lists only repositories, and the
-  // active repo stays pinned so the current filter never vanishes from
-  // under the user.
+  // are stripped: this box already lists only repositories.
   const trimmedQuery = stripScopePrefix(repoQuery).trim();
-  const searchedRepos = trimmedQuery
-    ? rankSearch(trimmedQuery, visibleRepos, (r) => [r.fullName], visibleRepos.length).map(
-        (r) => r.item
-      )
-    : visibleRepos;
-  const listedRepos =
-    activeRepoList.length > 0 && trimmedQuery
-      ? [
-          // Every active repo stays pinned even when the search misses
-          // it: matching rows keep their rank, missing actives go first.
-          ...visibleRepos.filter(
-            (r) => activeRepoSet.has(r.id) && !searchedRepos.some((s) => s.id === r.id)
-          ),
-          ...searchedRepos,
-        ]
-      : searchedRepos;
+  // Memoized: holding Shift or Cmd over the list re-renders the sidebar for
+  // every row the pointer crosses, and the fuzzy ranking need not rerun.
+  const { visibleRepos, listedRepos } = React.useMemo(() => {
+    // Badge shows main, so visibility follows main/quiet only. Every
+    // selected repo stays listed so the current filter never vanishes from
+    // under the user, even at zero.
+    const visible = repos.filter((r) => activeRepoSet.has(r.id) || r.main > 0 || r.quiet > 0);
+    if (!trimmedQuery) return { visibleRepos: visible, listedRepos: visible };
+    const searched = rankSearch(trimmedQuery, visible, (r) => [r.fullName], visible.length).map(
+      (r) => r.item
+    );
+    if (activeRepoSet.size === 0) return { visibleRepos: visible, listedRepos: searched };
+    // Selected repos stay pinned even when the search misses them: matching
+    // rows keep their rank, missing selections go first.
+    const searchedIds = new Set(searched.map((r) => r.id));
+    return {
+      visibleRepos: visible,
+      listedRepos: [
+        ...visible.filter((r) => activeRepoSet.has(r.id) && !searchedIds.has(r.id)),
+        ...searched,
+      ],
+    };
+  }, [repos, activeRepoSet, trimmedQuery]);
   const regularRepos = listedRepos.filter((r) => !r.isSnoozed);
   const snoozedRepos = listedRepos.filter((r) => r.isSnoozed);
-  // Display order for Shift-range extension and arrow-key moves: only rows
-  // currently rendered (regular and snoozed sections, unless collapsed),
-  // regulars in facet order, then snoozed rows in facet order. Hidden
-  // selections stay selected but are never range or focus targets.
-  const displayIds = [
+  // Display order for ranges and arrow keys: rows currently rendered,
+  // regulars first, then snoozed, exactly as they appear on screen.
+  const repoOrder = [
     ...(collapsed.repos ? [] : regularRepos),
     ...(collapsed.snoozed ? [] : snoozedRepos),
   ].map((r) => r.id);
-  const activeSnoozedName =
-    activeRepoList.length === 1
-      ? snoozedRepos.find((r) => r.id === activeRepoList[0])?.fullName
-      : activeRepoList.length > 1
-        ? `${activeRepoList.length} selected`
-        : undefined;
-  // Resolved bulk context for the combined menu. Members cover the whole
-  // selection by repository identity (visible members in display order,
-  // hidden members appended in facet order) so search-hidden selections
-  // stay included; counts derive from the same facet fields as the single menu.
-  const visibleIdSet = new Set(displayIds);
+  const typeRows = types.filter((t) => t.value !== "all");
+  const typeOrder = collapsed.types ? [] : typeRows.map((t) => t.value);
+  const allTypesCount = types.find((t) => t.value === "all")?.count ?? 0;
+
+  // Undo for the one mistake that hurts: a plain click, "All", Clear, or
+  // Escape wiping out a hand-built multi-selection. Offered when a change
+  // drops two or more rows, for ten seconds, and only while the selection
+  // still is what that change produced.
+  const [undo, setUndo] = React.useState<{
+    id: number;
+    list: ListName;
+    previous: string[];
+    after: string;
+  } | null>(null);
+  const undoSeq = React.useRef(0);
+  // The countdown pauses while the pointer or focus is on the bar, so
+  // reaching for Undo never races the timer.
+  const [undoHeld, setUndoHeld] = React.useState(false);
+  usePausableExpiry(undo, UNDO_MS, undoHeld, () => setUndo(null));
+  // Re-read the hold for each new undo: the button that was focused may
+  // have unmounted (Clear, Undo itself) without ever firing blur.
+  const undoId = undo?.id;
+  React.useEffect(() => {
+    if (undoId === undefined) return;
+    setUndoHeld(isSelectionBarHeld());
+  }, [undoId]);
+
+  function committer(list: ListName, current: string[], onChange: (next: string[]) => void) {
+    return (next: string[]) => {
+      const { removed } = selectionDiff(current, next);
+      if (removed.length >= 2) {
+        undoSeq.current += 1;
+        setUndo({ id: undoSeq.current, list, previous: current, after: selectionKey(next) });
+      } else {
+        setUndo((prev) => (prev?.list === list ? null : prev));
+      }
+      onChange(next);
+    };
+  }
+  const commitTypes = committer("types", activeTypeList, onTypesChange);
+  const commitRepos = committer("repos", activeRepoList, onReposChange);
+  const typeUndo =
+    undo?.list === "types" && undo.after === selectionKey(activeTypeList) ? undo : null;
+  const repoUndo =
+    undo?.list === "repos" && undo.after === selectionKey(activeRepoList) ? undo : null;
+  function restore(entry: { list: ListName; previous: string[] }) {
+    setUndo(null);
+    (entry.list === "types" ? onTypesChange : onReposChange)(entry.previous);
+  }
+
+  const typeSelection = useListSelection(typeOrder, activeTypeList, commitTypes);
+  const repoSelection = useListSelection(repoOrder, activeRepoList, commitRepos);
+
+  // Live preview: while Shift or Cmd/Ctrl is held over a row, every row
+  // shows what that click would do before it happens. The hovered row
+  // lives in a ref and reaches state only while a modifier is held, so
+  // plain pointer movement never re-renders the sidebar.
+  const [pointerInside, setPointerInside] = React.useState(false);
+  const { held, sync } = useHeldModifiers(pointerInside);
+  const hoverRef = React.useRef<{ list: ListName; id: string } | null>(null);
+  const [hover, setHover] = React.useState<{ list: ListName; id: string } | null>(null);
+  const previewGesture: SelectionGesture | null = held.shift ? "range" : held.mod ? "toggle" : null;
+  React.useEffect(() => {
+    setHover(previewGesture ? hoverRef.current : null);
+  }, [previewGesture]);
+  function pointerFor(list: ListName): RowPointer {
+    return {
+      enter: (id, e) => {
+        hoverRef.current = { list, id };
+        sync(e);
+        if (e.shiftKey || e.metaKey || e.ctrlKey) setHover({ list, id });
+      },
+      move: sync,
+      leave: (id) => {
+        const same = (t: { list: ListName; id: string } | null) => t?.list === list && t.id === id;
+        if (same(hoverRef.current)) hoverRef.current = null;
+        setHover((prev) => (same(prev) ? null : prev));
+      },
+    };
+  }
+  function previewFor(
+    list: ListName,
+    selection: ReturnType<typeof useListSelection>,
+    current: string[]
+  ) {
+    if (!hover || hover.list !== list || !previewGesture) return null;
+    const next = selection.preview(hover.id, previewGesture);
+    const { added, removed } = selectionDiff(current, next);
+    if (added.length === 0 && removed.length === 0) return null;
+    return { count: next.length, added: new Set(added), removed: new Set(removed) };
+  }
+  const typePreview = previewFor("types", typeSelection, activeTypeList);
+  const repoPreview = previewFor("repos", repoSelection, activeRepoList);
+  const rowPreview = (
+    p: { added: Set<string>; removed: Set<string> } | null,
+    id: string
+  ): RowPreview => (p?.added.has(id) ? "add" : p?.removed.has(id) ? "remove" : null);
+  const typePointer = pointerFor("types");
+  const repoPointer = pointerFor("repos");
+  const typeKeys: ListKeys = {
+    hasSelection: activeTypeList.length > 0,
+    selectAll: typeSelection.selectAll,
+    clear: () => commitTypes([]),
+    extend: typeSelection.extend,
+  };
+  const repoKeys: ListKeys = {
+    hasSelection: activeRepoList.length > 0,
+    selectAll: repoSelection.selectAll,
+    clear: () => commitRepos([]),
+    extend: repoSelection.extend,
+  };
+
+  // Group actions cover every selected repository, visible or not, in
+  // display order, so the menu always matches the "N selected" bar.
+  const visibleIdSet = new Set(repoOrder);
   const memberIds = [
-    ...displayIds.filter((id) => selected.has(id)),
-    ...repos.map((r) => r.id).filter((id) => selected.has(id) && !visibleIdSet.has(id)),
+    ...repoOrder.filter((id) => activeRepoSet.has(id)),
+    ...activeRepoList.filter((id) => !visibleIdSet.has(id)),
   ];
+  // Keyed on the joined ids: memberIds is a new array every render.
+  const memberKey = memberIds.join("\u0000");
+  const bulkMembers = React.useMemo(
+    () =>
+      (memberKey ? memberKey.split("\u0000") : []).map((id) => {
+        const facet = repoById.get(id);
+        return {
+          id,
+          fullName: facet?.fullName ?? id,
+          isSnoozed: facet?.isSnoozed ?? false,
+          rhythm: facet?.rhythm,
+        };
+      }),
+    [memberKey, repoById]
+  );
+  const bulkSummary = React.useMemo(
+    () => summarizeRepoSelection(repos, memberKey ? memberKey.split("\u0000") : []),
+    [memberKey, repos]
+  );
   const bulk: RepoBulkContext | null =
-    onBulkSnooze && onBulkRhythm && onBulkDone && onBulkRead && selected.size > 0
+    onBulkSnooze && onBulkRhythm && onBulkDone && onBulkRead && memberIds.length > 1
       ? {
-          members: memberIds.map((id) => {
-            const facet = repos.find((r) => r.id === id);
-            return {
-              id,
-              fullName: facet?.fullName ?? id,
-              isSnoozed: facet?.isSnoozed ?? false,
-              rhythm: facet?.rhythm,
-            };
-          }),
-          summary: summarizeRepoSelection(repos, [...selected]),
+          members: bulkMembers,
+          summary: bulkSummary,
           onSnooze: onBulkSnooze,
           onRhythm: onBulkRhythm,
           rhythmDisabled,
@@ -462,364 +1130,253 @@ export function FilterSidebar({
       : null;
   const quietTotal = quietGroups.reduce((n, g) => n + g.pendingCount, 0);
 
-  function clearSelection() {
-    setSelected(new Set());
-    setAnchorId(null);
-  }
-
-  /** Modifier-aware row activation: range, toggle, or plain filter. */
-  function handleRowClick(repo: RepoFacet, e: React.MouseEvent) {
-    // Shift wins over Ctrl/Cmd so combined modifiers extend the range
-    // instead of toggling a single row.
-    if (e.shiftKey) {
-      const base = anchorId ?? repo.id;
-      if (anchorId === null) setAnchorId(repo.id);
-      setSelected((prev) => rangeSelection(displayIds, base, repo.id, prev));
-      return;
-    }
-    if (e.ctrlKey || e.metaKey) {
-      setSelected((prev) =>
-        nextSelection(
-          displayIds.map((id) => ({ id })),
-          prev,
-          repo.id
-        )
-      );
-      setAnchorId(repo.id);
-      return;
-    }
-    clearSelection();
-    // Plain click toggles the repo in the multi-select inbox filter.
-    // The parent removes an active repo or adds an inactive one; "All"
-    // clears via its own button.
-    onRepo(repo.id);
-  }
-
-  /** Escape clears; modified Space/Enter toggles; Shift+Arrow ranges. */
-  function handleRowKeyDown(repo: RepoFacet, e: React.KeyboardEvent) {
-    // Menus portal to document.body but stay in this React tree, so their
-    // keystrokes bubble here. The menu owns its keys: without this guard an
-    // Escape or Shift+Arrow pressed on a menu entry would also clear or
-    // reshape the row selection behind the open menu.
-    if ((e.target as HTMLElement | null)?.closest?.('[role="menu"]')) return;
-    if (e.key === "Escape") {
-      // The trigger unmounts when the selection clears, so move focus back
-      // to the row button first; otherwise focus leaves the sidebar and the
-      // next Shift+Arrow has nowhere to go.
-      if (selected.size > 0) {
-        const rowButton = e.currentTarget.querySelector("[data-repo-row]");
-        if (rowButton instanceof HTMLElement && document.activeElement !== rowButton) {
-          rowButton.focus();
-        }
-      }
-      clearSelection();
-      return;
-    }
-    // Modified Space/Enter on the row button toggles explicitly: native
-    // activation synthesizes a click whose modifier flags some browsers
-    // may drop, and that click would land in the plain branch, clearing
-    // the selection and switching the filter instead of toggling.
-    // preventDefault cancels the native activation so the toggle cannot
-    // fire twice; menu triggers keep their own activation.
-    if (
-      (e.target as HTMLElement | null)?.closest?.("[data-repo-row]") &&
-      (e.key === "Enter" || e.key === " ") &&
-      (e.metaKey || e.ctrlKey)
-    ) {
-      e.preventDefault();
-      setSelected((prev) =>
-        nextSelection(
-          displayIds.map((id) => ({ id })),
-          prev,
-          repo.id
-        )
-      );
-      setAnchorId(repo.id);
-      return;
-    }
-    if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-      e.preventDefault();
-      // The inbox list owns window-level arrow handling; stop here so the
-      // focused notification row does not also move behind the sidebar.
-      e.stopPropagation();
-      const idx = displayIds.indexOf(repo.id);
-      const next = idx === -1 ? undefined : displayIds[idx + (e.key === "ArrowDown" ? 1 : -1)];
-      if (!next) return;
-      const base = anchorId ?? repo.id;
-      if (anchorId === null) setAnchorId(repo.id);
-      setSelected((prev) => rangeSelection(displayIds, base, next, prev));
-      requestAnimationFrame(() => {
-        const el = document.querySelector(`[data-repo-row="${next}"]`);
-        if (el instanceof HTMLElement) el.focus();
-      });
-    }
-  }
-
-  /** Clicks landing on sidebar chrome (not controls) clear the selection. */
-  function handleContainerClick(e: React.MouseEvent) {
-    const target = e.target as HTMLElement | null;
-    if (target?.closest?.("button, input, a, [role='menu'], [role='dialog']")) return;
-    if (selected.size > 0) clearSelection();
-  }
+  const repoRowProps = {
+    bulk,
+    onGesture: repoSelection.apply,
+    onSnooze,
+    snoozeDisabled,
+    onRhythm,
+    rhythmDisabled,
+    onMarkAllDone,
+    markAllDoneBusy,
+    busyRepoIds,
+    onMarkAllRead,
+    markAllReadBusy,
+    onCopied,
+    pointer: repoPointer,
+    keys: repoKeys,
+  };
 
   return (
-    <div className="flex flex-col gap-6" onClick={handleContainerClick}>
-      {/* Always mounted: a live region that appears only with the first
-          selection is not announced reliably, so the element exists from the
-          start and only its text changes. */}
-      <p role="status" className="px-3 text-xs text-muted-foreground">
-        {selected.size > 0
-          ? `${selected.size} ${selected.size === 1 ? "repository" : "repositories"} selected`
-          : null}
-      </p>
+    <div
+      className="flex flex-col gap-6"
+      onMouseEnter={() => setPointerInside(true)}
+      onMouseLeave={() => {
+        setPointerInside(false);
+        hoverRef.current = null;
+        setHover(null);
+      }}
+      onKeyDown={(e) => {
+        // Cmd/Ctrl+Z inside the sidebar undoes the last selection wipe.
+        if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.key.toLowerCase() !== "z") return;
+        if ((e.target as HTMLElement | null)?.closest?.("input, textarea")) return;
+        const entry = repoUndo ?? typeUndo;
+        if (!entry) return;
+        e.preventDefault();
+        e.stopPropagation();
+        restore(entry);
+      }}
+    >
       <section aria-label="Type filters">
-        <button
-          type="button"
-          aria-expanded={!collapsed.types}
-          aria-label={collapsed.types ? "Expand type filters" : "Collapse type filters"}
-          onClick={() => toggle("types")}
-          className="mb-1 flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-3 py-1 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <span className="min-w-0 truncate text-left">
-            Filters
-            {collapsed.types && activeTypeList.length > 0 && activeTypeLabel
-              ? ` · ${activeTypeLabel}`
-              : ""}
-          </span>
-          <ChevronDown
-            className={cn(
-              "h-3.5 w-3.5 shrink-0 transition-transform duration-150",
-              collapsed.types && "-rotate-90"
-            )}
-            aria-hidden
-          />
-        </button>
+        <SectionHeader
+          label="Filters"
+          summary={activeTypeLabel}
+          collapsed={collapsed.types}
+          ariaName="type filters"
+          onToggle={() => toggle("types")}
+        />
+        <SelectionBar
+          count={activeTypeList.length}
+          noun={["filter", "filters"]}
+          previewCount={typePreview?.count ?? null}
+          undo={typeUndo ? typeUndo.previous.length : null}
+          undoId={typeUndo?.id}
+          onUndo={() => typeUndo && restore(typeUndo)}
+          undoPaused={undoHeld}
+          onHoldChange={setUndoHeld}
+          onClear={() => commitTypes([])}
+          clearLabel="Clear type filters"
+        />
         {collapsed.types ? null : (
-        <div className="flex flex-col gap-0.5">
-          {(() => {
-            const allFacet = types.find((t) => t.value === "all");
-            const rest = types.filter((t) => t.value !== "all");
-            const allActive = activeTypeList.length === 0;
-            return (
-              <>
-                <SidebarButton
-                  active={allActive}
-                  label="Show all"
-                  onClick={() => onType("all")}
-                >
-                  <span className="truncate">All</span>
-                  <Badge variant="muted">{allFacet?.count ?? 0}</Badge>
-                </SidebarButton>
-                {rest.map((t) => {
-                  const active = activeTypeSet.has(t.value);
-                  return (
-                    <SidebarButton
-                      key={t.value}
-                      active={active}
-                      label={`Filter by ${t.label}`}
-                      onClick={() => onType(t.value)}
-                    >
-                      <span className="truncate">{t.label}</span>
-                      <Badge variant="muted">{t.count}</Badge>
-                    </SidebarButton>
-                  );
-                })}
-              </>
-            );
-          })()}
-        </div>
+          <div className="flex flex-col gap-0.5">
+            <AllRow
+              checked={activeTypeList.length === 0}
+              ariaLabel="Show all"
+              label="All"
+              count={allTypesCount}
+              onClick={() => commitTypes([])}
+            />
+            {typeRows.map((t) => (
+              <SelectableRow
+                key={t.value}
+                list="types"
+                id={t.value}
+                name={t.label}
+                ariaLabel={`Filter by ${t.label}`}
+                selected={activeTypeSet.has(t.value)}
+                onGesture={typeSelection.apply}
+                preview={rowPreview(typePreview, t.value)}
+                pointer={typePointer}
+                keys={typeKeys}
+                trailing={<Badge variant="muted">{t.count}</Badge>}
+              >
+                {t.label}
+              </SelectableRow>
+            ))}
+          </div>
         )}
       </section>
       <section aria-label="Repository filters">
-        <button
-          type="button"
-          aria-expanded={!collapsed.repos}
-          aria-label={collapsed.repos ? "Expand repository filters" : "Collapse repository filters"}
-          onClick={() => toggle("repos")}
-          className="mb-1 flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-3 py-1 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <span className="min-w-0 truncate text-left">
-            Repositories
-            {collapsed.repos && activeRepoList.length > 0 && activeRepoName
-              ? ` · ${activeRepoName}`
-              : ""}
-          </span>
-          <ChevronDown
-            className={cn(
-              "h-3.5 w-3.5 shrink-0 transition-transform duration-150",
-              collapsed.repos && "-rotate-90"
-            )}
-            aria-hidden
-          />
-        </button>
+        <SectionHeader
+          label="Repositories"
+          summary={activeRepoName}
+          collapsed={collapsed.repos}
+          ariaName="repository filters"
+          onToggle={() => toggle("repos")}
+        />
+        {/* The bar holds the group actions, so acting on several
+            repositories never depends on discovering a right-click. */}
+        <SelectionBar
+          count={activeRepoList.length}
+          noun={["repository", "repositories"]}
+          previewCount={repoPreview?.count ?? null}
+          undo={repoUndo ? repoUndo.previous.length : null}
+          undoId={repoUndo?.id}
+          onUndo={() => repoUndo && restore(repoUndo)}
+          undoPaused={undoHeld}
+          onHoldChange={setUndoHeld}
+          onClear={() => commitRepos([])}
+          clearLabel="Clear repository selection"
+          actions={
+            bulk ? (
+              <RepoBulkMenu
+                targets={bulk.members}
+                summary={bulk.summary}
+                anchorId={memberIds[0] as string}
+                disabled={snoozeDisabled}
+                onSnooze={bulk.onSnooze}
+                onRhythm={bulk.onRhythm}
+                rhythmDisabled={bulk.rhythmDisabled ?? snoozeDisabled}
+                bulkBusy={bulk.anyBusy}
+                onMarkAllDone={bulk.onMarkAllDone}
+                markAllDoneDisabled={bulk.anyBusy || (markAllDoneBusy ?? false)}
+                onMarkAllRead={bulk.onMarkAllRead}
+                markAllReadDisabled={bulk.anyBusy || (markAllReadBusy ?? false)}
+                onCopied={bulk.onCopied}
+                triggerText="Actions"
+              />
+            ) : null
+          }
+        />
         {collapsed.repos ? null : (
-        <div className="flex flex-col gap-0.5">
-          {/* px-1 keeps the input visually full-width while leaving room
-          for its border and focus ring: at px-0 both are flush with the
-          scrollable aside edge and the right side is clipped. */}
-          <div className="relative px-1 pb-1">
-            <span aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 -translate-y-[calc(50%+2px)] text-muted-foreground">⌕</span>
-            <input
-              type="search"
-              value={repoQuery}
-              onChange={(e) => setRepoQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape" && repoQuery) {
-                  e.stopPropagation();
-                  setRepoQuery("");
-                }
-              }}
-              placeholder="Filter repositories…"
-              aria-label="Filter repositories"
-              autoComplete="off"
-              spellCheck={false}
-              className="h-8 w-full rounded-md border border-input bg-background pr-7 pl-8 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
+          <div className="flex flex-col gap-0.5">
+            {/* px-1 keeps the input visually full-width while leaving room
+            for its border and focus ring: at px-0 both are flush with the
+            scrollable aside edge and the right side is clipped. */}
+            <div className="relative px-1 pb-1">
+              <span aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 -translate-y-[calc(50%+2px)] text-muted-foreground">⌕</span>
+              <input
+                type="search"
+                value={repoQuery}
+                onChange={(e) => setRepoQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" && repoQuery) {
+                    e.stopPropagation();
+                    setRepoQuery("");
+                  }
+                }}
+                placeholder="Filter repositories…"
+                aria-label="Filter repositories"
+                autoComplete="off"
+                spellCheck={false}
+                className="h-8 w-full rounded-md border border-input bg-background pr-7 pl-8 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
+              />
+              {repoQuery ? (
+                <button
+                  type="button"
+                  aria-label="Clear repository filter"
+                  onClick={() => setRepoQuery("")}
+                  className="absolute top-1/2 right-1 -translate-y-[calc(50%+2px)] cursor-pointer rounded px-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  ×
+                </button>
+              ) : null}
+            </div>
+            {trimmedQuery ? (
+              <p className="px-3 pb-1 text-xs text-muted-foreground" role="status">
+                {listedRepos.length === 0
+                  ? `No repositories match “${trimmedQuery}”.`
+                  : `${listedRepos.length} of ${visibleRepos.length} repositories`}
+              </p>
+            ) : null}
+            <AllRow
+              checked={activeRepoList.length === 0}
+              ariaLabel="Show all repositories"
+              label="All repositories"
+              count={repos.reduce((n, r) => n + r.main, 0)}
+              onClick={() => commitRepos([])}
             />
-            {repoQuery ? (
+            {regularRepos.map((r) => (
+              <RepoFilterRow
+                key={r.id}
+                repo={r}
+                selected={activeRepoSet.has(r.id)}
+                preview={rowPreview(repoPreview, r.id)}
+                {...repoRowProps}
+              />
+            ))}
+            {trimmedQuery && regularRepos.length === 0 && snoozedRepos.length === 0 ? (
               <button
                 type="button"
-                aria-label="Clear repository filter"
                 onClick={() => setRepoQuery("")}
-                className="absolute top-1/2 right-1 -translate-y-[calc(50%+2px)] cursor-pointer rounded px-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="cursor-pointer rounded-md px-3 py-2 text-left text-sm text-muted-foreground underline-offset-2 transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                ×
+                Clear the filter to see every repository.
               </button>
             ) : null}
           </div>
-          {trimmedQuery ? (
-            <p className="px-3 pb-1 text-xs text-muted-foreground" role="status">
-              {listedRepos.length === 0
-                ? `No repositories match “${trimmedQuery}”.`
-                : `${listedRepos.length} of ${visibleRepos.length} repositories`}
-            </p>
-          ) : null}
-          <SidebarButton
-            active={activeRepoList.length === 0}
-            label="Show all repositories"
-            onClick={() => onRepo("all")}
-          >
-            <span className="truncate">All repositories</span>
-            <Badge variant="muted">
-              {repos.reduce((n, r) => n + r.main, 0)}
-            </Badge>
-          </SidebarButton>
-          {regularRepos.map((r) => (
-            <RepoFilterRow
-              key={r.id}
-              repo={r}
-              active={activeRepoSet.has(r.id)}
-              selected={selected.has(r.id)}
-              bulk={bulk}
-              onClearSelection={clearSelection}
-              onRowClick={handleRowClick}
-              onRowKeyDown={handleRowKeyDown}
-              onSnooze={onSnooze}
-              snoozeDisabled={snoozeDisabled}
-              onRhythm={onRhythm}
-              rhythmDisabled={rhythmDisabled}
-              onMarkAllDone={onMarkAllDone}
-              markAllDoneBusy={markAllDoneBusy}
-              busyRepoIds={busyRepoIds}
-              onMarkAllRead={onMarkAllRead}
-              markAllReadBusy={markAllReadBusy}
-              onCopied={onCopied}
-            />
-          ))}
-          {trimmedQuery && regularRepos.length === 0 && snoozedRepos.length === 0 ? (
-            <button
-              type="button"
-              onClick={() => setRepoQuery("")}
-              className="cursor-pointer rounded-md px-3 py-2 text-left text-sm text-muted-foreground underline-offset-2 transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              Clear the filter to see every repository.
-            </button>
-          ) : null}
-        </div>
         )}
       </section>
       {snoozedRepos.length > 0 ? (
-      <section aria-label="Snoozed repositories">
-        <button
-          type="button"
-          aria-expanded={!collapsed.snoozed}
-          aria-label={collapsed.snoozed ? "Expand snoozed repositories" : "Collapse snoozed repositories"}
-          onClick={() => toggle("snoozed")}
-          className="mb-1 flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-3 py-1 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <span className="min-w-0 truncate text-left">
-            Snoozed ({snoozedRepos.length})
-            {collapsed.snoozed && activeSnoozedName ? ` · ${activeSnoozedName}` : ""}
-          </span>
-          <ChevronDown
-            className={cn(
-              "h-3.5 w-3.5 shrink-0 transition-transform duration-150",
-              collapsed.snoozed && "-rotate-90"
-            )}
-            aria-hidden
+        <section aria-label="Snoozed repositories">
+          <SectionHeader
+            label={`Snoozed (${snoozedRepos.length})`}
+            summary={(() => {
+              const picked = snoozedRepos.filter((r) => activeRepoSet.has(r.id));
+              if (picked.length === 0) return undefined;
+              return picked.length === 1 ? picked[0]?.fullName : `${picked.length} selected`;
+            })()}
+            collapsed={collapsed.snoozed}
+            ariaName="snoozed repositories"
+            onToggle={() => toggle("snoozed")}
           />
-        </button>
-        {collapsed.snoozed ? null : (
-        <div className="flex flex-col gap-0.5">
-          {snoozedRepos.map((r) => (
-            <RepoFilterRow
-              key={r.id}
-              repo={r}
-              active={activeRepoSet.has(r.id)}
-              selected={selected.has(r.id)}
-              bulk={bulk}
-              onClearSelection={clearSelection}
-              onRowClick={handleRowClick}
-              onRowKeyDown={handleRowKeyDown}
-              onSnooze={onSnooze}
-              snoozeDisabled={snoozeDisabled}
-              onRhythm={onRhythm}
-              rhythmDisabled={rhythmDisabled}
-              snoozedSection
-              onMarkAllDone={onMarkAllDone}
-              markAllDoneBusy={markAllDoneBusy}
-              busyRepoIds={busyRepoIds}
-              onMarkAllRead={onMarkAllRead}
-              markAllReadBusy={markAllReadBusy}
-              onCopied={onCopied}
-            />
-          ))}
-        </div>
-        )}
-      </section>
+          {collapsed.snoozed ? null : (
+            <div className="flex flex-col gap-0.5">
+              {snoozedRepos.map((r) => (
+                <RepoFilterRow
+                  key={r.id}
+                  repo={r}
+                  selected={activeRepoSet.has(r.id)}
+                  preview={rowPreview(repoPreview, r.id)}
+                  snoozedSection
+                  {...repoRowProps}
+                />
+              ))}
+            </div>
+          )}
+        </section>
       ) : null}
       {quietGroups.length > 0 ? (
-      <section aria-label="Quiet digests">
-        <button
-          type="button"
-          aria-expanded={!collapsed.quiet}
-          aria-label={collapsed.quiet ? "Expand quiet digests" : "Collapse quiet digests"}
-          onClick={() => toggle("quiet")}
-          className="mb-1 flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-3 py-1 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <span className="min-w-0 truncate text-left">
-            Quiet until due ({quietTotal} pending)
-          </span>
-          <ChevronDown
-            className={cn(
-              "h-3.5 w-3.5 shrink-0 transition-transform duration-150",
-              collapsed.quiet && "-rotate-90"
-            )}
-            aria-hidden
+        <section aria-label="Quiet digests">
+          <SectionHeader
+            label={`Quiet until due (${quietTotal} pending)`}
+            collapsed={collapsed.quiet}
+            ariaName="quiet digests"
+            onToggle={() => toggle("quiet")}
           />
-        </button>
-        {collapsed.quiet ? null : (
-        <div className="flex flex-col gap-0.5">
-          <SidebarButton
-            active={quietActive}
-            label="Show all quiet repositories"
-            onClick={() => onQuietView?.()}
-          >
-            <span className="truncate">All repositories</span>
-            <Badge variant="muted">{quietTotal}</Badge>
-          </SidebarButton>
-        </div>
-        )}
-      </section>
+          {collapsed.quiet ? null : (
+            <div className="flex flex-col gap-0.5">
+              <AllRow
+                checked={quietActive}
+                ariaLabel="Show all quiet repositories"
+                label="All repositories"
+                count={quietTotal}
+                onClick={() => onQuietView?.()}
+                showCheck={false}
+              />
+            </div>
+          )}
+        </section>
       ) : null}
     </div>
   );

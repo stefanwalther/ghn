@@ -14,18 +14,72 @@ import type { InboxItem } from "@/components/inbox/notification-list";
  * `useSearchParams` returns the query the screen is currently on, and
  * `useRouter().replace` is how a filter change reaches the URL bar.
  */
-const nav = vi.hoisted(() => ({
-  replace: vi.fn(),
-  push: vi.fn(),
-  back: vi.fn(),
-  params: new URLSearchParams(""),
-}));
+const nav = vi.hoisted(() => {
+  const state = {
+    params: new URLSearchParams(""),
+    /**
+     * Off by default: most checks assert on the exact `replace` calls and
+     * rely on the route staying put. Selection gestures read the current
+     * filter back from the route, so `withLiveRoute` turns this on and each
+     * `replace` lands in the route and re-renders, as the real router does.
+     */
+    live: false,
+    listeners: new Set<() => void>(),
+    replace: undefined as unknown as ReturnType<typeof vi.fn>,
+    push: vi.fn(),
+    back: vi.fn(),
+  };
+  state.replace = vi.fn((url: string) => {
+    if (!state.live) return;
+    state.params = new URLSearchParams(url.split("?")[1] ?? "");
+    for (const listener of state.listeners) listener();
+  });
+  return state;
+});
 
-vi.mock("next/navigation", () => ({
-  useRouter: () => ({ replace: nav.replace, push: nav.push, back: nav.back }),
-  useSearchParams: () => nav.params,
-  usePathname: () => "/",
-}));
+vi.mock("next/navigation", async () => {
+  const { useSyncExternalStore } = await import("react");
+  return {
+    useRouter: () => ({ replace: nav.replace, push: nav.push, back: nav.back }),
+    useSearchParams: () =>
+      useSyncExternalStore(
+        (onChange: () => void) => {
+          nav.listeners.add(onChange);
+          return () => nav.listeners.delete(onChange);
+        },
+        () => nav.params
+      ),
+    usePathname: () => "/",
+  };
+});
+
+/** Runs selection gestures against a route that applies each `replace`. */
+function withLiveRoute(gestures: () => void) {
+  nav.live = true;
+  try {
+    gestures();
+  } finally {
+    nav.live = false;
+  }
+}
+
+/**
+ * Selects repositories the way a user would (click, then Cmd+click) and
+ * waits for the filtered view to load, since selecting filters the inbox.
+ */
+async function selectRepos(...names: string[]) {
+  withLiveRoute(() => {
+    names.forEach((name, i) => {
+      act(() => {
+        fireEvent.click(
+          screen.getByRole("button", { name: `Filter by ${name}` }),
+          i === 0 ? {} : { metaKey: true }
+        );
+      });
+    });
+  });
+  await screen.findByText("Fix flaky login redirect");
+}
 
 const firstItem: InboxItem = {
   id: "n_001",
@@ -1690,9 +1744,8 @@ describe("repo-wide inbox actions", () => {
     });
   });
 
-  test("a failed active repo stays put after bulk done", async () => {
-    nav.params = new URLSearchParams("repo=acme--web");
-    const baseline = nav.replace.mock.calls.length;
+  test("a failed repo stays in the filter after group done, emptied ones drop out", async () => {
+    nav.params = new URLSearchParams("");
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       void init;
       const url = String(input);
@@ -1712,21 +1765,19 @@ describe("repo-wide inbox actions", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    fireEvent.click(screen.getByRole("button", { name: "Filter by acme/web" }), {
-      ctrlKey: true,
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Filter by acme/api" }), {
-      ctrlKey: true,
-    });
+    await selectRepos("acme/web", "acme/api");
+    const baseline = nav.replace.mock.calls.length;
     fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Mark all as done (2)" }));
 
-    // The api success plus the web failure: navigation must not move away
-    // from the failed active repo to its emptied successor.
+    // The api success plus the web failure: the emptied api leaves the
+    // filter, while the failed web stays selected so nothing jumps away
+    // from the repository that still needs attention.
     expect(
       await screen.findByText(/Done failed for acme\/web; those repos were restored\./)
     ).toBeInTheDocument();
-    expect(nav.replace.mock.calls.length).toBe(baseline);
+    const after = nav.replace.mock.calls.slice(baseline);
+    expect(after).toEqual([["/?repo=acme--web", { scroll: false }]]);
   });
 
   test("asks to confirm before marking a large repo done", async () => {
@@ -1896,13 +1947,8 @@ describe("sidebar multi-select bulk fan-out", () => {
     vi.useRealTimers();
   });
 
-  function selectWebAndApi() {
-    fireEvent.click(screen.getByRole("button", { name: "Filter by acme/web" }), {
-      ctrlKey: true,
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Filter by acme/api" }), {
-      ctrlKey: true,
-    });
+  async function selectWebAndApi() {
+    await selectRepos("acme/web", "acme/api");
   }
 
   function openBulkMenu() {
@@ -1915,7 +1961,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: /^In 1 hour/ }));
 
@@ -1937,7 +1983,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitemradio", { name: "Weekly" }));
 
@@ -1968,7 +2014,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as read (2)" }));
 
@@ -2016,7 +2062,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (30)" }));
 
@@ -2062,11 +2108,8 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    fireEvent.click(screen.getByRole("button", { name: "Filter by acme/web" }), {
-      ctrlKey: true,
-    });
     fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
-    const menu = await screen.findByRole("menu", { name: "Actions for 1 repository" });
+    const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (30)" }));
 
     expect(
@@ -2100,11 +2143,8 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    fireEvent.click(screen.getByRole("button", { name: "Filter by acme/web" }), {
-      ctrlKey: true,
-    });
     fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
-    const menu = await screen.findByRole("menu", { name: "Actions for 1 repository" });
+    const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (30)" }));
 
     // The repo-wide total counts items the narrowed view hides, so the
@@ -2140,11 +2180,8 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    fireEvent.click(screen.getByRole("button", { name: "Filter by acme/web" }), {
-      ctrlKey: true,
-    });
     fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
-    const menu = await screen.findByRole("menu", { name: "Actions for 1 repository" });
+    const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (30)" }));
 
     // The all view folds already-done rows into facet main, so the split
@@ -2180,7 +2217,15 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    // acme/api is already the filter (pinned at zero); Cmd+click adds web.
+    withLiveRoute(() => {
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Filter by acme/web" }), {
+          metaKey: true,
+        });
+      });
+    });
+    await screen.findByText("Fix flaky login redirect");
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (1)" }));
 
@@ -2222,7 +2267,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (2)" }));
 
@@ -2266,7 +2311,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (2)" }));
 
@@ -2298,7 +2343,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as read (2)" }));
 
@@ -2334,7 +2379,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as read (2)" }));
 
@@ -2378,7 +2423,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (2)" }));
 
@@ -2431,7 +2476,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (3)" }));
 
@@ -2486,7 +2531,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (4)" }));
 
@@ -2521,7 +2566,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as read (2)" }));
 
@@ -2573,9 +2618,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    for (const name of ["Filter by acme/web", "Filter by acme/api", "Filter by other/docs"]) {
-      fireEvent.click(screen.getByRole("button", { name }), { ctrlKey: true });
-    }
+    await selectRepos("acme/web", "acme/api", "other/docs");
     fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
     const menu = screen.getByRole("menu", { name: "Actions for 3 repositories" });
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (3)" }));
@@ -2628,9 +2671,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    for (const name of ["Filter by acme/web", "Filter by acme/api", "Filter by other/docs"]) {
-      fireEvent.click(screen.getByRole("button", { name }), { ctrlKey: true });
-    }
+    await selectRepos("acme/web", "acme/api", "other/docs");
     fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
     const menu = screen.getByRole("menu", { name: "Actions for 3 repositories" });
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as read (3)" }));
@@ -2664,7 +2705,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     const { client, rerender } = renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (2)" }));
 
@@ -2726,6 +2767,9 @@ describe("sidebar multi-select bulk fan-out", () => {
         return Response.json({ updated: 1, action: "done" });
       }
       if (url.includes("/api/notifications")) return Response.json(threeRepoPayload);
+      if (url.includes("/api/thread")) {
+        return Response.json({ content: null, comments: [], checks: null, runs: [] });
+      }
       if (url.includes("/api/connection")) return Response.json({ connected: true });
       return Response.json({});
     });
@@ -2738,7 +2782,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     fireEvent.click(screen.getByText("Fix flaky login redirect"));
     await screen.findByRole("dialog", { name: "Preview drawer" });
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (2)" }));
 
@@ -2782,7 +2826,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: /^In 1 hour/ }));
 
@@ -2836,7 +2880,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (2)" }));
 
@@ -2866,11 +2910,14 @@ describe("sidebar multi-select bulk fan-out", () => {
   });
 
   test("bulk done keeps successes when the refresh fails", async () => {
-    let notifCalls = 0;
+    // Every list load works until the batch starts; from then on the
+    // confirming refresh fails.
+    let batchStarted = false;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       void init;
       const url = String(input);
       if (url.includes("/api/notifications/bulk")) {
+        batchStarted = true;
         const body = JSON.parse(String(init?.body)) as { repositoryId?: string };
         if (body.repositoryId === "acme--api") {
           return new Response("nope", { status: 500 });
@@ -2878,8 +2925,7 @@ describe("sidebar multi-select bulk fan-out", () => {
         return Response.json({ updated: 1, action: "done" });
       }
       if (url.includes("/api/notifications")) {
-        notifCalls += 1;
-        if (notifCalls === 1) return Response.json(notificationsPayload);
+        if (!batchStarted) return Response.json(notificationsPayload);
         throw new Error("network unavailable");
       }
       if (url.includes("/api/connection")) return Response.json({ connected: true });
@@ -2890,7 +2936,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (2)" }));
 
@@ -2921,7 +2967,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (2)" }));
 
@@ -2953,7 +2999,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    selectWebAndApi();
+    await selectWebAndApi();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: /^In 1 hour/ }));
 
