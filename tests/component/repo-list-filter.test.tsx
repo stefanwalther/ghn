@@ -519,6 +519,28 @@ describe("FilterSidebar group actions", () => {
     expect(props.onBulkSnooze.mock.calls[0]![0]).toEqual(["acme--web", "other--docs"]);
   });
 
+  test("Escape on a selected row's actions button keeps focus on the row", () => {
+    renderGroup();
+    selectTwo();
+    const trigger = within(rowShell("acme/web")).getByRole("button", {
+      name: "Actions for 2 repositories",
+    });
+    act(() => trigger.focus());
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    expect(selectedRepos()).toEqual([]);
+    // The group trigger is gone; focus stayed in the sidebar on the row.
+    expect(row("acme/web")).toHaveFocus();
+  });
+
+  test("Escape on the row button itself leaves focus there", () => {
+    renderGroup();
+    selectTwo();
+    act(() => row("other/docs").focus());
+    fireEvent.keyDown(row("other/docs"), { key: "Escape" });
+    expect(selectedRepos()).toEqual([]);
+    expect(row("other/docs")).toHaveFocus();
+  });
+
   test("disagreeing rhythms show as mixed", () => {
     const repos = [
       { id: "acme--web", fullName: "acme/web", main: 3, quiet: 0, isSnoozed: false, rhythm: "immediate" },

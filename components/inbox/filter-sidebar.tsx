@@ -437,6 +437,11 @@ function SelectableRow({
         if (e.key === "Escape" && keys?.hasSelection()) {
           e.preventDefault();
           e.stopPropagation();
+          // Clearing swaps a selected row's group-actions trigger for the
+          // single-row one, so a focused trigger unmounts. Move focus to the
+          // row button first, so it stays in the sidebar and Cmd/Ctrl+Z works.
+          const main = e.currentTarget.querySelector<HTMLElement>("[data-row-main]");
+          if (main && document.activeElement !== main) main.focus();
           keys.clear();
         }
       }}
