@@ -352,6 +352,38 @@ function SelectableRow({
       )}
       data-preview={preview ?? undefined}
       {...rowHandlers}
+      onKeyDown={(e) => {
+        // Row navigation lives on the wrapper so it also covers the actions
+        // button. Keys typed inside an open menu (portaled, but still
+        // bubbling through React) belong to that menu.
+        if ((e.target as HTMLElement | null)?.closest?.('[role="menu"]')) return;
+        if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") {
+          e.preventDefault();
+          // The inbox list owns window-level arrow keys; keep these here.
+          e.stopPropagation();
+          const delta =
+            e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : e.key === "Home" ? "first" : "last";
+          const next = focusSibling(list, id, delta);
+          if (next && e.shiftKey) {
+            if (keys) keys.extend(id, next);
+            else onGesture(next, "range");
+          }
+          return;
+        }
+        if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "a" && keys) {
+          e.preventDefault();
+          e.stopPropagation();
+          keys.selectAll();
+          return;
+        }
+        // Escape clears this list; with nothing selected it falls through
+        // so it can still close whatever else is open.
+        if (e.key === "Escape" && keys?.hasSelection) {
+          e.preventDefault();
+          e.stopPropagation();
+          keys.clear();
+        }
+      }}
       onMouseEnter={(e) => {
         rowHandlers?.onMouseEnter?.(e);
         pointer?.enter(id, e);
@@ -416,38 +448,6 @@ function SelectableRow({
                   ? "toggle"
                   : "only"
             );
-            return;
-          }
-          if (
-            e.key === "ArrowDown" ||
-            e.key === "ArrowUp" ||
-            e.key === "Home" ||
-            e.key === "End"
-          ) {
-            e.preventDefault();
-            // The inbox list owns window-level arrow keys; keep these here.
-            e.stopPropagation();
-            const delta =
-              e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : e.key === "Home" ? "first" : "last";
-            const next = focusSibling(list, id, delta);
-            if (next && e.shiftKey) {
-              if (keys) keys.extend(id, next);
-              else onGesture(next, "range");
-            }
-            return;
-          }
-          if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "a" && keys) {
-            e.preventDefault();
-            e.stopPropagation();
-            keys.selectAll();
-            return;
-          }
-          // Escape clears this list; with nothing selected it falls through
-          // so it can still close whatever else is open.
-          if (e.key === "Escape" && keys?.hasSelection) {
-            e.preventDefault();
-            e.stopPropagation();
-            keys.clear();
           }
         }}
         className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 py-1.5 pr-3 text-left focus-visible:outline-none"

@@ -1119,6 +1119,22 @@ describe("FilterSidebar previews, undo, and list keys", () => {
     expect(onRepos).toHaveBeenCalledTimes(2);
   });
 
+  test("Shift+Down on a row's actions button stays in the sidebar", () => {
+    const outer = vi.fn();
+    render(<Harness onSnooze={vi.fn()} />);
+    const trigger = screen.getByRole("button", { name: "Actions for acme/web" });
+    trigger.focus();
+    window.addEventListener("keydown", outer);
+    try {
+      fireEvent.keyDown(trigger, { key: "ArrowDown", shiftKey: true });
+    } finally {
+      window.removeEventListener("keydown", outer);
+    }
+    expect(outer).not.toHaveBeenCalled();
+    expect(row("other/docs")).toHaveFocus();
+    expect(selectedRepos()).toEqual(["acme/web", "other/docs"]);
+  });
+
   test("macOS Ctrl+click on the checkbox toggles once", () => {
     render(<Harness />);
     fireEvent.contextMenu(box("acme/web"), { ctrlKey: true, button: 0 });
