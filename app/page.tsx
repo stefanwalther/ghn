@@ -67,6 +67,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/query-keys";
 import { formatRelativeTime } from "@/lib/format-relative";
+import { selectionKey } from "@/lib/list-selection";
 
 // Runs before paint on the client (no-op on the server) so the stored
 // width is applied before anything is shown.
@@ -321,14 +322,18 @@ function InboxView() {
   const [quietView, setQuietView] = React.useState(false);
 
   // The sidebar lists own their selection gestures and hand back the
-  // complete next set; an empty list means "all".
+  // complete next set; an empty list means "all". Activating the shown row
+  // in the Quiet view reports the same set: that leaves Quiet, but the URL
+  // already says this, so it is not written again.
   function setTypeSelection(types: string[]) {
     setQuietView(false);
+    if (selectionKey(types) === selectionKey(filters.types)) return;
     setFilters({ ...filters, types });
   }
 
   function setRepoSelection(repos: string[]) {
     setQuietView(false);
+    if (selectionKey(repos) === selectionKey(filters.repos)) return;
     setFilters({ ...filters, repos });
   }
 

@@ -1272,6 +1272,24 @@ describe("inbox screen", () => {
     expect(nav.replace).toHaveBeenCalledWith("/?type=pull_request", { scroll: false });
   });
 
+  test("clicking the shown filter row leaves Quiet without rewriting the URL", async () => {
+    nav.params = new URLSearchParams("type=pull_request");
+    installFetch({ notifications: digestPayload });
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+    fireEvent.click(screen.getByRole("button", { name: "Show all quiet repositories" }));
+    expect(await screen.findByText("due in 7 days")).toBeInTheDocument();
+
+    const writes = nav.replace.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Filter by Pull requests" }));
+
+    await waitFor(() => {
+      expect(screen.queryByText("due in 7 days")).not.toBeInTheDocument();
+    });
+    expect(nav.replace.mock.calls.length).toBe(writes);
+  });
+
   test("the shortcuts help opens from the header and closes with Escape", async () => {
     installFetch();
     renderWithQuery(
