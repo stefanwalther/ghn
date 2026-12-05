@@ -88,8 +88,12 @@ export function applySelectionGesture(
   const targetIdx = order.indexOf(target);
   const [from, to] =
     anchorIdx <= targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx];
+  // The visible part is rebuilt from the base and the new interval, so a
+  // range can shrink. Rows outside `order` (a collapsed section) cannot be
+  // part of the interval, so whatever is selected there stays selected.
+  const hidden = state.selected.filter((id) => !order.includes(id));
   return {
-    selected: inDisplayOrder(order, [...state.base, ...order.slice(from, to + 1)]),
+    selected: inDisplayOrder(order, [...state.base, ...order.slice(from, to + 1), ...hidden]),
     anchor: state.anchor,
     base: state.base,
   };

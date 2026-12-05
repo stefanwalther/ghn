@@ -58,6 +58,17 @@ describe("list selection gestures", () => {
     expect(s.selected).toEqual(["a", "c", "d", "e"]);
   });
 
+  test("a range keeps checked rows that left the visible order", () => {
+    // a..e were visible; a range from a reached d and e. Then d and e were
+    // hidden (a collapsed section), leaving only a, b, c in order.
+    const ranged = run(EMPTY_LIST_SELECTION, ["a", "only"], ["e", "range"]);
+    const visible = ["a", "b", "c"];
+    const s = applySelectionGesture(visible, ranged, "b", "range");
+    expect(s.selected).toEqual(["a", "b", "d", "e"]);
+    // The visible part still shrinks from the anchor.
+    expect(applySelectionGesture(visible, s, "a", "range").selected).toEqual(["a", "d", "e"]);
+  });
+
   test("range without an anchor adds the target and anchors there", () => {
     const s = run({ selected: ["a"], anchor: null, base: [] }, ["c", "range"]);
     expect(s.selected).toEqual(["a", "c"]);
