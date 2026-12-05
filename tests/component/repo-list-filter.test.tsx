@@ -1128,6 +1128,31 @@ describe("FilterSidebar previews, undo, and list keys", () => {
     expect(sent.at(-1)).toEqual(["acme--web", "other--docs"]);
   });
 
+  test("Clear from the keyboard hands focus to Undo", () => {
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    const clear = screen.getByRole("button", { name: "Clear repository selection" });
+    act(() => clear.focus());
+    // Enter/Space activation fires a click with detail 0.
+    fireEvent.click(clear, { detail: 0 });
+    expect(screen.getByRole("button", { name: /^Undo/ })).toHaveFocus();
+  });
+
+  test("Clear from the keyboard with nothing to undo focuses All repositories", () => {
+    render(<Harness initialRepos={["acme--web"]} />);
+    const clear = screen.getByRole("button", { name: "Clear repository selection" });
+    act(() => clear.focus());
+    fireEvent.click(clear, { detail: 0 });
+    expect(screen.getByRole("button", { name: "Show all repositories" })).toHaveFocus();
+  });
+
+  test("a pointer Clear leaves focus alone", () => {
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Clear repository selection" }), {
+      detail: 1,
+    });
+    expect(screen.getByRole("button", { name: /^Undo/ })).not.toHaveFocus();
+  });
+
   test("clicking the shown row in the Quiet view still reports, to leave Quiet", () => {
     const onRepos = vi.fn();
     render(<Harness initialRepos={["acme--web"]} onRepos={onRepos} quietActive />);

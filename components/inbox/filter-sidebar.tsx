@@ -503,6 +503,7 @@ function AllRow({
   count,
   onClick,
   showCheck = true,
+  list,
 }: {
   checked: boolean;
   ariaLabel: string;
@@ -511,10 +512,13 @@ function AllRow({
   onClick: () => void;
   /** False for view switches that are not part of a filter selection. */
   showCheck?: boolean;
+  /** The filter list this row clears; lets Clear hand focus here. */
+  list?: ListName;
 }) {
   return (
     <button
       type="button"
+      data-all-row={list}
       aria-label={ariaLabel}
       aria-pressed={checked}
       aria-current={checked ? "true" : undefined}
@@ -542,6 +546,7 @@ function AllRow({
  * first message is not announced reliably.
  */
 function SelectionBar({
+  list,
   count,
   noun,
   previewCount,
@@ -554,6 +559,7 @@ function SelectionBar({
   clearLabel,
   actions,
 }: {
+  list: ListName;
   count: number;
   noun: [singular: string, plural: string];
   /** Selection size the held-modifier click would produce, if different. */
@@ -574,6 +580,21 @@ function SelectionBar({
   const shown = count > 0 || undo !== null;
   const hint =
     previewCount === null && undo === null && count === 1 ? "⌘-click to add more" : null;
+  // Clear unmounts once the selection is empty. When it was pressed from
+  // the keyboard, hand focus to Undo (or, with nothing to undo, to the
+  // list's "All" row) so focus never drops to the page and Cmd/Ctrl+Z
+  // still reaches the sidebar.
+  const undoRef = React.useRef<HTMLButtonElement>(null);
+  const refocus = React.useRef(false);
+  React.useEffect(() => {
+    if (!refocus.current || count > 0) return;
+    refocus.current = false;
+    const target =
+      undoRef.current ??
+      document.querySelector<HTMLElement>(`[data-all-row="${list}"]`) ??
+      document.querySelector<HTMLElement>(`[data-section-toggle="${list}"]`);
+    target?.focus();
+  }, [count, undo, list]);
   return (
     <div
       data-selection-bar
@@ -614,6 +635,7 @@ function SelectionBar({
       </p>
       {undo !== null ? (
         <button
+          ref={undoRef}
           type="button"
           onClick={onUndo}
           aria-label={`Undo: restore ${undo} ${undo === 1 ? noun[0] : noun[1]}`}
@@ -641,7 +663,11 @@ function SelectionBar({
           type="button"
           aria-label={clearLabel}
           title="Clear selection (Esc)"
-          onClick={onClear}
+          onClick={(e) => {
+            // detail is 0 for Enter/Space activation, 1+ for a pointer click.
+            refocus.current = e.detail === 0;
+            onClear();
+          }}
           className="inline-flex shrink-0 cursor-pointer items-center rounded-md p-1 text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <X className="h-3.5 w-3.5" aria-hidden />
@@ -657,16 +683,20 @@ function SectionHeader({
   collapsed,
   ariaName,
   onToggle,
+  list,
 }: {
   label: string;
   summary?: string;
   collapsed: boolean;
   ariaName: string;
   onToggle: () => void;
+  /** The filter list under this header; lets Clear hand focus here. */
+  list?: ListName;
 }) {
   return (
     <button
       type="button"
+      data-section-toggle={list}
       aria-expanded={!collapsed}
       aria-label={collapsed ? `Expand ${ariaName}` : `Collapse ${ariaName}`}
       onClick={onToggle}
@@ -1226,8 +1256,10 @@ export function FilterSidebar({
           collapsed={collapsed.types}
           ariaName="type filters"
           onToggle={() => toggle("types")}
+          list="types"
         />
         <SelectionBar
+          list="types"
           count={activeTypeList.length}
           noun={["filter", "filters"]}
           previewCount={typePreview?.count ?? null}
@@ -1247,6 +1279,7 @@ export function FilterSidebar({
               label="All"
               count={allTypesCount}
               onClick={() => commitTypes([])}
+              list="types"
             />
             {typeRows.map((t) => (
               <SelectableRow
@@ -1275,10 +1308,12 @@ export function FilterSidebar({
           collapsed={collapsed.repos}
           ariaName="repository filters"
           onToggle={() => toggle("repos")}
+          list="repos"
         />
         {/* The bar holds the group actions, so acting on several
             repositories never depends on discovering a right-click. */}
         <SelectionBar
+          list="repos"
           count={activeRepoList.length}
           noun={["repository", "repositories"]}
           previewCount={repoPreview?.count ?? null}
@@ -1358,6 +1393,7 @@ export function FilterSidebar({
               label="All repositories"
               count={repos.reduce((n, r) => n + r.main, 0)}
               onClick={() => commitRepos([])}
+              list="repos"
             />
             {regularRepos.map((r) => (
               <RepoFilterRow
