@@ -1,6 +1,7 @@
 import * as React from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { FilterSidebar } from "@/components/inbox/filter-sidebar";
 import { CommandPalette } from "@/components/search/command-palette";
@@ -1270,6 +1271,20 @@ describe("FilterSidebar previews, undo, and list keys", () => {
     const clear = screen.getByRole("button", { name: "Clear repository selection" });
     // fireEvent returns false when the default (focusing the button) was prevented.
     expect(fireEvent.mouseDown(clear)).toBe(false);
+  });
+
+  test("a full pointer click on Clear keeps focus in the search box", async () => {
+    // user-event runs the whole pointer sequence and, like a browser, moves
+    // focus on press unless the press is default-prevented.
+    const user = userEvent.setup();
+    render(<Harness initialRepos={["acme--web", "other--docs"]} />);
+    const search = screen.getByRole("searchbox", { name: "Filter repositories" });
+    await user.click(search);
+    expect(search).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "Clear repository selection" }));
+    expect(selectedRepos()).toEqual([]);
+    expect(screen.getByRole("button", { name: /^Undo/ })).toBeInTheDocument();
+    expect(search).toHaveFocus();
   });
 
   test("Escape clears a selection the route has not shown yet", () => {
