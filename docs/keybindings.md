@@ -21,8 +21,9 @@ means `Ctrl` on Linux.
 
 In the sidebar lists themselves, `Enter` shows only the focused row, `Space`
 adds or removes it, the arrow keys and `Home`/`End` move between rows,
-`Shift+Arrow` extends the selection, `Cmd/Ctrl+A` selects every row in that
-list, and `Esc` clears it.
+`Shift+Arrow` extends the selection, `Cmd/Ctrl+A` adds every visible row in
+that list (rows in a collapsed section are not added, but ones already
+selected stay selected), and `Esc` clears it.
 
 Holding `Shift` or `Cmd/Ctrl` over a row previews the click before it
 happens: rows it would add get a dashed outline, rows it would drop fade and
