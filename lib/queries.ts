@@ -19,6 +19,7 @@ import type { RepoRowData } from "@/components/repos/repo-row";
 import type { RepoFacet, TypeFacet } from "@/components/inbox/filter-sidebar";
 import type { RateLimitsResult } from "./rate-limits";
 import { queryKeys } from "./query-keys";
+import { useUIStore, type SyncMode } from "./ui-store";
 import { serializeInboxFilters, type InboxFilters } from "./view-state";
 
 /** Freshness window shared by inbox and palette (spec SC-001). */
@@ -473,6 +474,7 @@ export interface SyncResponse {
   pollIntervalSecs?: number;
   lastSyncAt?: number;
   reason?: unknown;
+  notModified?: boolean;
 }
 
 export interface ConnectionState {
@@ -481,15 +483,106 @@ export interface ConnectionState {
 }
 
 /**
+ * Runs a GitHub sync through the shared QueryClient and UI sync state so the
+ * flight survives route changes and updates every route's queries on settle.
+ */
+export async function executeSync(
+  client: QueryClient,
+  opts?: { full?: boolean }
+): Promise<SyncResponse | null> {
+  const full = opts?.full === true;
+  const mode: SyncMode = full ? "full" : "refresh";
+  const runId = useUIStore.getState().beginSync(mode);
+  let ok = false;
+  try {
+    const data = await fetchJson<SyncResponse>(
+      "/api/sync",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(full ? { full: true } : {}),
+        cache: "no-store",
+      },
+      SYNC_TIMEOUT_MS
+    );
+    const pollSecs =
+      data && typeof data.pollIntervalSecs === "number"
+        ? data.pollIntervalSecs
+        : undefined;
+    if (data && data.fresh === false) {
+      useUIStore.getState().finishSync(runId, {
+        mode,
+        ok: false,
+        error: syncErrorMessage(data.reason),
+        pollSecs,
+      });
+    } else {
+      ok = true;
+      useUIStore.getState().finishSync(runId, {
+        mode,
+        ok: true,
+        error: null,
+        pollSecs,
+      });
+    }
+    return data;
+  } catch {
+    useUIStore.getState().finishSync(runId, {
+      mode,
+      ok: false,
+      error: "Sync failed. Showing last loaded data.",
+    });
+    return null;
+  } finally {
+    void client.invalidateQueries({ queryKey: ["notifications"] });
+    void client.invalidateQueries({ queryKey: queryKeys.repositories() });
+    void client.invalidateQueries({ queryKey: queryKeys.connection() });
+    void client.invalidateQueries({ queryKey: queryKeys.settings() });
+    if (ok) {
+      void client.invalidateQueries({ queryKey: queryKeys.rateLimits() });
+    }
+    // Ambient header chip listens for this to refresh today's contributions
+    // alongside the notification sync. Guarded for SSR; server TTL (5 min
+    // for today) absorbs duplicate syncs.
+    try {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("ghn:sync-settled"));
+      }
+    } catch {
+      // never let ambient refresh break sync
+    }
+  }
+}
+
+/**
+ * Claims pending palette or store sync requests and runs them via `executeSync`.
+ * Safe to mount in both `AppShell` and `InboxView` (and under React StrictMode):
+ * `consumePendingSync(n)` claims each request atomically at most once so it runs
+ * on any route and never double-fires or replays on remount.
+ */
+export function useSyncRequestConsumer(): void {
+  const client = useQueryClient();
+  const pendingSync = useUIStore((s) => s.pendingSync);
+
+  React.useEffect(() => {
+    if (!pendingSync) return;
+    if (!useUIStore.getState().consumePendingSync(pendingSync.n)) return;
+    void executeSync(client, pendingSync.full ? { full: true } : undefined);
+  }, [client, pendingSync]);
+}
+
+/**
  * Central sync flow: manual refresh, poll window, and the truthful header
- * state derived from the shared notifications and connection entries.
+ * state derived from the shared notifications, connection, and sync store.
  */
 export function useSyncFlow(filters: InboxFilters) {
   const client = useQueryClient();
+  useSyncRequestConsumer();
   const notifQuery = useNotifications(filters);
   const connectionQuery = useConnection();
-  const [pollSecs, setPollSecs] = React.useState(60);
-  const [syncError, setSyncError] = React.useState<string | null>(null);
+  const syncing = useUIStore((s) => s.activeSyncRuns.length > 0);
+  const pollSecs = useUIStore((s) => s.syncPollSecs);
+  const syncError = useUIStore((s) => s.syncError);
   const [nowMs, setNowMs] = React.useState(() => Date.now());
 
   React.useEffect(() => {
@@ -497,53 +590,19 @@ export function useSyncFlow(filters: InboxFilters) {
     return () => clearInterval(id);
   }, []);
 
-  const syncMutation = useMutation({
-    mutationFn: (opts?: { full?: boolean }) =>
-      fetchJson<SyncResponse>(
-        "/api/sync",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(opts?.full ? { full: true } : {}),
-          cache: "no-store",
-        },
-        SYNC_TIMEOUT_MS
-      ),
-    onSettled: () => {
-      client.invalidateQueries({ queryKey: ["notifications"] });
-      client.invalidateQueries({ queryKey: queryKeys.repositories() });
-      client.invalidateQueries({ queryKey: queryKeys.connection() });
-      // Ambient header chip listens for this to refresh today's contributions
-      // alongside the notification sync. Guarded for SSR; server TTL (5 min
-      // for today) absorbs duplicate syncs.
-      try {
-        if (typeof window !== "undefined") {
-          window.dispatchEvent(new CustomEvent("ghn:sync-settled"));
-        }
-      } catch {
-        // never let ambient refresh break sync
-      }
+  const refresh = React.useCallback(
+    async (opts?: { full?: boolean }) => {
+      await executeSync(client, opts);
     },
-  });
-
-  const refresh = async (opts?: { full?: boolean }) => {
-    try {
-      const data = await syncMutation.mutateAsync(opts);
-      if (data && typeof data.pollIntervalSecs === "number") {
-        setPollSecs(data.pollIntervalSecs);
-      }
-      if (data && data.fresh === false) {
-        setSyncError(syncErrorMessage(data.reason));
-      } else {
-        setSyncError(null);
-      }
-    } catch {
-      setSyncError("Sync failed. Showing last loaded data.");
-    }
-  };
+    [client]
+  );
 
   const lastSyncAt =
-    typeof notifQuery.data?.lastSyncAt === "number" ? notifQuery.data.lastSyncAt : null;
+    typeof notifQuery.data?.lastSyncAt === "number"
+      ? notifQuery.data.lastSyncAt
+      : typeof connectionQuery.data?.lastSyncAt === "number"
+        ? connectionQuery.data.lastSyncAt
+        : null;
   const stale = notifQuery.data?.stale === true;
   const poll = pollWindow(lastSyncAt, pollSecs, nowMs);
   const connData = connectionQuery.data;
@@ -553,10 +612,10 @@ export function useSyncFlow(filters: InboxFilters) {
 
   return {
     refresh,
-    syncing: syncMutation.isPending,
+    syncing,
     pollSecs,
     countdownSecs: poll.countdownSecs,
-    inPollWindow: poll.inWindow && !syncMutation.isPending,
+    inPollWindow: poll.inWindow && !syncing,
     lastSyncAt,
     stale,
     syncError,
