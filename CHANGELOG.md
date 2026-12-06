@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/stefanwalther/ghn/compare/ghn-v0.15.0...ghn-v0.16.0) (2026-12-05)
+
+
+### Features
+
+* **inbox:** rethink sidebar multi-select for filters and repos ([#162](https://github.com/stefanwalther/ghn/issues/162)) ([c98d2df](https://github.com/stefanwalther/ghn/commit/c98d2dfa7d1654397d10cc51c0121ec28e09130e))
+
 ## [0.15.0](https://github.com/stefanwalther/ghn/compare/ghn-v0.14.1...ghn-v0.15.0) (2026-12-05)
 
 
