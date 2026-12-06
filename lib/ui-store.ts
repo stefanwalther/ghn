@@ -21,6 +21,29 @@ export interface MenuRequest {
   n: number;
 }
 
+export type SyncMode = "refresh" | "full";
+
+export interface SyncRequest {
+  full: boolean;
+  /** Monotonic sequence so each request is claimed once across all mounted consumers. */
+  n: number;
+}
+
+export interface SyncFeedback {
+  kind: "success" | "error";
+  mode: SyncMode;
+  message: string;
+  /** Monotonic sequence so auto-dismiss timers never clear newer feedback. */
+  n: number;
+}
+
+export interface SyncResultInput {
+  mode: SyncMode;
+  ok: boolean;
+  error: string | null;
+  pollSecs?: number;
+}
+
 interface UIState {
   sidebarOpen: boolean;
   paletteOpen: boolean;
@@ -29,6 +52,13 @@ interface UIState {
   menuRequest: MenuRequest | null;
   refreshRequest: number;
   fullSyncRequest: number;
+  pendingSync: SyncRequest | null;
+  activeSyncRuns: number[];
+  syncRunId: number;
+  activeSyncMode: SyncMode | null;
+  syncPollSecs: number;
+  syncError: string | null;
+  syncFeedback: SyncFeedback | null;
   scrollTopRequest: number;
   /** Narrows the inbox repository list; set from the palette, edited in the sidebar. */
   repoListFilter: string;
@@ -43,6 +73,11 @@ interface UIState {
   requestMenu: (id: string) => void;
   requestRefresh: () => void;
   requestFullSync: () => void;
+  consumePendingSync: (n: number) => boolean;
+  beginSync: (mode: SyncMode) => number;
+  finishSync: (runId: number, result: SyncResultInput) => void;
+  dismissSyncFeedback: () => void;
+  clearSyncFeedback: (n: number) => void;
   requestScrollTop: () => void;
   setRepoListFilter: (query: string) => void;
 }
@@ -71,6 +106,9 @@ function persistSidebar(open: boolean): void {
 
 let openThreadSeq = 0;
 let menuSeq = 0;
+let syncRequestSeq = 0;
+let syncRunSeq = 0;
+let syncFeedbackSeq = 0;
 
 function baseState(): Pick<
   UIState,
@@ -81,6 +119,13 @@ function baseState(): Pick<
   | "menuRequest"
   | "refreshRequest"
   | "fullSyncRequest"
+  | "pendingSync"
+  | "activeSyncRuns"
+  | "syncRunId"
+  | "activeSyncMode"
+  | "syncPollSecs"
+  | "syncError"
+  | "syncFeedback"
   | "scrollTopRequest"
   | "repoListFilter"
 > {
@@ -92,6 +137,13 @@ function baseState(): Pick<
     menuRequest: null,
     refreshRequest: 0,
     fullSyncRequest: 0,
+    pendingSync: null,
+    activeSyncRuns: [],
+    syncRunId: 0,
+    activeSyncMode: null,
+    syncPollSecs: 60,
+    syncError: null,
+    syncFeedback: null,
     scrollTopRequest: 0,
     repoListFilter: "",
   };
@@ -101,7 +153,7 @@ function baseState(): Pick<
  * Ephemeral global UI state. Holds cross-page UI flags only; server records
  * and URL filters stay out. Sidebar persistence reuses the legacy storage key.
  */
-export const useUIStore = create<UIState>()((set) => ({
+export const useUIStore = create<UIState>()((set, get) => ({
   ...baseState(),
   sidebarOpen: readSidebarInitial(),
   toggleSidebar: () =>
@@ -127,8 +179,73 @@ export const useUIStore = create<UIState>()((set) => ({
     menuSeq += 1;
     set({ menuRequest: { id, n: menuSeq } });
   },
-  requestRefresh: () => set((s) => ({ refreshRequest: s.refreshRequest + 1 })),
-  requestFullSync: () => set((s) => ({ fullSyncRequest: s.fullSyncRequest + 1 })),
+  requestRefresh: () => {
+    syncRequestSeq += 1;
+    set((s) => ({
+      refreshRequest: s.refreshRequest + 1,
+      pendingSync: { full: false, n: syncRequestSeq },
+    }));
+  },
+  requestFullSync: () => {
+    syncRequestSeq += 1;
+    set((s) => ({
+      fullSyncRequest: s.fullSyncRequest + 1,
+      pendingSync: { full: true, n: syncRequestSeq },
+    }));
+  },
+  consumePendingSync: (n) => {
+    const current = get().pendingSync;
+    if (!current || current.n !== n) return false;
+    set({ pendingSync: null });
+    return true;
+  },
+  beginSync: (mode) => {
+    syncRunSeq += 1;
+    const runId = syncRunSeq;
+    set((s) => ({
+      activeSyncRuns: [...s.activeSyncRuns, runId],
+      syncRunId: runId,
+      activeSyncMode: mode,
+      syncFeedback: null,
+    }));
+    return runId;
+  },
+  finishSync: (runId, result) => {
+    const state = get();
+    if (!state.activeSyncRuns.includes(runId)) return;
+    const activeSyncRuns = state.activeSyncRuns.filter((id) => id !== runId);
+    const nextMode = activeSyncRuns.length > 0 ? state.activeSyncMode : null;
+    if (runId !== state.syncRunId) {
+      set({ activeSyncRuns, activeSyncMode: nextMode });
+      return;
+    }
+    syncFeedbackSeq += 1;
+    const message = result.ok
+      ? result.mode === "full"
+        ? "Full sync complete."
+        : "Synced from GitHub."
+      : (result.error ?? "Sync failed. Showing last loaded data.");
+    set({
+      activeSyncRuns,
+      activeSyncMode: nextMode,
+      syncPollSecs:
+        typeof result.pollSecs === "number" ? result.pollSecs : state.syncPollSecs,
+      syncError: result.ok ? null : message,
+      syncFeedback: {
+        kind: result.ok ? "success" : "error",
+        mode: result.mode,
+        message,
+        n: syncFeedbackSeq,
+      },
+    });
+  },
+  dismissSyncFeedback: () =>
+    set((s) => ({
+      syncFeedback: null,
+      syncError: s.syncFeedback?.kind === "error" ? null : s.syncError,
+    })),
+  clearSyncFeedback: (n) =>
+    set((s) => (s.syncFeedback?.n === n ? { syncFeedback: null } : s)),
   requestScrollTop: () => set((s) => ({ scrollTopRequest: s.scrollTopRequest + 1 })),
   setRepoListFilter: (query) => set({ repoListFilter: query }),
 }));

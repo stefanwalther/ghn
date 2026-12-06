@@ -7,6 +7,7 @@ import * as React from "react";
 import { ContributionsChip } from "@/components/contributions-chip";
 import { BrandMark } from "@/components/brand-mark";
 import { DemoBanner } from "@/components/demo-banner";
+import { GlobalSyncStatus } from "@/components/sync-status";
 import { CommandPalette } from "@/components/search/command-palette";
 import { ShortcutsHelp } from "@/components/inbox/shortcuts-help";
 import { ThemeSwitcher } from "@/components/theme-switcher";
@@ -238,7 +239,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <ThemeSwitcher />
           </div>
         </header>
-        <main className="min-w-0 flex-1 px-4 pb-10">{children}</main>
+        <main className="min-w-0 flex-1 px-4 pb-10">
+          <GlobalSyncStatus />
+          {children}
+        </main>
       </div>
       {helpOpen ? <ShortcutsHelp onClose={() => useUIStore.getState().closeHelp()} /> : null}
     </div>

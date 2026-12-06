@@ -1191,8 +1191,6 @@ function InboxView() {
   itemsRef.current = items;
   const drawerItemRef = React.useRef(drawerItem);
   drawerItemRef.current = drawerItem;
-  const refreshRef = React.useRef(sync.refresh);
-  refreshRef.current = sync.refresh;
   // Live filters for in-flight bulk actions to compare against: a filter
   // change mid-batch must not be clobbered by completion navigation.
   const filtersRef = React.useRef(filters);
@@ -1206,16 +1204,13 @@ function InboxView() {
   }, [drawerItem]);
 
   // Typed global UI actions from the palette or keyboard shortcuts elsewhere.
-  // Counters use seen-refs so a remount never replays an old request.
+  // Sync requests are consumed globally by `useSyncFlow` / `GlobalSyncStatus`
+  // so they run from any route without dropping or replaying on remount.
   const openThreadReq = useUIStore((s) => s.openThread);
-  const refreshReq = useUIStore((s) => s.refreshRequest);
-  const fullSyncReq = useUIStore((s) => s.fullSyncRequest);
   const scrollTopReq = useUIStore((s) => s.scrollTopRequest);
   // Palette-to-sidebar handoff: Cmd+K "Filter repository list to X" lands here.
   const repoListFilter = useUIStore((s) => s.repoListFilter);
   const setRepoListFilter = useUIStore((s) => s.setRepoListFilter);
-  const seenRefresh = React.useRef(refreshReq);
-  const seenFullSync = React.useRef(fullSyncReq);
   const seenScrollTop = React.useRef(scrollTopReq);
 
   React.useEffect(() => {
@@ -1231,18 +1226,6 @@ function InboxView() {
     if (idx >= 0) setFocusIdx(idx);
     setDrawerItem(item);
   }, [openThreadReq]);
-
-  React.useEffect(() => {
-    if (refreshReq === seenRefresh.current) return;
-    seenRefresh.current = refreshReq;
-    void refreshRef.current();
-  }, [refreshReq]);
-
-  React.useEffect(() => {
-    if (fullSyncReq === seenFullSync.current) return;
-    seenFullSync.current = fullSyncReq;
-    void refreshRef.current({ full: true });
-  }, [fullSyncReq]);
 
   React.useEffect(() => {
     if (scrollTopReq === seenScrollTop.current) return;
