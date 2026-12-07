@@ -4,6 +4,7 @@ import Link from "next/link";
 import * as React from "react";
 import { useIsFetching } from "@tanstack/react-query";
 import { useConnection } from "@/lib/queries";
+import { useUIStore } from "@/lib/ui-store";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
 import { formatRelativeTime } from "@/lib/format-relative";
 
@@ -34,6 +35,7 @@ export function BrandMark() {
   // indicator on through the first paint so it never flashes ready before
   // the initial fetches register.
   const fetching = useIsFetching();
+  const syncInFlight = useUIStore((s) => s.activeSyncRuns.length > 0);
   const connectionQuery = useConnection();
   const [intro, setIntro] = React.useState(true);
   const [nowMs, setNowMs] = React.useState(() => Date.now());
@@ -49,7 +51,7 @@ export function BrandMark() {
     if (fetching === 0) setIntro(false);
   }, [fetching]);
 
-  const syncing = intro || fetching > 0;
+  const syncing = intro || fetching > 0 || syncInFlight;
   const data = connectionQuery.data;
   const conn: ConnStatus | null = data
     ? {
