@@ -95,6 +95,22 @@ describe("EventQueueProgressbar", () => {
     expect(fill()?.style.width).toBe(`${(56 / 216) * 100}%`);
   });
 
+  test("uses the singular label for a single pending change", async () => {
+    enableFlag();
+    stubHealth([1]);
+    const { container } = renderWithQuery(<EventQueueProgressbar />);
+
+    const progress = await screen.findByRole("progressbar", {
+      name: "Event queue progress",
+    });
+    expect(progress).toHaveAttribute(
+      "aria-valuetext",
+      "1 change in the event queue"
+    );
+    expect(progress).toHaveAttribute("aria-valuenow", "1");
+    expect(fill()?.style.width).toBe("100%");
+  });
+
   test("a backlog after an empty queue starts a fresh episode", async () => {
     enableFlag();
     // 100 rows, then empty, then 40 rows.
