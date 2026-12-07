@@ -18,6 +18,7 @@ import type { DigestGroup } from "@/components/inbox/digest-section";
 import type { RepoRowData } from "@/components/repos/repo-row";
 import type { RepoFacet, TypeFacet } from "@/components/inbox/filter-sidebar";
 import type { RateLimitsResult } from "./rate-limits";
+import type { QueueHealth } from "./queue";
 import { queryKeys } from "./query-keys";
 import { useUIStore, type SyncMode } from "./ui-store";
 import { serializeInboxFilters, type InboxFilters } from "./view-state";
@@ -741,13 +742,37 @@ export function useRateLimits() {
   });
 }
 
+export interface QueueItem {
+  id: number;
+  threadId: string;
+  action: string;
+  attempts: number;
+  lastError: string | null;
+  createdAt: number;
+}
+
+export interface QueueResponse {
+  items: QueueItem[];
+  health: QueueHealth;
+  fetchedAt: number;
+}
+
+export function useQueue(options?: { enabled?: boolean }) {
+  return useQuery({
+    queryKey: queryKeys.queue(),
+    queryFn: () =>
+      fetchJson<QueueResponse>("/api/queue", { cache: "no-store" }),
+    enabled: options?.enabled,
+  });
+}
+
 export interface QueueHealthResponse {
   depth: number;
   oldestAgeMs: number;
   fetchedAt: number;
 }
 
-/** Poll interval for the top event-queue progressbar (15s, quiet enough). */
+/** Default poll cadence for the top event-queue progressbar health check. */
 export const QUEUE_HEALTH_POLL_MS = 15_000;
 
 /**

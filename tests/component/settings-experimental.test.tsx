@@ -69,9 +69,10 @@ describe("Settings experimental features", () => {
     await waitFor(() => {
       expect(toggle()).toBeChecked();
     });
-    expect(localStorage.getItem(FEATURE_FLAGS_KEY)).toBe(
-      JSON.stringify({ eventQueueProgressbar: true })
-    );
+    expect(JSON.parse(localStorage.getItem(FEATURE_FLAGS_KEY) as string)).toEqual({
+      eventQueue: false,
+      eventQueueProgressbar: true,
+    });
 
     unmount();
     renderWithQuery(<SettingsPage />);
@@ -85,8 +86,9 @@ describe("Settings experimental features", () => {
     await waitFor(() => {
       expect(toggle()).not.toBeChecked();
     });
-    expect(localStorage.getItem(FEATURE_FLAGS_KEY)).toBe(
-      JSON.stringify({ eventQueueProgressbar: false })
-    );
+    expect(JSON.parse(localStorage.getItem(FEATURE_FLAGS_KEY) as string)).toEqual({
+      eventQueue: false,
+      eventQueueProgressbar: false,
+    });
   });
 });
