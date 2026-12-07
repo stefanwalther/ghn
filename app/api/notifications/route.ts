@@ -86,21 +86,9 @@ export async function GET(request: Request) {
     string,
     { main: number; quiet: number; pending: number; unread: number }
   >();
-  // Repo-wide actions ignore the current view filter: read targets every
-  // unread row and done targets every not-done row. Track both totals
-  // separately so the row actions stay enabled even when the filtered
-  // counts are zero. They drive buttons only, never sidebar visibility:
-  // visibility follows main/quiet so 0-badge rows stay hidden.
-  const repoReadable = new Map<string, number>();
-  const repoPendingAll = new Map<string, number>();
-  for (const n of rows) {
-    if (n.isRead === 0) {
-      repoReadable.set(n.repositoryId, (repoReadable.get(n.repositoryId) ?? 0) + 1);
-    }
-    if (n.isDone === 0) {
-      repoPendingAll.set(n.repositoryId, (repoPendingAll.get(n.repositoryId) ?? 0) + 1);
-    }
-  }
+  // Actionable counts follow the active state, type, and age filters (while
+  // ignoring the repo filter) so sidebar menu counts match what repo bulk
+  // done/read will update, including quiet rows that match those filters.
   for (const n of rows) {
     if (!matchBase(n, "repo")) continue;
     const entry = repoFacets.get(n.repositoryId) ?? {
@@ -137,8 +125,6 @@ export async function GET(request: Request) {
       quiet: repoFacets.get(r.id)?.quiet ?? 0,
       pending: repoFacets.get(r.id)?.pending ?? 0,
       unread: repoFacets.get(r.id)?.unread ?? 0,
-      readable: repoReadable.get(r.id) ?? 0,
-      pendingAll: repoPendingAll.get(r.id) ?? 0,
       isSnoozed: isSnoozed(r.snoozedUntil, now),
       rhythm: r.rhythm,
     })),

@@ -101,6 +101,7 @@ function InboxView() {
     total: number;
     main: number;
     quiet: number;
+    scope: { states: Filters["states"]; types: Filters["types"]; ages: Filters["ages"] };
   } | null>(null);
   // Same destructive guard for id-list bulks: selecting 30 rows and hitting
   // Done must confirm just like a 30-item repo Done does.
@@ -662,19 +663,23 @@ function InboxView() {
     );
   }
 
-  /** Marks every pending item of one or more repos done, with rollback on failure. */
-  async function markRepoDone(repositoryIds: string | string[], opts?: { confirmed?: boolean }) {
+  /** Marks every matching pending item of one or more repos done, with rollback on failure. */
+  async function markRepoDone(
+    repositoryIds: string | string[],
+    opts?: {
+      confirmed?: boolean;
+      scope?: { states: Filters["states"]; types: Filters["types"]; ages: Filters["ages"] };
+    }
+  ) {
     const requested = Array.isArray(repositoryIds) ? repositoryIds : [repositoryIds];
-    // Only repos with repo-wide pending items act. Zero-count members are
-    // neither confirmed, busied, nor sent, so narrowing filters cannot
-    // inflate the dialog or fire no-op mutations.
+    // Only repos with pending items under the active filters act. Zero-count
+    // members are neither confirmed, busied, nor sent.
     const pendingOf = (id: string) => {
       const facet = repoFacets.find((r) => r.id === id);
       const quietGroup = collapsed.find((g) => g.repositoryId === id);
       return (
-        facet?.pendingAll ?? facet?.pending ?? (((facet?.main ?? 0) + (facet?.quiet ?? 0)) ||
-          quietGroup?.pendingCount ||
-          0)
+        facet?.pending ??
+        (((facet?.main ?? 0) + (facet?.quiet ?? 0)) || quietGroup?.pendingCount || 0)
       );
     };
     const ids = requested.filter((id) => pendingOf(id) > 0);
@@ -693,28 +698,25 @@ function InboxView() {
     // Filters captured when the batch begins; completion navigation must
     // not clobber a filter change the user made while it ran.
     const startFilters = filters;
-    // Totals use repo-wide counts so narrowing filters cannot undercount
-    // what the action will mark done. The visible split only describes the
-    // current view while type and age stay unfiltered (see splitExact).
+    const scope = opts?.scope ?? {
+      states: startFilters.states,
+      types: startFilters.types,
+      ages: startFilters.ages,
+    };
+    // Totals use the filter-scoped pending count so the dialog and mutation
+    // match what the active filters select.
     let total = 0;
     let main = 0;
     for (const id of ids) total += pendingOf(id);
     for (const id of ids) main += repoFacets.find((r) => r.id === id)?.main ?? 0;
-    // The visible/quiet split is only exact when the view covers every
-    // not-done row the same way the repo-wide total does. Facets ignore the
-    // repo filter, but a narrowed type or age filter hides rows the action
-    // still marks done, so the difference would mislabel them as quiet.
-    // State matters too: the all view counts already-done rows into facet
-    // main and the done view is done rows only, while the total is not-done
-    // rows; only the unread view shares the total's scope. Omit the split
-    // when the counts cannot be trusted.
-    const splitExact =
-      filters.types.length === 0 &&
-      filters.ages.length === 0 &&
-      isUnreadOnly(filters);
+    // In the unread view, facet main + quiet matches the filter-scoped
+    // pending total even when type or age filters are active. The all view
+    // folds already-done rows into facet main, so only the unread view
+    // shares the total's scope.
+    const splitExact = isUnreadOnly(filters);
     const quiet = splitExact ? Math.max(0, total - main) : 0;
     if (!opts?.confirmed && total > BULK_CONFIRM_THRESHOLD) {
-      setConfirmDone({ repositoryIds: ids, total, main, quiet });
+      setConfirmDone({ repositoryIds: ids, total, main, quiet, scope });
       return;
     }
     setNotice(null);
@@ -757,7 +759,7 @@ function InboxView() {
     const bodies: BulkMutationBody[] = [];
     for (const id of ids) {
       try {
-        bodies.push(await markRepoDoneMutation.mutateAsync({ repositoryId: id }));
+        bodies.push(await markRepoDoneMutation.mutateAsync({ repositoryId: id, scope }));
         succeeded.push(id);
       } catch {
         failed.push(id);
@@ -966,14 +968,16 @@ function InboxView() {
   // empty pending set swallow the done-only disable.
   const markAllDoneBusy = isDoneOnly(filters);
 
-  /** Marks every unread item of one or more repos read, with rollback on failure. */
+  /** Marks every matching unread item of one or more repos read, with rollback on failure. */
   async function markRepoRead(repositoryIds: string | string[]) {
     const requested = Array.isArray(repositoryIds) ? repositoryIds : [repositoryIds];
-    // Only repos with repo-wide unread items act; zero-count members are
-    // neither busied nor sent.
+    // Only repos with unread items under the active filters act; zero-count
+    // members are neither busied nor sent.
     const readableOf = (id: string) => {
       const facet = repoFacets.find((r) => r.id === id);
-      return facet?.readable ?? facet?.unread ?? ((facet?.main ?? 0) + (facet?.quiet ?? 0));
+      if (facet) return facet.unread ?? facet.main + facet.quiet;
+      const quietGroup = collapsed.find((g) => g.repositoryId === id);
+      return quietGroup ? (quietGroup.unreadCount ?? quietGroup.pendingCount) : 0;
     };
     const ids = requested.filter((id) => readableOf(id) > 0);
     const first = requested[0] ?? "";
@@ -1010,12 +1014,17 @@ function InboxView() {
     // Mutations run sequentially on purpose: each one snapshots the settled
     // outcome of its predecessors, so a rollback can only ever restore
     // settled state and never clobber a still-pending sibling.
+    const scope = {
+      states: filters.states,
+      types: filters.types,
+      ages: filters.ages,
+    };
     const succeeded: string[] = [];
     const failed: string[] = [];
     const bodies: BulkMutationBody[] = [];
     for (const id of ids) {
       try {
-        bodies.push(await markRepoReadMutation.mutateAsync({ repositoryId: id }));
+        bodies.push(await markRepoReadMutation.mutateAsync({ repositoryId: id, scope }));
         succeeded.push(id);
       } catch {
         failed.push(id);
@@ -1782,7 +1791,10 @@ function InboxView() {
                 onClick={() => {
                   const target = confirmDone;
                   setConfirmDone(null);
-                  void markRepoDone(target.repositoryIds, { confirmed: true });
+                  void markRepoDone(target.repositoryIds, {
+                    confirmed: true,
+                    scope: target.scope,
+                  });
                 }}
               >
                 Mark {confirmDone.total} done

@@ -80,9 +80,9 @@ settled names which layer confirmed.
   mutations in flight. Queued means hidden locally while GitHub retry is
   pending. One must never imply the other.
 - G4: rhythm never changes done state. Changing rhythm or snooze only moves
-  rows between main flow and the collapsed quiet section. Repo wide done
-  clears hidden pending items too, matching
-  `app/api/notifications/bulk/route.ts` repo branch.
+  rows between main flow and the collapsed quiet section. Repo-scoped done
+  clears matching hidden quiet items too, following active state, type, and
+  age filters in `app/api/notifications/bulk/route.ts`.
 - G5: unread always wins over queued work. Unread clears pending retries
   for those ids.
 - G6: pin never changes notification state. Pin, unpin, and pinned order
@@ -99,9 +99,10 @@ settled names which layer confirmed.
   deleted, row returns to unread placement per current rhythm.
 - quiet collapsed -> main flow: rhythm set to immediate, snooze expiry, or
   due date reached. No state write on the notification itself.
-- any -> done via repo wide action: server resolves all pending ids for the
-  repo including quiet rows, client removes main flow rows and drops the
-  collapsed group on confirm.
+- any -> done via repo action: server resolves pending ids for the repo
+  matching the active state, type, and age filters (including matching quiet
+  rows), client removes main flow rows and drops the collapsed group on
+  confirm.
 
 ## Non-regression
 

@@ -64,4 +64,72 @@ describe("bulk repo validation", () => {
       action: "read",
     });
   });
+
+  test("accepts and normalizes optional filter scopes", () => {
+    expect(
+      validateBulkRepoInput("acme--web", "done", {
+        states: ["unread", "unread"],
+        types: ["pull_request", "all", "pull_request", " mention "],
+        ages: ["24h", "7d", "24h"],
+      })
+    ).toEqual({
+      ok: true,
+      repositoryId: "acme--web",
+      action: "done",
+      states: ["unread"],
+      types: ["pull_request", "mention"],
+      ages: ["24h", "7d"],
+    });
+    expect(
+      validateBulkRepoInput("acme--web", "read", {
+        types: ["all"],
+        ages: ["all"],
+      })
+    ).toEqual({
+      ok: true,
+      repositoryId: "acme--web",
+      action: "read",
+    });
+    expect(
+      validateBulkRepoInput("acme--web", "read", {
+        types: [],
+        ages: [],
+      })
+    ).toEqual({
+      ok: true,
+      repositoryId: "acme--web",
+      action: "read",
+    });
+  });
+
+  test("rejects malformed filter scopes", () => {
+    expect(validateBulkRepoInput("acme--web", "done", { states: [] })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkRepoInput("acme--web", "done", { states: ["bogus"] })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkRepoInput("acme--web", "done", { states: "unread" })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkRepoInput("acme--web", "done", { types: "pull_request" })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkRepoInput("acme--web", "done", { types: [""] })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkRepoInput("acme--web", "done", { ages: "24h" })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkRepoInput("acme--web", "done", { ages: ["not-an-age"] })).toEqual({
+      ok: false,
+      status: 400,
+    });
+  });
 });

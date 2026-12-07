@@ -376,10 +376,19 @@ export function RepoSnoozeMenu({
       : "Mark all as read";
   // Consequence hints live in the row itself, so no native title tooltip is
   // needed on these two rows (the duplicated-label ghost from the sidebar).
+  // Only show the visible/quiet split when it matches the done total: in the
+  // all-states view, main includes already-done rows so main + quiet exceeds
+  // the actionable count.
+  const splitMatches =
+    typeof markAllDoneCount !== "number" ||
+    (typeof markAllDoneMain === "number" &&
+      typeof markAllDoneQuiet === "number" &&
+      markAllDoneMain + markAllDoneQuiet === markAllDoneCount);
   const markAllDoneHint =
     typeof markAllDoneMain === "number" &&
     typeof markAllDoneQuiet === "number" &&
-    markAllDoneQuiet > 0
+    markAllDoneQuiet > 0 &&
+    splitMatches
       ? `Removes from inbox · ${markAllDoneMain} visible + ${markAllDoneQuiet} quiet`
       : "Removes from inbox";
   const markAllReadHint = "Stays in list";

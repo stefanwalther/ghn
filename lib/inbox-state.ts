@@ -240,15 +240,13 @@ export interface RepoCount {
 }
 
 /**
- * Actionable counts for one repository row, with the same fallback chain
- * the sidebar uses: repo-wide fields first (they ignore the current
- * filter), then the current-view fields, then the visible badge totals.
+ * Actionable counts for one repository row, matching the active inbox
+ * filters: explicit filter-scoped fields first, then the visible badge
+ * totals for legacy/test payloads that omit them.
  */
 export interface RepoSummaryCount extends RepoCount {
   pending?: number;
   unread?: number;
-  pendingAll?: number;
-  readable?: number;
   rhythm?: string;
 }
 
@@ -281,8 +279,8 @@ export function summarizeRepoSelection(
   let readable = 0;
   let snoozedCount = 0;
   for (const r of members) {
-    pending += r.pendingAll ?? r.pending ?? r.main + r.quiet;
-    readable += r.readable ?? r.unread ?? r.main + r.quiet;
+    pending += r.pending ?? r.main + r.quiet;
+    readable += r.unread ?? r.main + r.quiet;
     if (r.isSnoozed === true) snoozedCount += 1;
   }
   // A rhythm counts as common only when every selected repository provides

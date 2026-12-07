@@ -348,6 +348,176 @@ describe("the repo-wide read action", () => {
   });
 });
 
+describe("filter-scoped repo bulk actions", () => {
+  test("done with a type filter only marks matching items done", async () => {
+    const allBefore = await db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.repositoryId, "acme--api"));
+    const prIds = allBefore.slice(0, 3).map((n) => n.id);
+    const nonPrIds = allBefore.slice(3).map((n) => n.id);
+    await db
+      .update(notifications)
+      .set({ subjectType: "PullRequest", reason: "author" })
+      .where(inArray(notifications.id, prIds));
+    await db
+      .update(notifications)
+      .set({ subjectType: "CheckSuite", reason: "ci_activity" })
+      .where(inArray(notifications.id, nonPrIds));
+
+    const { status, body } = await bulk({
+      repositoryId: "acme--api",
+      action: "done",
+      states: ["unread"],
+      types: ["pull_request"],
+    });
+    expect(status).toBe(200);
+    expect(body).toMatchObject({
+      updated: prIds.length,
+      action: "done",
+      repositoryId: "acme--api",
+    });
+
+    const after = await db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.repositoryId, "acme--api"));
+    const prSet = new Set(prIds);
+    expect(after.filter((n) => prSet.has(n.id)).every((n) => n.isDone === 1)).toBe(true);
+    expect(after.filter((n) => !prSet.has(n.id)).every((n) => n.isDone === 0)).toBe(true);
+  });
+
+  test("read with a type filter only marks matching unread items read", async () => {
+    const allBefore = await db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.repositoryId, "acme--api"));
+    const prIds = allBefore.slice(0, 3).map((n) => n.id);
+    const nonPrIds = allBefore.slice(3).map((n) => n.id);
+    await db
+      .update(notifications)
+      .set({ subjectType: "PullRequest", reason: "author" })
+      .where(inArray(notifications.id, prIds));
+    await db
+      .update(notifications)
+      .set({ subjectType: "CheckSuite", reason: "ci_activity" })
+      .where(inArray(notifications.id, nonPrIds));
+
+    const { status, body } = await bulk({
+      repositoryId: "acme--api",
+      action: "read",
+      states: ["unread"],
+      types: ["pull_request"],
+    });
+    expect(status).toBe(200);
+    expect(body).toMatchObject({
+      updated: prIds.length,
+      action: "read",
+      repositoryId: "acme--api",
+    });
+
+    const after = await db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.repositoryId, "acme--api"));
+    const prSet = new Set(prIds);
+    expect(after.filter((n) => prSet.has(n.id)).every((n) => n.isRead === 1)).toBe(true);
+    expect(after.filter((n) => !prSet.has(n.id)).every((n) => n.isRead === 0)).toBe(true);
+  });
+
+  test("done with an age filter only marks notifications within the window", async () => {
+    const allBefore = await db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.repositoryId, "acme--api"));
+    // Put three rows within 24h of NOW and the rest 10 days old so the age split is exact.
+    const recentIds = allBefore.slice(0, 3).map((n) => n.id);
+    const oldIds = allBefore.slice(3).map((n) => n.id);
+    await db
+      .update(notifications)
+      .set({ createdAt: NOW - 2 * 3600 * 1000 })
+      .where(inArray(notifications.id, recentIds));
+    await db
+      .update(notifications)
+      .set({ createdAt: NOW - 10 * 24 * 3600 * 1000 })
+      .where(inArray(notifications.id, oldIds));
+
+    const { status, body } = await bulk({
+      repositoryId: "acme--api",
+      action: "done",
+      states: ["unread"],
+      ages: ["24h"],
+    });
+    expect(status).toBe(200);
+    expect(body).toMatchObject({
+      updated: recentIds.length,
+      action: "done",
+      repositoryId: "acme--api",
+    });
+
+    const afterRecent = await db
+      .select({ isDone: notifications.isDone })
+      .from(notifications)
+      .where(inArray(notifications.id, recentIds));
+    const afterOld = await db
+      .select({ isDone: notifications.isDone })
+      .from(notifications)
+      .where(inArray(notifications.id, oldIds));
+    expect(afterRecent.every((r) => r.isDone === 1)).toBe(true);
+    expect(afterOld.every((r) => r.isDone === 0)).toBe(true);
+  });
+
+  test("read respects the state filter between unread and done views", async () => {
+    const allBefore = await db
+      .select({ id: notifications.id })
+      .from(notifications)
+      .where(eq(notifications.repositoryId, "acme--api"));
+    const doneIds = allBefore.slice(0, 4).map((n) => n.id);
+    const pendingIds = allBefore.slice(4).map((n) => n.id);
+    await db
+      .update(notifications)
+      .set({ isDone: 1, isRead: 0 })
+      .where(inArray(notifications.id, doneIds));
+
+    // Unread view read leaves done-but-unread rows untouched.
+    const unreadRes = await bulk({
+      repositoryId: "acme--api",
+      action: "read",
+      states: ["unread"],
+    });
+    expect(unreadRes.status).toBe(200);
+    expect(unreadRes.body).toMatchObject({ updated: pendingIds.length, action: "read" });
+    const stillUnreadDone = await db
+      .select({ isRead: notifications.isRead })
+      .from(notifications)
+      .where(inArray(notifications.id, doneIds));
+    expect(stillUnreadDone.every((r) => r.isRead === 0)).toBe(true);
+
+    // Done view read marks those done-but-unread rows read.
+    const doneRes = await bulk({
+      repositoryId: "acme--api",
+      action: "read",
+      states: ["done"],
+    });
+    expect(doneRes.status).toBe(200);
+    expect(doneRes.body).toMatchObject({ updated: doneIds.length, action: "read" });
+    const nowReadDone = await db
+      .select({ isRead: notifications.isRead })
+      .from(notifications)
+      .where(inArray(notifications.id, doneIds));
+    expect(nowReadDone.every((r) => r.isRead === 1)).toBe(true);
+  });
+
+  test("rejects invalid filter payloads with 400", async () => {
+    const { status } = await bulk({
+      repositoryId: "acme--api",
+      action: "done",
+      ages: ["bogus"],
+    });
+    expect(status).toBe(400);
+  });
+});
+
 describe("the read action", () => {
   test("it marks the notification read and tells GitHub", async () => {
     const { status, body } = await bulk({ ids: ["n_001"], action: "read" });

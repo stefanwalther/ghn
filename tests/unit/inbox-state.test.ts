@@ -81,10 +81,10 @@ describe("repo selection summary", () => {
     expect(summary.readable).toBe(3 + 1 + 2);
   });
 
-  test("explicit pending and readable fields win over visible totals", () => {
+  test("explicit pending and unread fields win over visible totals", () => {
     const withExplicit = [
-      { id: "a", main: 3, quiet: 1, pending: 10, readable: 7, isSnoozed: false },
-      { id: "c", main: 2, quiet: 0, pending: 0, readable: 0, isSnoozed: false },
+      { id: "a", main: 3, quiet: 1, pending: 10, unread: 7, isSnoozed: false },
+      { id: "c", main: 2, quiet: 0, pending: 0, unread: 0, isSnoozed: false },
     ];
     const summary = summarizeRepoSelection(withExplicit, ["a", "c"]);
     expect(summary.pending).toBe(10);

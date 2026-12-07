@@ -37,12 +37,6 @@ export interface RepoFacet {
   pending?: number;
   /** Unread rows among the current filter; drives the read button. */
   unread?: number;
-  /** All unread rows in the repository, ignoring the current filter;
-   * matches the repo-wide read action so done-only repos stay actionable. */
-  readable?: number;
-  /** All not-done rows in the repository, ignoring the current filter;
-   * matches the repo-wide done action. */
-  pendingAll?: number;
   isSnoozed: boolean;
   rhythm?: string;
 }
@@ -870,12 +864,10 @@ function RepoFilterRow({
   const groupTarget = selected && bulk !== null;
   const hasMenu = groupTarget || Boolean(onSnooze || onRhythm);
   const pendingTotal = r.main + r.quiet;
-  // Actionable counts fall back to the visible total for payloads that
-  // predate the facet fields (tests, cached responses). Readable and
-  // pendingAll are repo-wide (ignore the current filter) so they stay
-  // correct for repos hidden by it.
-  const doneable = r.pendingAll ?? r.pending ?? pendingTotal;
-  const readable = r.readable ?? r.unread ?? pendingTotal;
+  // Actionable counts follow the active filter (main + quiet) and fall back
+  // to the visible total for payloads that omit them (tests, cached shapes).
+  const doneable = r.pending ?? pendingTotal;
+  const readable = r.unread ?? pendingTotal;
   const repoBusy = busyRepoIds?.has(r.id) ?? false;
   const doneBusy = repoBusy || (markAllDoneBusy ?? false);
   const readBusy = repoBusy || (markAllReadBusy ?? false);

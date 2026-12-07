@@ -1698,6 +1698,7 @@ describe("repo-wide inbox actions", () => {
     expect(JSON.parse(String(init?.body))).toEqual({
       repositoryId: "acme--web",
       action: "done",
+      states: ["unread"],
     });
     expect(await screen.findByText("Bump the linter")).toBeInTheDocument();
     expect(screen.queryByText("Fix flaky login redirect")).not.toBeInTheDocument();
@@ -1718,6 +1719,7 @@ describe("repo-wide inbox actions", () => {
     expect(JSON.parse(String(init?.body))).toEqual({
       repositoryId: "acme--web",
       action: "read",
+      states: ["unread"],
     });
     expect(screen.getByText("Fix flaky login redirect")).toBeInTheDocument();
   });
@@ -1906,6 +1908,7 @@ describe("repo-wide inbox actions", () => {
     expect(JSON.parse(String(init?.body))).toEqual({
       repositoryId: "acme--web",
       action: "done",
+      states: ["unread"],
     });
     // Good news renders as a status note with the visible/quiet split, not
     // as a red alert with a bare total.
@@ -2093,8 +2096,8 @@ describe("sidebar multi-select bulk fan-out", () => {
     const bodies = fetchMock.mock.calls
       .filter(([input]) => String(input) === "/api/notifications/bulk")
       .map(([, init]) => JSON.parse(String(init?.body)));
-    expect(bodies).toContainEqual({ repositoryId: "acme--web", action: "read" });
-    expect(bodies).toContainEqual({ repositoryId: "acme--api", action: "read" });
+    expect(bodies).toContainEqual({ repositoryId: "acme--web", action: "read", states: ["unread"] });
+    expect(bodies).toContainEqual({ repositoryId: "acme--api", action: "read", states: ["unread"] });
     expect(
       await screen.findByText("4 marked read (1 visible + 3 quiet), syncing to GitHub in background.")
     ).toBeInTheDocument();
@@ -2149,23 +2152,35 @@ describe("sidebar multi-select bulk fan-out", () => {
     const bodies = fetchMock.mock.calls
       .filter(([input]) => String(input) === "/api/notifications/bulk")
       .map(([, init]) => JSON.parse(String(init?.body)));
-    expect(bodies).toContainEqual({ repositoryId: "acme--web", action: "done" });
-    expect(bodies).toContainEqual({ repositoryId: "acme--api", action: "done" });
+    expect(bodies).toContainEqual({ repositoryId: "acme--web", action: "done", states: ["unread"] });
+    expect(bodies).toContainEqual({ repositoryId: "acme--api", action: "done", states: ["unread"] });
   });
 
-  test("bulk done uses repo-wide totals under a narrowing filter", async () => {
+  test("repo done and read follow the active type and age filters", async () => {
+    nav.params = new URLSearchParams("type=pull_request&age=24h");
     const narrowedPayload = {
       ...notificationsPayload,
       facets: {
         types: notificationsPayload.facets.types,
         repos: [
-          { id: "acme--web", fullName: "acme/web", main: 1, quiet: 0, pendingAll: 30, isSnoozed: false },
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 9,
+            quiet: 0,
+            pending: 9,
+            unread: 5,
+            isSnoozed: false,
+          },
         ],
       },
     };
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       void init;
       const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        return Response.json({ updated: 9, action: "done" });
+      }
       if (url.includes("/api/notifications")) return Response.json(narrowedPayload);
       if (url.includes("/api/connection")) return Response.json({ connected: true });
       return Response.json({});
@@ -2177,30 +2192,48 @@ describe("sidebar multi-select bulk fan-out", () => {
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
     const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
-    fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (30)" }));
+    expect(within(menu).getByRole("menuitem", { name: "Mark all as read (5)" })).toBeInTheDocument();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (9)" }));
 
-    expect(
-      await screen.findByRole("alertdialog", { name: /Mark 30 as done/ })
-    ).toBeInTheDocument();
-    expect(
-      fetchMock.mock.calls.filter(([input]) => String(input) === "/api/notifications/bulk")
-    ).toHaveLength(0);
+    // Filtered count (9) stays under the confirm threshold and passes the active filters.
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+    const [, init] = callsTo(fetchMock, "/api/notifications/bulk")[0]!;
+    expect(JSON.parse(String(init?.body))).toEqual({
+      repositoryId: "acme--web",
+      action: "done",
+      states: ["unread"],
+      types: ["pull_request"],
+      ages: ["24h"],
+    });
   });
 
-  test("narrowing filters omit the visible/quiet split from the done dialog", async () => {
+  test("narrowing filters keep the exact visible/quiet split in the done dialog and send filters on confirm", async () => {
     nav.params = new URLSearchParams("type=pull_request");
     const narrowedPayload = {
       ...notificationsPayload,
       facets: {
         types: notificationsPayload.facets.types,
         repos: [
-          { id: "acme--web", fullName: "acme/web", main: 1, quiet: 0, pendingAll: 30, isSnoozed: false },
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 20,
+            quiet: 10,
+            pending: 30,
+            unread: 30,
+            isSnoozed: false,
+          },
         ],
       },
     };
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       void init;
       const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        return Response.json({ updated: 30, action: "done", remote: "background", queued: 30 });
+      }
       if (url.includes("/api/notifications")) return Response.json(narrowedPayload);
       if (url.includes("/api/connection")) return Response.json({ connected: true });
       return Response.json({});
@@ -2214,14 +2247,21 @@ describe("sidebar multi-select bulk fan-out", () => {
     const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (30)" }));
 
-    // The repo-wide total counts items the narrowed view hides, so the
-    // difference is not quiet items; the dialog shows the total without a
-    // split instead of a wrong breakdown.
-    expect(
-      await screen.findByRole("alertdialog", { name: /Mark 30 as done/ })
-    ).toHaveTextContent("Removes 30 items from the inbox");
-    expect(screen.getByRole("alertdialog").textContent).not.toContain("quiet");
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+    expect(dialog).toHaveTextContent("Removes 30 items from the inbox (20 visible + 10 quiet)");
     expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Mark 30 done" }));
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+    const [, init] = callsTo(fetchMock, "/api/notifications/bulk")[0]!;
+    expect(JSON.parse(String(init?.body))).toEqual({
+      repositoryId: "acme--web",
+      action: "done",
+      states: ["unread"],
+      types: ["pull_request"],
+    });
   });
 
   test("the all view omits the visible/quiet split from the done dialog", async () => {
@@ -2231,7 +2271,7 @@ describe("sidebar multi-select bulk fan-out", () => {
       facets: {
         types: notificationsPayload.facets.types,
         repos: [
-          { id: "acme--web", fullName: "acme/web", main: 27, quiet: 8, pendingAll: 30, isSnoozed: false },
+          { id: "acme--web", fullName: "acme/web", main: 27, quiet: 8, pending: 30, isSnoozed: false },
         ],
       },
     };
@@ -2259,6 +2299,119 @@ describe("sidebar multi-select bulk fan-out", () => {
     ).toHaveTextContent("Removes 30 items from the inbox");
     expect(screen.getByRole("alertdialog").textContent).not.toContain("quiet");
     expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+  });
+
+  test("done view read sends state=done alongside active type filters", async () => {
+    nav.params = new URLSearchParams("state=done&type=pull_request");
+    const donePayload = {
+      ...notificationsPayload,
+      facets: {
+        types: notificationsPayload.facets.types,
+        repos: [
+          { id: "acme--web", fullName: "acme/web", main: 5, quiet: 0, pending: 0, unread: 3, isSnoozed: false },
+        ],
+      },
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        return Response.json({ updated: 3, action: "read" });
+      }
+      if (url.includes("/api/notifications")) return Response.json(donePayload);
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
+    expect(within(menu).getByRole("menuitem", { name: "Mark all as done (0)" })).toBeDisabled();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as read (3)" }));
+
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+    const [, init] = callsTo(fetchMock, "/api/notifications/bulk")[0]!;
+    expect(JSON.parse(String(init?.body))).toEqual({
+      repositoryId: "acme--web",
+      action: "read",
+      states: ["done"],
+      types: ["pull_request"],
+    });
+  });
+
+  test("multi-select bulk done sums filtered counts and forwards active filters", async () => {
+    nav.params = new URLSearchParams("type=pull_request");
+    const filteredPayload = {
+      ...notificationsPayload,
+      facets: {
+        types: notificationsPayload.facets.types,
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 4,
+            quiet: 0,
+            pending: 4,
+            unread: 2,
+            isSnoozed: false,
+          },
+          {
+            id: "acme--api",
+            fullName: "acme/api",
+            main: 5,
+            quiet: 0,
+            pending: 5,
+            unread: 3,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        return Response.json({ updated: 1, action: "done" });
+      }
+      if (url.includes("/api/notifications")) return Response.json(filteredPayload);
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    await selectWebAndApi();
+    const menu = openBulkMenu();
+    expect(within(menu).getByRole("menuitem", { name: "Mark all as read (5)" })).toBeInTheDocument();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (9)" }));
+
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(2);
+    });
+    const bodies = callsTo(fetchMock, "/api/notifications/bulk").map(([, init]) =>
+      JSON.parse(String(init?.body))
+    );
+    expect(bodies).toEqual([
+      {
+        repositoryId: "acme--web",
+        action: "done",
+        states: ["unread"],
+        types: ["pull_request"],
+      },
+      {
+        repositoryId: "acme--api",
+        action: "done",
+        states: ["unread"],
+        types: ["pull_request"],
+      },
+    ]);
   });
 
   test("bulk done skips repos with nothing pending", async () => {
@@ -2307,6 +2460,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     expect(JSON.parse(String(init?.body))).toEqual({
       repositoryId: "acme--web",
       action: "done",
+      states: ["unread"],
     });
   });
 
@@ -2970,8 +3124,8 @@ describe("sidebar multi-select bulk fan-out", () => {
         .filter(([input]) => String(input) === "/api/notifications/bulk")
         .map(([, init]) => JSON.parse(String(init?.body)));
       expect(bodies).toEqual([
-        { repositoryId: "acme--web", action: "done" },
-        { repositoryId: "acme--api", action: "done" },
+        { repositoryId: "acme--web", action: "done", states: ["unread"] },
+        { repositoryId: "acme--api", action: "done", states: ["unread"] },
       ]);
     });
   });

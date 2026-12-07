@@ -10,7 +10,7 @@ import type {
   WorkflowRun,
 } from "@/lib/github";
 import { type BulkAction, applyOptimisticList, applyRepoAction } from "./inbox-state";
-import { matchesTypeFilter } from "./filters";
+import { matchesTypeFilter, type AgeFilter } from "./filters";
 import { pollWindow } from "./inbox-state";
 import { syncErrorMessage } from "./sync-errors";
 import type { InboxItem } from "@/components/inbox/notification-list";
@@ -19,7 +19,11 @@ import type { RepoRowData } from "@/components/repos/repo-row";
 import type { RepoFacet, TypeFacet } from "@/components/inbox/filter-sidebar";
 import type { RateLimitsResult } from "./rate-limits";
 import { queryKeys } from "./query-keys";
-import { serializeInboxFilters, type InboxFilters } from "./view-state";
+import {
+  serializeInboxFilters,
+  type InboxFilters,
+  type StateFilter,
+} from "./view-state";
 
 /** Freshness window shared by inbox and palette (spec SC-001). */
 export const QUERY_STALE_TIME_MS = 30_000;
@@ -271,22 +275,43 @@ export type ThreadSyncResult =
   | { gone: true }
   | { gone: false; item: Partial<InboxItem> & { id: string } };
 
+export type RepoBulkFilterScope = Pick<InboxFilters, "states" | "types" | "ages">;
+
+function buildRepoBulkBody(
+  repositoryId: string,
+  action: "done" | "read",
+  scope: RepoBulkFilterScope
+) {
+  const body: {
+    repositoryId: string;
+    action: "done" | "read";
+    states?: StateFilter[];
+    types?: string[];
+    ages?: AgeFilter[];
+  } = { repositoryId, action };
+  const allStates = scope.states.includes("unread") && scope.states.includes("done");
+  if (!allStates && scope.states.length > 0) body.states = scope.states;
+  if (scope.types.length > 0) body.types = scope.types;
+  if (scope.ages.length > 0) body.ages = scope.ages;
+  return body;
+}
+
 /**
- * Repo-wide done mutation: marks every pending notification of one
- * repository done, including quiet digests and rows hidden by the current
- * filter. The server resolves the ids; the client only names the repo.
+ * Repo-scoped done mutation: marks every pending notification of one
+ * repository matching the active filters done, including quiet digests
+ * matching those filters. The server resolves the ids.
  */
 export function useMarkRepoDone(filters: InboxFilters) {
   const client = useQueryClient();
   const key = queryKeys.notifications(filters);
   return useMutation({
-    mutationFn: (vars: { repositoryId: string }) =>
+    mutationFn: (vars: { repositoryId: string; scope?: RepoBulkFilterScope }) =>
       fetchJson<BulkMutationBody>(
         "/api/notifications/bulk",
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ repositoryId: vars.repositoryId, action: "done" }),
+          body: JSON.stringify(buildRepoBulkBody(vars.repositoryId, "done", vars.scope ?? filters)),
           cache: "no-store",
         },
         BULK_TIMEOUT_MS
@@ -320,8 +345,8 @@ export function useMarkRepoDone(filters: InboxFilters) {
       const nextRepos = previous.facets.repos.map((repo) =>
         repo.id === vars.repositoryId
           ? leavesView
-            ? { ...repo, main: 0, quiet: 0, pending: 0, pendingAll: 0 }
-            : { ...repo, pending: 0, pendingAll: 0 }
+            ? { ...repo, main: 0, quiet: 0, pending: 0, unread: 0 }
+            : { ...repo, pending: 0 }
           : repo
       );
       const nextCollapsed = leavesView
@@ -352,21 +377,21 @@ export function useMarkRepoDone(filters: InboxFilters) {
 }
 
 /**
- * Repo-wide read mutation: marks every unread notification of one
- * repository read, including done-but-unread rows and quiet digests hidden
- * by the current filter. Rows stay visible; only their read state changes.
+ * Repo-scoped read mutation: marks every unread notification of one
+ * repository matching the active filters read, including matching quiet
+ * digests. Rows stay visible; only their read state changes.
  */
 export function useMarkRepoRead(filters: InboxFilters) {
   const client = useQueryClient();
   const key = queryKeys.notifications(filters);
   return useMutation({
-    mutationFn: (vars: { repositoryId: string }) =>
+    mutationFn: (vars: { repositoryId: string; scope?: RepoBulkFilterScope }) =>
       fetchJson<BulkMutationBody>(
         "/api/notifications/bulk",
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ repositoryId: vars.repositoryId, action: "read" }),
+          body: JSON.stringify(buildRepoBulkBody(vars.repositoryId, "read", vars.scope ?? filters)),
           cache: "no-store",
         },
         BULK_TIMEOUT_MS
@@ -386,7 +411,7 @@ export function useMarkRepoRead(filters: InboxFilters) {
         facets: {
           ...previous.facets,
           repos: previous.facets.repos.map((repo) =>
-            repo.id === vars.repositoryId ? { ...repo, unread: 0, readable: 0 } : repo
+            repo.id === vars.repositoryId ? { ...repo, unread: 0 } : repo
           ),
         },
       };
