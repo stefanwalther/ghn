@@ -40,18 +40,21 @@ export function loadFeatureFlags(): FeatureFlags {
   }
 }
 
-export function saveFeatureFlags(flags: FeatureFlags): void {
+export function saveFeatureFlags(flags: FeatureFlags): boolean {
   const normalized = normalizeFeatureFlags(flags);
   try {
     window.localStorage.setItem(FEATURE_FLAGS_KEY, JSON.stringify(normalized));
   } catch {
-    // ignore private-mode failures
+    // Private-mode writes fail: report it so the caller keeps honest
+    // state instead of broadcasting a value nobody persisted.
+    return false;
   }
   try {
     window.dispatchEvent(new CustomEvent(FEATURE_FLAGS_EVENT, { detail: normalized }));
   } catch {
     // dispatch must never break a settings toggle
   }
+  return true;
 }
 
 function readEventQueueEnabled(): boolean {
@@ -93,7 +96,11 @@ export function useEventQueueEnabled(): {
 
   const setEnabled = React.useCallback((next: boolean) => {
     setEnabledState(next);
-    saveFeatureFlags({ ...loadFeatureFlags(), eventQueue: next });
+    if (!saveFeatureFlags({ ...loadFeatureFlags(), eventQueue: next })) {
+      // Storage refused the write, so nothing was broadcast and every
+      // other reader still holds the old value: revert to match them.
+      setEnabledState(readEventQueueEnabled());
+    }
   }, []);
 
   return { enabled, setEnabled, mounted };

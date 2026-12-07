@@ -83,4 +83,21 @@ describe("feature-flags persistence", () => {
     store.set(FEATURE_FLAGS_KEY, "{not json");
     expect(loadFeatureFlags()).toEqual({ eventQueue: false });
   });
+
+  test("a failed write reports false and keeps the stored value", () => {
+    installLocalStorage();
+    saveFeatureFlags({ eventQueue: false });
+    const failing = {
+      ...window.localStorage,
+      setItem: () => {
+        throw new Error("denied");
+      },
+    };
+    vi.stubGlobal("window", {
+      ...(window as unknown as Record<string, unknown>),
+      localStorage: failing,
+    });
+    expect(saveFeatureFlags({ eventQueue: true })).toBe(false);
+    expect(loadFeatureFlags()).toEqual({ eventQueue: false });
+  });
 });
