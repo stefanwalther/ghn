@@ -87,11 +87,12 @@ Alternative: token-based Docker run, see [docs/docker.md](docs/docker.md).
 
 ## How it works
 
-Three pages, one local SQLite database, all sourced from the GitHub Notifications API.
+Three main pages, one local SQLite database, all sourced from the GitHub Notifications API.
 
 - `/` - unified inbox with main flow plus collapsed digest section
 - `/repos` - per-repo rhythm (immediate, weekly, biweekly, monthly) plus snooze
 - `/rate-limits` - live API quota from response headers
+- `/event-queue` - experimental pending-writeback inspector, hidden until enabled under Settings → Experimental features
 
 Keyboard-first with vim-style bindings, see [docs/keybindings.md](docs/keybindings.md). Press `?` in the app for all keyboard shortcuts.
 

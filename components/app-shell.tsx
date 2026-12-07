@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Bell, CircleHelp, ExternalLink, FolderGit2, Gauge, Github, Search, Settings, Settings2 } from "lucide-react";
+import { Bell, CircleHelp, ExternalLink, FolderGit2, Gauge, Github, ListOrdered, Search, Settings, Settings2 } from "lucide-react";
 import * as React from "react";
 import { ContributionsChip } from "@/components/contributions-chip";
 import { BrandMark } from "@/components/brand-mark";
@@ -15,17 +15,20 @@ import { VersionIndicator } from "@/components/version-indicator";
 import { Kbd } from "@/components/ui/kbd";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
 import { GITHUB_REPO_URL } from "@/lib/app-meta";
+import { useEventQueueEnabled } from "@/lib/feature-flags";
 import { cn } from "@/lib/utils";
 import { isAltHintKey, isEditableTarget, isToggleSidebarEvent } from "@/lib/shortcuts";
 import { useUIStore } from "@/lib/ui-store";
 
-const NAV = [
+const BASE_NAV = [
   { href: "/", label: "Inbox", icon: Bell },
   { href: "/repos", label: "Repositories", icon: FolderGit2 },
   { href: "/rate-limits", label: "Rate limits", icon: Gauge },
   { href: "/settings", label: "Settings", icon: Settings },
   { href: "/help", label: "Help", icon: CircleHelp },
 ];
+
+const EVENT_QUEUE_NAV = { href: "/event-queue", label: "Event queue", icon: ListOrdered };
 
 const GITHUB_NAV = [
   {
@@ -55,6 +58,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const open = useUIStore((s) => s.sidebarOpen);
   const helpOpen = useUIStore((s) => s.helpOpen);
   const [showHints, setShowHints] = React.useState(false);
+  const { enabled: eventQueueEnabled } = useEventQueueEnabled();
+  const NAV = React.useMemo(
+    () =>
+      eventQueueEnabled
+        ? [...BASE_NAV.slice(0, 3), EVENT_QUEUE_NAV, ...BASE_NAV.slice(3)]
+        : BASE_NAV,
+    [eventQueueEnabled]
+  );
 
   React.useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
