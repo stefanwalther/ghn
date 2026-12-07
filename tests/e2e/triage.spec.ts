@@ -1,14 +1,20 @@
-import { expect, inboxNotificationIds, inboxRows, test } from "./fixtures";
+import {
+  expect,
+  inboxNotificationIds,
+  inboxRows,
+  scriptStandIn,
+  standInRequests,
+  test,
+} from "./fixtures";
 
 /**
  * The write journey.
  *
- * Both actions write to the GitHub stand-in, so the state that shows up in
- * the application afterwards is real. The application only records a write as
- * applied when the remote call succeeded: a rejected write comes back as a
- * partial update with a queued writeback, and the item keeps its old state.
- * The responses below are therefore asserted exactly, because their shape
- * tells the two cases apart.
+ * Every triage action commits locally and answers at once; the write to the
+ * GitHub stand-in follows in the background. A write the stand-in refuses
+ * stays queued, the inbox says so in a persistent banner, and "Retry now"
+ * pushes it again. The responses are asserted exactly, and the stand-in's
+ * request log shows the write really arrived.
  */
 
 /** The identifiers of the visible items from `first` to `last`, in list order. */
@@ -33,16 +39,23 @@ test.describe("triage writes", () => {
     );
     await menu.getByRole("menuitem", { name: /^Mark as done/ }).click();
 
-    // No "remote": "partial" and no "queued": the stand-in accepted the
-    // delete, so the application applied the change locally as well.
+    // Committed locally; the delete reaches the stand-in in the background.
     const response = await bulkResponse;
     expect(response.status()).toBe(200);
-    expect(await response.json()).toEqual({ updated: 1, action: "done" });
+    expect(await response.json()).toEqual({
+      updated: 1,
+      action: "done",
+      remote: "background",
+      queued: 1,
+    });
+    await expect
+      .poll(async () => (await standInRequests()).filter((r) => r.method === "DELETE"))
+      .toEqual([{ method: "DELETE", path: "/notifications/threads/n_001" }]);
 
     await expect(inboxRows(page)).toHaveCount(29);
     await expect(page.getByText("29 items", { exact: true })).toBeVisible();
     await expect(page.locator("#notification-n_001")).toHaveCount(0);
-    expect(await inboxNotificationIds(page)).toEqual(idsFrom(2, 30));
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(idsFrom(2, 30));
   });
 
   test("unsubscribes an item and the stand-in acknowledges it", async ({ page }) => {
@@ -65,15 +78,22 @@ test.describe("triage writes", () => {
     await expect(confirm).toBeVisible();
     await confirm.getByRole("button", { name: "Unsubscribe", exact: true }).click();
 
-    // The subscription write reached the stand-in, so nothing was queued.
     const response = await bulkResponse;
     expect(response.status()).toBe(200);
-    expect(await response.json()).toEqual({ updated: 1, action: "unsubscribe" });
+    expect(await response.json()).toEqual({
+      updated: 1,
+      action: "unsubscribe",
+      remote: "background",
+      queued: 1,
+    });
+    await expect
+      .poll(async () => (await standInRequests()).filter((r) => r.method === "PUT"))
+      .toEqual([{ method: "PUT", path: "/notifications/threads/n_002/subscription" }]);
 
     await expect(inboxRows(page)).toHaveCount(29);
     await expect(page.getByText("29 items", { exact: true })).toBeVisible();
     await expect(page.locator("#notification-n_002")).toHaveCount(0);
-    expect(await inboxNotificationIds(page)).toEqual(["n_001", ...idsFrom(3, 30)]);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(["n_001", ...idsFrom(3, 30)]);
   });
 
   test("shows the triaged items under the done filter afterwards", async ({ page }) => {
@@ -100,6 +120,67 @@ test.describe("triage writes", () => {
     await page.getByRole("checkbox", { name: "Filter by state Unread" }).click();
     await expect(page).toHaveURL(/\?state=done/);
     await expect(inboxRows(page)).toHaveCount(2);
-    expect(await inboxNotificationIds(page)).toEqual(["n_001", "n_002"]);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(["n_001", "n_002"]);
+  });
+
+  test("a write GitHub refuses waits in a banner until Retry now pushes it", async ({ page }) => {
+    await scriptStandIn("/notifications/threads/n_001", 500);
+    await page.goto("/");
+
+    await page.getByRole("button", { name: "Actions for Fix flaky login redirect" }).first().click();
+    await page.getByRole("menu").getByRole("menuitem", { name: /^Mark as done/ }).click();
+    // The row leaves at once, and a routine action raises no notice.
+    await expect(page.locator("#notification-n_001")).toHaveCount(0);
+    await expect(page.getByText(/syncing to GitHub/)).toHaveCount(0);
+
+    // Once the background push has failed, the inbox reports it.
+    const banner = page.getByText("1 change waiting for GitHub.", { exact: false });
+    await expect(async () => {
+      await page.reload();
+      await expect(banner).toBeVisible({ timeout: 1_000 });
+    }).toPass({ timeout: 15_000 });
+    await expect(page.locator("#notification-n_001")).toHaveCount(0);
+
+    // Retry now pushes the refused write again, and this time it lands.
+    await scriptStandIn("/notifications/threads/n_001", null);
+    await page.getByRole("button", { name: "Retry now" }).click();
+    await expect(banner).toHaveCount(0);
+    expect(
+      (await standInRequests()).filter(
+        (r) => r.method === "DELETE" && r.path === "/notifications/threads/n_001"
+      )
+    ).toHaveLength(2);
+  });
+
+  test("marking a done item unread brings it back and it stays back", async ({ page }) => {
+    const bulkPosted = () =>
+      page.waitForResponse(
+        (response) =>
+          response.url().endsWith("/api/notifications/bulk") &&
+          response.request().method() === "POST"
+      );
+    await page.goto("/");
+
+    await page.getByRole("button", { name: "Actions for Fix flaky login redirect" }).first().click();
+    const done = bulkPosted();
+    await page.getByRole("menu").getByRole("menuitem", { name: /^Mark as done/ }).click();
+    await expect(page.locator("#notification-n_001")).toHaveCount(0);
+    // Navigating away cancels a request still in flight, so wait for it.
+    expect((await done).status()).toBe(200);
+
+    await page.goto("/?state=done");
+    await expect(page.locator("#notification-n_001")).toHaveCount(1);
+    await page.getByRole("button", { name: "Actions for Fix flaky login redirect" }).first().click();
+    const unread = bulkPosted();
+    await page.getByRole("menu").getByRole("menuitem", { name: /^Mark as unread/ }).click();
+    await expect(page.locator("#notification-n_001")).toHaveCount(0);
+    expect(await (await unread).json()).toEqual({ updated: 1, action: "unread" });
+
+    // A bare "/" would reopen the remembered done view.
+    await page.goto("/?state=unread");
+    await expect(page.locator("#notification-n_001")).toHaveCount(1);
+    await page.reload();
+    await expect(page.locator("#notification-n_001")).toHaveCount(1);
+    await expect(inboxRows(page)).toHaveCount(30);
   });
 });

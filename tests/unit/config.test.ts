@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  clearWorktreeSlugCache,
   expandPath,
   getConfigPath,
   getDefaultDatabasePath,
@@ -123,6 +124,47 @@ describe("resolveDatabasePath", () => {
     expect(getWorktreeDatabasePath(HOME, slug as string, {})).toBe(
       path.join(HOME, ".local", "share", "ghn", "worktrees", slug as string, "ghn.db")
     );
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("getWorktreeSlug keeps its answer until the cache is cleared", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ghn-wt-memo-"));
+    const main = path.join(dir, "main");
+    fs.mkdirSync(main);
+    execFileSync("git", ["init"], { cwd: main, stdio: "ignore" });
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.email=t@t.example",
+        "-c",
+        "user.name=t",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "init",
+      ],
+      { cwd: main, stdio: "ignore" }
+    );
+    const wt = path.join(dir, "wt");
+    execFileSync("git", ["worktree", "add", wt], { cwd: main, stdio: "ignore" });
+    const env = { GIT_CEILING_DIRECTORIES: dir };
+    const slug = getWorktreeSlug(wt, env);
+    expect(slug).toMatch(/^wt-[0-9a-f]{12}$/);
+
+    // Once the worktree is gone git would answer differently, but the
+    // process keeps the answer it already has.
+    fs.rmSync(wt, { recursive: true, force: true });
+    fs.mkdirSync(wt);
+    expect(getWorktreeSlug(wt, env)).toBe(slug);
+
+    // A different git directory is a different question.
+    expect(getWorktreeSlug(wt, { ...env, GIT_DIR: path.join(dir, "missing") })).toBeNull();
+
+    clearWorktreeSlugCache();
+    expect(getWorktreeSlug(wt, env)).toBeNull();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

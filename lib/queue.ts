@@ -1,4 +1,4 @@
-import { and, asc, count, eq, inArray, lt, sql } from "drizzle-orm";
+import { and, asc, count, eq, gt, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
 import { writebackQueue } from "@/db/schema";
 import type { Db } from "@/db/client";
 import {
@@ -148,6 +148,38 @@ export async function getQueuedThreadIds(db: Db): Promise<Set<string>> {
 export async function queueDepth(db: Db): Promise<number> {
   const rows = await db.select({ value: count() }).from(writebackQueue);
   return rows[0]?.value ?? 0;
+}
+
+/**
+ * Write-backs that already failed at least once. A freshly queued row is
+ * still on its way to GitHub in the background and is not waiting on
+ * anything, so only these count as pushes the user should hear about.
+ */
+export async function failedWritebackDepth(db: Db): Promise<number> {
+  const rows = await db
+    .select({ value: count() })
+    .from(writebackQueue)
+    .where(or(gt(writebackQueue.attempts, 0), isNotNull(writebackQueue.lastError)));
+  return rows[0]?.value ?? 0;
+}
+
+/**
+ * Records a failed delivery attempt for rows that could not be sent at all,
+ * such as when no credential is available. They stay queued for the next
+ * sync and now count as waiting.
+ */
+export async function markWritebacksFailed(
+  db: Db,
+  ids: string[],
+  action: WritebackAction,
+  reason: string
+): Promise<void> {
+  for (const chunk of chunkIds(ids)) {
+    await db
+      .update(writebackQueue)
+      .set({ attempts: sql`${writebackQueue.attempts} + 1`, lastError: reason })
+      .where(and(inArray(writebackQueue.threadId, chunk), eq(writebackQueue.action, action)));
+  }
 }
 
 export interface QueueHealth {

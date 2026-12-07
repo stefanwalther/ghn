@@ -1,10 +1,11 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { db } from "../support/db-client.node";
 import { seedTestDataset } from "../support/fixtures";
 import { startGitHubStandIn, type StandIn } from "../support/github-stand-in";
 import { withEnv } from "../support/test-env";
 import { mutedSubjects, notifications, writebackQueue } from "@/db/schema";
+import { backgroundDrainsSettled } from "@/lib/background-drain";
 
 vi.mock("@/db/client", async () => {
   const mod = await import("../support/db-client.node");
@@ -15,9 +16,10 @@ vi.mock("@/db/client", async () => {
  * `POST /api/notifications/bulk`.
  *
  * The bulk handler is the one place where a local change and a remote change
- * have to agree. Every action changes the database first and then tries to
- * tell GitHub about it. When the remote call fails, the work is queued for a
- * later retry instead of being lost, and the response says so.
+ * have to agree. Every action commits locally in one transaction together
+ * with the queued write-backs, answers at once, and pushes to GitHub in the
+ * background. A push that fails stays queued for the next sync instead of
+ * being lost.
  */
 
 const NOW = Date.parse("2026-01-15T12:00:00Z");
@@ -48,6 +50,27 @@ async function queueRows() {
   return db.select().from(writebackQueue);
 }
 
+/** Bulk inserts extra notifications for batch-size checks. */
+async function insertRows(prefix: string, count: number, repositoryId = "acme--web") {
+  const ids = Array.from({ length: count }, (_, i) => `${prefix}_${String(i + 1).padStart(3, "0")}`);
+  await db.insert(notifications).values(
+    ids.map((id) => ({
+      id,
+      repositoryId,
+      subject: `Item ${id}`,
+      reason: "mention",
+      createdAt: NOW,
+      sourceUrl: "https://github.com/acme/web/issues/1",
+    }))
+  );
+  return ids;
+}
+
+function noToken() {
+  restoreEnv?.();
+  restoreEnv = withEnv({ GHN_TOKEN: "", GHN_API_BASE: standIn.url, GHN_NOW: String(NOW) });
+}
+
 beforeAll(async () => {
   standIn = await startGitHubStandIn({ token: TOKEN });
 });
@@ -69,7 +92,9 @@ beforeEach(async () => {
   await seedTestDataset(db, NOW);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // A drain still running would touch the next test's rows.
+  await backgroundDrainsSettled();
   restoreEnv?.();
   restoreEnv = null;
 });
@@ -144,22 +169,54 @@ describe("the bulk unknown id rejection", () => {
   });
 });
 
+describe("every remote-backed action answers before GitHub does", () => {
+  for (const [action, method] of [
+    ["done", "DELETE"],
+    ["read", "PATCH"],
+    ["unsubscribe", "PUT"],
+  ] as const) {
+    test(`a single ${action} commits locally and pushes in the background`, async () => {
+      standIn.setDelay("/notifications/threads/n_001", 2_000);
+      standIn.setDelay("/notifications/threads/n_001/subscription", 2_000);
+      const started = performance.now();
+      const { status, body } = await bulk({ ids: ["n_001"], action });
+      expect(performance.now() - started).toBeLessThan(1_000);
+      expect(status).toBe(200);
+      expect(body).toEqual({ updated: 1, action, remote: "background", queued: 1 });
+      expect(await queueRows()).toHaveLength(1);
+      standIn.setDelay("/notifications/threads/n_001", null);
+      standIn.setDelay("/notifications/threads/n_001/subscription", null);
+
+      await backgroundDrainsSettled();
+      expect(standIn.requests.filter((r) => r.method === method)).toHaveLength(1);
+      expect(await queueRows()).toHaveLength(0);
+    });
+  }
+
+  test("a batch over 25 takes the same path", async () => {
+    const ids = await insertRows("bulk", 30);
+    const { status, body } = await bulk({ ids, action: "done" });
+    expect(status).toBe(200);
+    expect(body).toEqual({ updated: 30, action: "done", remote: "background", queued: 30 });
+
+    await backgroundDrainsSettled();
+    expect(standIn.requests.filter((r) => r.method === "DELETE")).toHaveLength(30);
+    expect(await queueRows()).toHaveLength(0);
+  });
+});
+
 describe("the done action", () => {
   test("it marks the notification done and tells GitHub", async () => {
-    const { status, body } = await bulk({ ids: ["n_001"], action: "done" });
-    expect(status).toBe(200);
-    expect(body).toEqual({ updated: 1, action: "done" });
-    expect(body.remote).toBeUndefined();
+    const { body } = await bulk({ ids: ["n_001"], action: "done" });
+    expect(body.updated).toBe(1);
 
     const updated = await row("n_001");
     expect(updated?.isDone).toBe(1);
     expect(updated?.localUnread).toBe(0);
 
+    await backgroundDrainsSettled();
     const requests = standIn.requests.filter((r) => r.method === "DELETE");
-    expect(requests.map((r) => r.path)).toEqual([
-      "/notifications/threads/n_001",
-    ]);
-    expect(await queueRows()).toHaveLength(0);
+    expect(requests.map((r) => r.path)).toEqual(["/notifications/threads/n_001"]);
   });
 
   test("it marks every notification of the batch", async () => {
@@ -177,9 +234,7 @@ describe("the repo-wide done action", () => {
       action: "unsubscribe",
     });
     expect(status).toBe(400);
-    expect(body.error).toBe(
-      "repositoryId must be non-empty and action one of done, read"
-    );
+    expect(body.error).toBe("repositoryId must be non-empty and action one of done, read");
     expect((await row("n_001"))?.isDone).toBe(0);
   });
 
@@ -195,15 +250,14 @@ describe("the repo-wide done action", () => {
       .where(eq(notifications.repositoryId, "acme--web"));
     expect(before.length).toBeGreaterThan(1);
 
-    const { status, body } = await bulk({
-      repositoryId: "acme--web",
-      action: "done",
-    });
+    const { status, body } = await bulk({ repositoryId: "acme--web", action: "done" });
     expect(status).toBe(200);
-    expect(body).toMatchObject({
+    expect(body).toEqual({
       updated: before.length,
       action: "done",
       repositoryId: "acme--web",
+      remote: "background",
+      queued: before.length,
     });
 
     const after = await db
@@ -211,43 +265,86 @@ describe("the repo-wide done action", () => {
       .from(notifications)
       .where(eq(notifications.repositoryId, "acme--web"));
     expect(after.every((r) => r.isDone === 1)).toBe(true);
+    expect((await row("n_002"))?.isDone).toBe(0);
 
-    const other = await row("n_002");
-    expect(other?.isDone).toBe(0);
-
-    const requests = standIn.requests.filter((r) => r.method === "DELETE");
-    expect(requests.length).toBe(before.length);
+    await backgroundDrainsSettled();
+    expect(standIn.requests.filter((r) => r.method === "DELETE")).toHaveLength(before.length);
   });
 
   test("it reports zero when the repository has nothing pending", async () => {
     await bulk({ repositoryId: "acme--web", action: "done" });
+    const { status, body } = await bulk({ repositoryId: "acme--web", action: "done" });
+    expect(status).toBe(200);
+    expect(body).toEqual({ updated: 0, action: "done", repositoryId: "acme--web" });
+  });
+});
+
+describe("the multi-repository action", () => {
+  test("done covers every listed repository in one request", async () => {
+    const pending = await db
+      .select({ id: notifications.id, repositoryId: notifications.repositoryId })
+      .from(notifications)
+      .where(
+        and(
+          inArray(notifications.repositoryId, ["acme--web", "acme--api"]),
+          eq(notifications.isDone, 0)
+        )
+      );
+    expect(new Set(pending.map((p) => p.repositoryId)).size).toBe(2);
+
     const { status, body } = await bulk({
-      repositoryId: "acme--web",
+      repositoryIds: ["acme--web", "acme--api", "acme--web"],
       action: "done",
     });
     expect(status).toBe(200);
     expect(body).toEqual({
-      updated: 0,
+      updated: pending.length,
       action: "done",
-      repositoryId: "acme--web",
+      repositoryIds: ["acme--web", "acme--api"],
+      remote: "background",
+      queued: pending.length,
     });
+
+    const after = await db
+      .select({ isDone: notifications.isDone })
+      .from(notifications)
+      .where(inArray(notifications.repositoryId, ["acme--web", "acme--api"]));
+    expect(after.every((r) => r.isDone === 1)).toBe(true);
+    expect((await row("n_003"))?.isDone).toBe(0);
+    expect(await queueRows()).toHaveLength(pending.length);
   });
 
-  test("a failing remote call still hides the repo locally and queues the work", async () => {
-    standIn.setScenario("/notifications/threads/n_001", { status: 500 });
-    const { body } = await bulk({
-      repositoryId: "acme--web",
-      action: "done",
-    });
-    expect(body).toMatchObject({
-      action: "done",
-      repositoryId: "acme--web",
-      remote: "partial",
-      queued: 1,
-    });
-    expect((await row("n_001"))?.isDone).toBe(1);
-    const queued = await queueRows();
-    expect(queued.map((q) => q.threadId)).toContain("n_001");
+  test("read covers quiet rows too and leaves done state alone", async () => {
+    const quiet = await insertRows("quiet", 3, "acme--api");
+    const { body } = await bulk({ repositoryIds: ["acme--api", "acme--mobile"], action: "read" });
+    expect(body).toMatchObject({ action: "read", remote: "background" });
+
+    for (const id of quiet) expect((await row(id))?.isRead).toBe(1);
+    expect((await row("n_003"))?.isRead).toBe(1);
+    expect((await row("n_003"))?.isDone).toBe(0);
+  });
+
+  test("repositories with nothing actionable report zero", async () => {
+    const { status, body } = await bulk({ repositoryIds: ["acme--web"], action: "read" });
+    expect(status).toBe(200);
+    expect(body).toEqual({ updated: 0, action: "read", repositoryIds: ["acme--web"] });
+    expect(await queueRows()).toHaveLength(0);
+  });
+
+  test("an empty list, a non-list and other actions are refused", async () => {
+    for (const payload of [
+      { repositoryIds: [], action: "done" },
+      { repositoryIds: ["", 4], action: "done" },
+      { repositoryIds: "acme--web", action: "done" },
+      { repositoryIds: ["acme--web"], action: "unsubscribe" },
+    ]) {
+      const { status, body } = await bulk(payload);
+      expect(status).toBe(400);
+      expect(body.error).toBe(
+        "repositoryIds must be a non-empty list and action one of done, read"
+      );
+    }
+    expect((await row("n_001"))?.isDone).toBe(0);
   });
 });
 
@@ -259,10 +356,7 @@ describe("the repo-wide read action", () => {
       .where(eq(notifications.repositoryId, "acme--api"));
     expect(before.length).toBeGreaterThan(1);
 
-    const { status, body } = await bulk({
-      repositoryId: "acme--api",
-      action: "read",
-    });
+    const { status, body } = await bulk({ repositoryId: "acme--api", action: "read" });
     expect(status).toBe(200);
     expect(body).toMatchObject({
       updated: before.length,
@@ -271,11 +365,7 @@ describe("the repo-wide read action", () => {
     });
 
     const after = await db
-      .select({
-        id: notifications.id,
-        isRead: notifications.isRead,
-        isDone: notifications.isDone,
-      })
+      .select({ isRead: notifications.isRead, isDone: notifications.isDone })
       .from(notifications)
       .where(eq(notifications.repositoryId, "acme--api"));
     expect(after.every((r) => r.isRead === 1)).toBe(true);
@@ -286,34 +376,26 @@ describe("the repo-wide read action", () => {
     expect((await row("n_001"))?.isRead).toBe(1);
     expect((await row("n_003"))?.isRead).toBe(0);
 
-    const requests = standIn.requests.filter((r) => r.method === "PATCH");
-    expect(requests.length).toBe(before.length);
+    await backgroundDrainsSettled();
+    expect(standIn.requests.filter((r) => r.method === "PATCH")).toHaveLength(before.length);
   });
 
   test("it marks done-but-unread notifications read", async () => {
-    // Regression: accelins/it-pylon showed 202 done rows with 87 still
-    // unread, but repo-wide read reported "No pending items" and changed
-    // nothing because it filtered on isDone only.
+    // Regression: a repository showed done rows that were still unread, but
+    // repo-wide read reported "No pending items" and changed nothing because
+    // it filtered on isDone only.
     await bulk({ repositoryId: "acme--api", action: "done" });
     const doneRows = await db
-      .select({ id: notifications.id, isRead: notifications.isRead })
+      .select({ isRead: notifications.isRead })
       .from(notifications)
       .where(eq(notifications.repositoryId, "acme--api"));
     expect(doneRows.every((r) => r.isRead === 0)).toBe(true);
 
-    const { status, body } = await bulk({
-      repositoryId: "acme--api",
-      action: "read",
-    });
-    expect(status).toBe(200);
-    expect(body).toMatchObject({
-      updated: doneRows.length,
-      action: "read",
-      repositoryId: "acme--api",
-    });
+    const { body } = await bulk({ repositoryId: "acme--api", action: "read" });
+    expect(body).toMatchObject({ updated: doneRows.length, action: "read" });
 
     const after = await db
-      .select({ id: notifications.id, isRead: notifications.isRead })
+      .select({ isRead: notifications.isRead })
       .from(notifications)
       .where(eq(notifications.repositoryId, "acme--api"));
     expect(after.every((r) => r.isRead === 1)).toBe(true);
@@ -321,30 +403,9 @@ describe("the repo-wide read action", () => {
 
   test("it reports zero when the repository is already fully read", async () => {
     // acme--web is seeded fully read, so the first call has nothing to do.
-    const { status, body } = await bulk({
-      repositoryId: "acme--web",
-      action: "read",
-    });
+    const { status, body } = await bulk({ repositoryId: "acme--web", action: "read" });
     expect(status).toBe(200);
-    expect(body).toEqual({
-      updated: 0,
-      action: "read",
-      repositoryId: "acme--web",
-    });
-  });
-
-  test("it reports zero when the repository has nothing pending", async () => {
-    await bulk({ repositoryId: "acme--web", action: "done" });
-    const { status, body } = await bulk({
-      repositoryId: "acme--web",
-      action: "read",
-    });
-    expect(status).toBe(200);
-    expect(body).toEqual({
-      updated: 0,
-      action: "read",
-      repositoryId: "acme--web",
-    });
+    expect(body).toEqual({ updated: 0, action: "read", repositoryId: "acme--web" });
   });
 });
 
@@ -508,6 +569,42 @@ describe("filter-scoped repo bulk actions", () => {
     expect(nowReadDone.every((r) => r.isRead === 1)).toBe(true);
   });
 
+  test("several repositories in one request share the same type scope", async () => {
+    const rows = await db
+      .select({ id: notifications.id, repositoryId: notifications.repositoryId })
+      .from(notifications)
+      .where(
+        and(
+          inArray(notifications.repositoryId, ["acme--web", "acme--api"]),
+          eq(notifications.isDone, 0)
+        )
+      );
+    // One pull request per repository; everything else is CI noise.
+    const prIds = ["acme--web", "acme--api"].map(
+      (repo) => rows.find((r) => r.repositoryId === repo)!.id
+    );
+    const others = rows.filter((r) => !prIds.includes(r.id)).map((r) => r.id);
+    await db
+      .update(notifications)
+      .set({ subjectType: "PullRequest", reason: "author" })
+      .where(inArray(notifications.id, prIds));
+    await db
+      .update(notifications)
+      .set({ subjectType: "CheckSuite", reason: "ci_activity" })
+      .where(inArray(notifications.id, others));
+
+    const { status, body } = await bulk({
+      repositoryIds: ["acme--web", "acme--api"],
+      action: "done",
+      states: ["unread"],
+      types: ["pull_request"],
+    });
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ updated: 2, action: "done", repositoryIds: ["acme--web", "acme--api"] });
+    for (const id of prIds) expect((await row(id))?.isDone).toBe(1);
+    for (const id of others) expect((await row(id))?.isDone).toBe(0);
+  });
+
   test("rejects invalid filter payloads with 400", async () => {
     const { status } = await bulk({
       repositoryId: "acme--api",
@@ -515,24 +612,27 @@ describe("filter-scoped repo bulk actions", () => {
       ages: ["bogus"],
     });
     expect(status).toBe(400);
+    const many = await bulk({
+      repositoryIds: ["acme--api", "acme--web"],
+      action: "done",
+      states: ["open"],
+    });
+    expect(many.status).toBe(400);
   });
 });
 
 describe("the read action", () => {
   test("it marks the notification read and tells GitHub", async () => {
-    const { status, body } = await bulk({ ids: ["n_001"], action: "read" });
-    expect(status).toBe(200);
-    expect(body).toEqual({ updated: 1, action: "read" });
+    await bulk({ ids: ["n_001"], action: "read" });
 
     const updated = await row("n_001");
     expect(updated?.isRead).toBe(1);
     expect(updated?.localUnread).toBe(0);
     expect(updated?.isDone).toBe(0);
 
+    await backgroundDrainsSettled();
     const requests = standIn.requests.filter((r) => r.method === "PATCH");
-    expect(requests.map((r) => r.path)).toEqual([
-      "/notifications/threads/n_001",
-    ]);
+    expect(requests.map((r) => r.path)).toEqual(["/notifications/threads/n_001"]);
   });
 });
 
@@ -548,14 +648,33 @@ describe("the unread action", () => {
     expect(updated?.localUnread).toBe(1);
     expect(standIn.requests).toHaveLength(0);
   });
+
+  test("done then unread before the push withdraws the push", async () => {
+    standIn.setDelay("/notifications/threads/n_001", 300);
+    await bulk({ ids: ["n_001", "n_002"], action: "done" });
+    await bulk({ ids: ["n_001"], action: "unread" });
+    standIn.setDelay("/notifications/threads/n_001", null);
+
+    await backgroundDrainsSettled();
+    expect((await row("n_001"))?.isDone).toBe(0);
+    expect(await queueRows()).toHaveLength(0);
+  });
+
+  test("unread drops queued retries together with the local change", async () => {
+    standIn.setScenario("/notifications/threads/n_001", { status: 500 });
+    await bulk({ ids: ["n_001"], action: "done" });
+    await backgroundDrainsSettled();
+    expect(await queueRows()).toHaveLength(1);
+
+    await bulk({ ids: ["n_001"], action: "unread" });
+    expect(await queueRows()).toHaveLength(0);
+    expect((await row("n_001"))?.localUnread).toBe(1);
+  });
 });
 
 describe("the unsubscribe action", () => {
   test("it marks the notification done and ignores the subscription", async () => {
-    const { status, body } = await bulk({ ids: ["n_001"], action: "unsubscribe" });
-    expect(status).toBe(200);
-    expect(body).toEqual({ updated: 1, action: "unsubscribe" });
-    expect(body.remote).toBeUndefined();
+    await bulk({ ids: ["n_001"], action: "unsubscribe" });
 
     expect((await row("n_001"))?.isDone).toBe(1);
     const muted = await db
@@ -564,10 +683,9 @@ describe("the unsubscribe action", () => {
       .where(eq(mutedSubjects.repositoryId, "acme--web"));
     expect(muted.map((m) => m.subject)).toEqual(["Fix flaky login redirect"]);
 
+    await backgroundDrainsSettled();
     const requests = standIn.requests.filter((r) => r.method === "PUT");
-    expect(requests.map((r) => r.path)).toEqual([
-      "/notifications/threads/n_001/subscription",
-    ]);
+    expect(requests.map((r) => r.path)).toEqual(["/notifications/threads/n_001/subscription"]);
     expect(requests[0]?.body).toBe(JSON.stringify({ ignored: true }));
     expect(await queueRows()).toHaveLength(0);
   });
@@ -575,6 +693,7 @@ describe("the unsubscribe action", () => {
   test("two repositories produce two remote calls", async () => {
     const { body } = await bulk({ ids: ["n_001", "n_002"], action: "unsubscribe" });
     expect(body.updated).toBe(2);
+    await backgroundDrainsSettled();
     const requests = standIn.requests.filter((r) => r.method === "PUT");
     expect(requests.map((r) => r.path).sort()).toEqual([
       "/notifications/threads/n_001/subscription",
@@ -583,117 +702,61 @@ describe("the unsubscribe action", () => {
   });
 });
 
-describe("the remote failure path", () => {
-  test("a failing done call hides the notification locally and queues the work", async () => {
+describe("a push that fails stays queued", () => {
+  test("a failing done call keeps the row hidden and the work queued", async () => {
     standIn.setScenario("/notifications/threads/n_001", { status: 500 });
-    const { status, body } = await bulk({ ids: ["n_001"], action: "done" });
-    expect(status).toBe(200);
-    expect(body).toMatchObject({
-      updated: 1,
-      action: "done",
-      remote: "partial",
-      queued: 1,
-      error: "unknown",
-    });
-
-    expect((await row("n_001"))?.isDone).toBe(1);
-    const queued = await queueRows();
-    expect(queued).toHaveLength(1);
-    expect(queued[0]?.threadId).toBe("n_001");
-    expect(queued[0]?.action).toBe("done");
-    expect(queued[0]?.lastError).toBe("unknown");
-    expect(queued[0]?.attempts).toBe(0);
-    expect(queued[0]?.createdAt).toBe(NOW);
-  });
-
-  test("a failing subscription call queues the unsubscribe", async () => {
-    standIn.setScenario("/notifications/threads/n_001/subscription", {
-      status: 500,
-    });
-    const { status, body } = await bulk({
-      ids: ["n_001"],
-      action: "unsubscribe",
-    });
-    expect(status).toBe(200);
-    expect(body).toMatchObject({
-      updated: 1,
-      action: "unsubscribe",
-      remote: "partial",
-      queued: 1,
-    });
-    const queued = await queueRows();
-    expect(queued).toHaveLength(1);
-    expect(queued[0]?.action).toBe("unsubscribe");
-    expect(queued[0]?.lastError).toBe("unknown");
-  });
-
-  test("a rejected credential queues the work with an auth reason", async () => {
-    standIn.setScenario("/notifications/threads/n_001", { status: 401 });
     const { body } = await bulk({ ids: ["n_001"], action: "done" });
-    expect(body).toMatchObject({
-      updated: 1,
-      remote: "partial",
-      queued: 1,
-      error: "auth",
-    });
+    expect(body).toMatchObject({ remote: "background", queued: 1 });
+    await backgroundDrainsSettled();
+
     expect((await row("n_001"))?.isDone).toBe(1);
     const queued = await queueRows();
-    expect(queued[0]?.lastError).toBe("auth");
-  });
-
-  test("mixed remote failures report the first error reason", async () => {
-    standIn.setScenario("/notifications/threads/n_001", { status: 500 });
-    standIn.setScenario("/notifications/threads/n_002", { status: 401 });
-    const { body } = await bulk({ ids: ["n_001", "n_002"], action: "done" });
-    expect(body).toMatchObject({
-      updated: 2,
-      remote: "partial",
-      queued: 2,
-      error: "unknown",
+    expect(queued).toHaveLength(1);
+    expect(queued[0]).toMatchObject({
+      threadId: "n_001",
+      action: "done",
+      lastError: "unknown",
+      attempts: 1,
+      createdAt: NOW,
     });
   });
-});
 
-describe("the write-back queue fallback", () => {
-  test("without a credential the work is queued instead of lost", async () => {
-    restoreEnv?.();
-    restoreEnv = withEnv({
-      GHN_TOKEN: "",
-      GHN_API_BASE: standIn.url,
-      GHN_NOW: String(NOW),
-    });
+  test("a failing subscription call keeps the unsubscribe queued", async () => {
+    standIn.setScenario("/notifications/threads/n_001/subscription", { status: 500 });
+    await bulk({ ids: ["n_001"], action: "unsubscribe" });
+    await backgroundDrainsSettled();
+    const queued = await queueRows();
+    expect(queued).toHaveLength(1);
+    expect(queued[0]).toMatchObject({ action: "unsubscribe", lastError: "unknown" });
+  });
+
+  test("a rejected credential records an auth reason", async () => {
+    standIn.setScenario("/notifications/threads/n_001", { status: 401 });
+    await bulk({ ids: ["n_001"], action: "done" });
+    await backgroundDrainsSettled();
+    expect((await row("n_001"))?.isDone).toBe(1);
+    expect((await queueRows())[0]?.lastError).toBe("auth");
+  });
+
+  test("without a credential nothing reaches GitHub and the work waits", async () => {
+    noToken();
     const { status, body } = await bulk({ ids: ["n_001"], action: "done" });
     expect(status).toBe(200);
-    expect(body).toMatchObject({
-      updated: 1,
-      action: "done",
-      remote: "partial",
-      queued: 1,
-      error: "auth",
-    });
+    expect(body).toEqual({ updated: 1, action: "done", remote: "background", queued: 1 });
+    await backgroundDrainsSettled();
+
     expect(standIn.requests).toHaveLength(0);
     expect((await row("n_001"))?.isDone).toBe(1);
-
     const queued = await queueRows();
     expect(queued).toHaveLength(1);
-    expect(queued[0]?.threadId).toBe("n_001");
-    expect(queued[0]?.action).toBe("done");
-    expect(queued[0]?.lastError).toBe("auth");
+    expect(queued[0]).toMatchObject({ threadId: "n_001", action: "done", lastError: "auth" });
+    expect(queued[0]?.attempts).toBe(1);
   });
 
-  test("without a credential an unsubscribe is queued as well", async () => {
-    restoreEnv?.();
-    restoreEnv = withEnv({
-      GHN_TOKEN: "",
-      GHN_API_BASE: standIn.url,
-      GHN_NOW: String(NOW),
-    });
-    const { body } = await bulk({ ids: ["n_001"], action: "unsubscribe" });
-    expect(body).toMatchObject({
-      updated: 1,
-      remote: "partial",
-      queued: 1,
-    });
+  test("without a credential an unsubscribe waits as well", async () => {
+    noToken();
+    await bulk({ ids: ["n_001"], action: "unsubscribe" });
+    await backgroundDrainsSettled();
     expect(standIn.requests).toHaveLength(0);
     const queued = await queueRows();
     expect(queued).toHaveLength(1);
@@ -701,96 +764,31 @@ describe("the write-back queue fallback", () => {
   });
 
   test("without a credential the unread action stays local", async () => {
-    restoreEnv?.();
-    restoreEnv = withEnv({
-      GHN_TOKEN: "",
-      GHN_API_BASE: standIn.url,
-      GHN_NOW: String(NOW),
-    });
+    noToken();
     const { body } = await bulk({ ids: ["n_001"], action: "unread" });
     expect(body).toEqual({ updated: 1, action: "unread" });
     expect(await queueRows()).toHaveLength(0);
     expect((await row("n_001"))?.localUnread).toBe(1);
   });
 
-  test("the queued work names the notifications it belongs to", async () => {
-    standIn.setScenario("/notifications/threads/n_001", { status: 500 });
+  test("only failed pushes count as waiting in the inbox", async () => {
+    const { GET } = await import("@/app/api/notifications/route");
+    const depth = async () => {
+      const res = await GET(new Request("http://localhost/api/notifications"));
+      return ((await res.json()) as { queueDepth: number }).queueDepth;
+    };
+
+    standIn.setDelay("/notifications/threads/n_001", 300);
+    await bulk({ ids: ["n_001"], action: "done" });
+    // Still on its way to GitHub: nothing is waiting yet.
+    expect(await queueRows()).toHaveLength(1);
+    expect(await depth()).toBe(0);
+    await backgroundDrainsSettled();
+    standIn.setDelay("/notifications/threads/n_001", null);
+
     standIn.setScenario("/notifications/threads/n_002", { status: 500 });
-    await bulk({ ids: ["n_001", "n_002"], action: "done" });
-    const queued = await queueRows();
-    expect(queued.map((q) => q.threadId).sort()).toEqual(["n_001", "n_002"]);
-    const rows = await db
-      .select()
-      .from(notifications)
-      .where(inArray(notifications.id, ["n_001", "n_002"]));
-    expect(rows.every((r) => r.isDone === 1)).toBe(true);
-  });
-});
-
-describe("the large-batch background path", () => {
-  test("over-threshold done returns instantly with queued background work", async () => {
-    restoreEnv?.();
-    restoreEnv = withEnv({
-      GHN_TOKEN: "",
-      GHN_API_BASE: standIn.url,
-      GHN_NOW: String(NOW),
-    });
-    const ids = Array.from({ length: 30 }, (_, i) => `bulk_${String(i + 1).padStart(3, "0")}`);
-    await db.insert(notifications).values(
-      ids.map((id) => ({
-        id,
-        repositoryId: "acme--web",
-        subject: `Bulk item ${id}`,
-        reason: "mention",
-        createdAt: NOW,
-        sourceUrl: "https://github.com/acme/web/issues/1",
-      }))
-    );
-    const { status, body } = await bulk({ ids, action: "done" });
-    expect(status).toBe(200);
-    expect(body).toMatchObject({
-      updated: 30,
-      action: "done",
-      remote: "background",
-      queued: 30,
-    });
-    // Local state hides immediately without touching GitHub on the request.
-    const rows = await db
-      .select()
-      .from(notifications)
-      .where(inArray(notifications.id, ids));
-    expect(rows.every((r) => r.isDone === 1)).toBe(true);
-    expect(standIn.requests).toHaveLength(0);
-    const queued = await queueRows();
-    expect(queued).toHaveLength(30);
-  });
-
-  test("with a credential the background drain reaches GitHub and clears", async () => {
-    const ids = Array.from({ length: 30 }, (_, i) => `drain_${String(i + 1).padStart(3, "0")}`);
-    await db.insert(notifications).values(
-      ids.map((id) => ({
-        id,
-        repositoryId: "acme--web",
-        subject: `Drain item ${id}`,
-        reason: "mention",
-        createdAt: NOW,
-        sourceUrl: "https://github.com/acme/web/issues/1",
-      }))
-    );
-    const { status, body } = await bulk({ ids, action: "done" });
-    expect(status).toBe(200);
-    expect(body).toMatchObject({ updated: 30, remote: "background", queued: 30 });
-
-    // The response is already out; the drain finishes shortly after.
-    const deadline = Date.now() + 10_000;
-    for (;;) {
-      const queued = await queueRows();
-      if (queued.length === 0) break;
-      if (Date.now() > deadline) break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    expect(await queueRows()).toHaveLength(0);
-    const deletes = standIn.requests.filter((r) => r.method === "DELETE");
-    expect(deletes).toHaveLength(30);
+    await bulk({ ids: ["n_002"], action: "done" });
+    await backgroundDrainsSettled();
+    expect(await depth()).toBe(1);
   });
 });

@@ -25,15 +25,13 @@ export function validateBulkInput(
 export interface BulkOutcome {
   updated: number;
   queued: number;
-  error?: string | null;
   remote?: string | null;
 }
 
 /**
- * Shared thresholds: small bulks stay strongly consistent (remote awaited on
- * the request), large bulks go local-first with background write-back. The
- * same cutoff gates the destructive confirm dialog so one number explains
- * both behaviors.
+ * Batches larger than this ask for confirmation before Done, and are the
+ * only id-list batches whose background push is announced. Smaller ones are
+ * routine keyboard triage and stay quiet.
  */
 export const BULK_CONFIRM_THRESHOLD = 25;
 
@@ -47,11 +45,62 @@ export type ValidatedBulkRepoInput =
   | ({ ok: true; repositoryId: string; action: "done" | "read" } & BulkRepoScope)
   | { ok: false; status: number };
 
+export type ValidatedBulkReposInput =
+  | ({ ok: true; repositoryIds: string[]; action: "done" | "read" } & BulkRepoScope)
+  | { ok: false; status: number };
+
+/** The optional filter fields of a repo-scoped bulk request, as sent. */
+export interface BulkRepoScopeInput {
+  states?: unknown;
+  types?: unknown;
+  ages?: unknown;
+}
+
+/**
+ * Validates the optional state, type and age scope of a repo bulk action.
+ * Returns null when a field is malformed. An omitted field, "all" and the
+ * both-states set leave that dimension unscoped.
+ */
+export function parseBulkRepoScope(filters?: BulkRepoScopeInput): BulkRepoScope | null {
+  const scope: BulkRepoScope = {};
+  if (filters?.states !== undefined) {
+    if (!Array.isArray(filters.states) || filters.states.length === 0) return null;
+    const states: StateFilter[] = [];
+    for (const v of filters.states) {
+      if (typeof v !== "string" || !VALID_STATES.has(v)) return null;
+      if (!states.includes(v as StateFilter)) states.push(v as StateFilter);
+    }
+    scope.states = states;
+  }
+  if (filters?.types !== undefined) {
+    if (!Array.isArray(filters.types)) return null;
+    const types: string[] = [];
+    for (const v of filters.types) {
+      if (typeof v !== "string" || v.trim().length === 0) return null;
+      const trimmed = v.trim();
+      if (trimmed !== "all" && !types.includes(trimmed)) types.push(trimmed);
+    }
+    if (types.length > 0) scope.types = types;
+  }
+  if (filters?.ages !== undefined) {
+    if (!Array.isArray(filters.ages)) return null;
+    let hasAll = false;
+    const ages: AgeFilter[] = [];
+    for (const v of filters.ages) {
+      if (typeof v !== "string" || !VALID_AGES.has(v)) return null;
+      if (v === "all") hasAll = true;
+      else if (!ages.includes(v as AgeFilter)) ages.push(v as AgeFilter);
+    }
+    if (!hasAll && ages.length > 0) scope.ages = ages;
+  }
+  return scope;
+}
+
 /** Validation for repo-scoped bulk actions: { repositoryId, action, states?, types?, ages? }. */
 export function validateBulkRepoInput(
   repositoryId: unknown,
   action: unknown,
-  filters?: { states?: unknown; types?: unknown; ages?: unknown }
+  filters?: BulkRepoScopeInput
 ): ValidatedBulkRepoInput {
   if (
     typeof repositoryId !== "string" ||
@@ -60,61 +109,31 @@ export function validateBulkRepoInput(
   ) {
     return { ok: false, status: 400 };
   }
-  const result: { ok: true; repositoryId: string; action: "done" | "read" } & BulkRepoScope = {
-    ok: true,
-    repositoryId,
-    action,
-  };
-  if (filters?.states !== undefined) {
-    if (!Array.isArray(filters.states) || filters.states.length === 0) {
-      return { ok: false, status: 400 };
-    }
-    const states: StateFilter[] = [];
-    for (const v of filters.states) {
-      if (typeof v !== "string" || !VALID_STATES.has(v)) {
-        return { ok: false, status: 400 };
-      }
-      if (!states.includes(v as StateFilter)) states.push(v as StateFilter);
-    }
-    result.states = states;
-  }
-  if (filters?.types !== undefined) {
-    if (!Array.isArray(filters.types)) {
-      return { ok: false, status: 400 };
-    }
-    const types: string[] = [];
-    for (const v of filters.types) {
-      if (typeof v !== "string" || v.trim().length === 0) {
-        return { ok: false, status: 400 };
-      }
-      const trimmed = v.trim();
-      if (trimmed !== "all" && !types.includes(trimmed)) types.push(trimmed);
-    }
-    if (types.length > 0) result.types = types;
-  }
-  if (filters?.ages !== undefined) {
-    if (!Array.isArray(filters.ages)) {
-      return { ok: false, status: 400 };
-    }
-    let hasAll = false;
-    const ages: AgeFilter[] = [];
-    for (const v of filters.ages) {
-      if (typeof v !== "string" || !VALID_AGES.has(v)) {
-        return { ok: false, status: 400 };
-      }
-      if (v === "all") hasAll = true;
-      else if (!ages.includes(v as AgeFilter)) ages.push(v as AgeFilter);
-    }
-    if (!hasAll && ages.length > 0) result.ages = ages;
-  }
-  return result;
+  const scope = parseBulkRepoScope(filters);
+  if (!scope) return { ok: false, status: 400 };
+  return { ok: true, repositoryId, action, ...scope };
 }
 
-function bulkReasonText(reason: string | null | undefined): string {
-  if (reason === "auth") return "GitHub access missing";
-  if (reason === "rate_limited") return "GitHub rate limit reached";
-  if (reason === "network") return "GitHub unreachable";
-  return "GitHub reported an error";
+/**
+ * Validation for multi-repository bulk actions:
+ * { repositoryIds, action, states?, types?, ages? }. Keeps the first
+ * occurrence of each non-empty id; the scope applies to every repository.
+ */
+export function validateBulkReposInput(
+  repositoryIds: unknown,
+  action: unknown,
+  filters?: BulkRepoScopeInput
+): ValidatedBulkReposInput {
+  if (!Array.isArray(repositoryIds) || (action !== "done" && action !== "read")) {
+    return { ok: false, status: 400 };
+  }
+  const clean = [
+    ...new Set(repositoryIds.filter((v): v is string => typeof v === "string" && v.length > 0)),
+  ];
+  if (clean.length === 0) return { ok: false, status: 400 };
+  const scope = parseBulkRepoScope(filters);
+  if (!scope) return { ok: false, status: 400 };
+  return { ok: true, repositoryIds: clean, action, ...scope };
 }
 
 function bulkActionLabel(action: string): string {
@@ -125,27 +144,36 @@ function bulkActionLabel(action: string): string {
   return action;
 }
 
-// Human-readable notice for a bulk response that queued write-backs.
-// Returns null when everything applied remotely and no notice is needed.
+/**
+ * Notice for an id-list bulk. Every remote-backed action commits locally and
+ * pushes in the background; only batches over the confirmation threshold
+ * are announced. A push that fails later surfaces through the persistent
+ * queued banner instead.
+ */
 export function describeBulkResult(action: string, outcome: BulkOutcome): string | null {
-  if (outcome.remote === "background" && outcome.updated > 0) {
-    return (
-      `${outcome.updated} ${bulkActionLabel(action)}, ` +
-      `syncing to GitHub in background.`
-    );
-  }
-  if (outcome.queued <= 0) return null;
-  const reason = bulkReasonText(outcome.error);
-  if (outcome.updated > 0) {
-    return (
-      `Partially applied: ${outcome.updated} ${bulkActionLabel(action)}, ` +
-      `${outcome.queued} queued for retry (${reason}).`
-    );
-  }
-  return (
-    `${reason}. ${outcome.queued} action(s) queued for retry; ` +
-    `items restored until GitHub confirms.`
-  );
+  if (outcome.remote !== "background") return null;
+  if (outcome.updated <= BULK_CONFIRM_THRESHOLD) return null;
+  return `${outcome.updated} ${bulkActionLabel(action)}, syncing to GitHub in background.`;
+}
+
+/**
+ * Notice for a repo-wide done or read. It stays quiet for a routine action
+ * whose rows were all on screen, and otherwise spells out how many of the
+ * rows were not visible, so a total larger than what left the screen does
+ * not look wrong.
+ */
+export function describeRepoActionResult(
+  action: "done" | "read",
+  outcome: { updated: number; visible: number }
+): string | null {
+  const { updated, visible } = outcome;
+  if (updated <= 0) return null;
+  const quiet = Math.max(0, updated - visible);
+  if (updated <= BULK_CONFIRM_THRESHOLD && quiet === 0) return null;
+  const label = bulkActionLabel(action);
+  return quiet > 0
+    ? `${updated} ${label} (${updated - quiet} visible + ${quiet} quiet), syncing to GitHub in background.`
+    : `${updated} ${label}, syncing to GitHub in background.`;
 }
 
 /**
@@ -164,26 +192,27 @@ export function queuedBannerText(depth: number): string | null {
 
 export interface RepoDoneOutcome {
   updated: number;
-  queued: number;
-  error?: string | null;
+  /** Rows of the repositories that were on screen. */
+  visible: number;
+  /** Items in the quiet digest, which the user never saw in the list. */
   hiddenPending: number;
 }
 
 /**
- * Notice for a repo-wide done. When the repo had hidden pending items the
- * notice must say so, because those rows were never visible to triage.
- * Falls back to the standard bulk wording when nothing was hidden.
+ * Notice for a repo-wide done. A routine done that cleared quiet digest
+ * items says so, because those rows were never visible to triage. Larger
+ * ones use the repo summary with its visible and quiet split.
  */
 export function describeRepoDoneResult(
   repoName: string,
   outcome: RepoDoneOutcome
 ): string | null {
-  if (outcome.hiddenPending <= 0) return describeBulkResult("done", outcome);
+  if (outcome.hiddenPending <= 0 || outcome.updated > BULK_CONFIRM_THRESHOLD) {
+    return describeRepoActionResult("done", outcome);
+  }
   const cleared =
     outcome.hiddenPending === 1
       ? "1 hidden pending item"
       : `${outcome.hiddenPending} hidden pending items`;
-  const done = `${repoName} marked done, including ${cleared}.`;
-  if (outcome.queued <= 0) return done;
-  return `${done} ${outcome.queued} queued for retry (${bulkReasonText(outcome.error)}).`;
+  return `${repoName} marked done, including ${cleared}.`;
 }

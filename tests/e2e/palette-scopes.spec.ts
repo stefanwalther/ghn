@@ -114,7 +114,7 @@ test.describe("palette search scopes", () => {
 
     await expect(page).toHaveURL(/\?repo=acme--web$/);
     await expect(inboxRows(page)).toHaveCount(10);
-    expect(await inboxNotificationIds(page)).toEqual(WEB_IDS);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(WEB_IDS);
   });
 
   test("repo rows filter the inbox to it; threads sharing the name rank first", async ({
@@ -132,7 +132,7 @@ test.describe("palette search scopes", () => {
 
     await expect(page).toHaveURL(/\?repo=acme--mobile$/);
     await expect(inboxRows(page)).toHaveCount(10);
-    expect(await inboxNotificationIds(page)).toEqual(MOBILE_IDS);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(MOBILE_IDS);
   });
 
   test("repo: scopes to repositories only", async ({ page }) => {
@@ -216,7 +216,7 @@ test.describe("palette search scopes", () => {
     await palette(page).getByRole("option", { name: /^Release/ }).click();
 
     await expect(page).toHaveURL(/\?type=release$/);
-    expect(await inboxNotificationIds(page)).toEqual(RELEASE_IDS);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(RELEASE_IDS);
   });
 
   test("state: and age: filter the inbox too", async ({ page }) => {
@@ -238,7 +238,7 @@ test.describe("palette search scopes", () => {
 
     await palette(page).getByRole("option", { name: /Last 24 hours/ }).click();
     await expect(page).toHaveURL(/age=24h/);
-    expect(await inboxNotificationIds(page)).toEqual(DAY_IDS);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(DAY_IDS);
   });
 
   test("filter values preserve the other active filters", async ({ page }) => {

@@ -29,6 +29,17 @@ const API_VERSION = "2022-11-28";
 // caller can queue the write-back for retry.
 const WRITE_TIMEOUT_MS = 10_000;
 
+/**
+ * Upper bound for a single read. A stalled connection used to hang a
+ * preview, a sync or a status check with no end; a timeout now ends as the
+ * helper's ordinary network failure instead.
+ */
+export const READ_TIMEOUT_MS = 10_000;
+
+function readSignal(): AbortSignal {
+  return AbortSignal.timeout(READ_TIMEOUT_MS);
+}
+
 export interface GhThread {
   id: string;
   unread: boolean;
@@ -79,17 +90,18 @@ function envToken(): string | null {
   return null;
 }
 
-async function readToken(): Promise<string | null> {
-  // An explicit override wins over everything else. An explicitly empty
-  // value means "no token at all" and never falls back, which is how the
-  // test suite guarantees it cannot reach a real GitHub account on a
-  // machine where `gh` is authenticated.
-  if ("GHN_TOKEN" in process.env) {
-    const override = process.env.GHN_TOKEN?.trim() ?? "";
-    return override || null;
-  }
-  const fromEnv = envToken();
-  if (fromEnv) return fromEnv;
+/** How long the `gh` helper's answer is reused before asking it again. */
+const TOKEN_TTL_MS = 60_000;
+
+type TokenCacheEntry = { token: string; expiresAt: number };
+
+let tokenEntry: TokenCacheEntry | null = null;
+let tokenLookup: Promise<string | null> | null = null;
+// Bumped on every clear so a lookup that started before the clear cannot
+// store its now outdated answer.
+let tokenGeneration = 0;
+
+async function askHelper(): Promise<string | null> {
   try {
     const { $ } = await import("bun");
     const out = await $`gh auth token`.quiet().nothrow().text();
@@ -98,6 +110,54 @@ async function readToken(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * The `gh` helper's token, asked at most once a minute.
+ *
+ * Asking spawns a process, and every status route used to do it on every
+ * request. Concurrent callers share one lookup. A missing token is not
+ * kept, so the first request after `gh auth login` sees the new login.
+ */
+function helperToken(): Promise<string | null> {
+  if (tokenEntry && tokenEntry.expiresAt > Date.now()) return Promise.resolve(tokenEntry.token);
+  if (tokenLookup) return tokenLookup;
+  const generation = tokenGeneration;
+  const lookup = askHelper()
+    .then((token) => {
+      if (token && generation === tokenGeneration) {
+        tokenEntry = { token, expiresAt: Date.now() + TOKEN_TTL_MS };
+      }
+      return token;
+    })
+    .finally(() => {
+      if (tokenLookup === lookup) tokenLookup = null;
+    });
+  tokenLookup = lookup;
+  return lookup;
+}
+
+/** Forget the cached `gh` helper token so the next read asks again. */
+export function clearTokenCache(): void {
+  tokenGeneration += 1;
+  tokenEntry = null;
+  tokenLookup = null;
+}
+
+function readToken(): Promise<string | null> {
+  // An explicit override wins over everything else. An explicitly empty
+  // value means "no token at all" and never falls back, which is how the
+  // test suite guarantees it cannot reach a real GitHub account on a
+  // machine where `gh` is authenticated.
+  if ("GHN_TOKEN" in process.env) {
+    const override = process.env.GHN_TOKEN?.trim() ?? "";
+    return Promise.resolve(override || null);
+  }
+  // Tokens from the environment are cheap to read and may change between
+  // requests, so they are never cached.
+  const fromEnv = envToken();
+  if (fromEnv) return Promise.resolve(fromEnv);
+  return helperToken();
 }
 
 export async function getStoredToken(): Promise<string | null> {
@@ -115,17 +175,57 @@ export function tokenDisabled(): boolean {
   return "GHN_TOKEN" in process.env && !process.env.GHN_TOKEN?.trim();
 }
 
-export async function probeConnection(tokenOverride?: string | null): Promise<{
+export interface ConnectionProbe {
   connected: boolean;
   viewerLogin: string | null;
   reason?: SyncFailureReason;
-}> {
-  const token = tokenOverride === undefined ? await readToken() : tokenOverride;
-  if (!token) {
-    return { connected: false, viewerLogin: null, reason: "auth" };
+}
+
+/** How long a successful connection check is reused. */
+const PROBE_TTL_MS = 60_000;
+/** How long a failed check is reused, so a flapping network is retried soon. */
+const PROBE_FAILURE_TTL_MS = 5_000;
+/** Distinct (API base, token) pairs kept; there is normally just one. */
+const PROBE_CACHE_LIMIT = 16;
+
+type ProbeCacheEntry = { result: ConnectionProbe; expiresAt: number };
+
+const probeCache = new Map<string, ProbeCacheEntry>();
+let probeGeneration = 0;
+
+/**
+ * The connection cache key for an API base and token: a SHA-256 digest, so
+ * the token itself is never held as a map key.
+ */
+export async function connectionCacheKey(base: string, token: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${base}\0${token}`));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Forget every cached connection check. */
+export function clearConnectionCache(): void {
+  probeGeneration += 1;
+  probeCache.clear();
+}
+
+function rememberProbe(key: string, result: ConnectionProbe): void {
+  const now = Date.now();
+  for (const [k, entry] of probeCache) {
+    if (entry.expiresAt <= now) probeCache.delete(k);
   }
+  probeCache.delete(key);
+  while (probeCache.size >= PROBE_CACHE_LIMIT) {
+    const oldest = probeCache.keys().next().value;
+    if (oldest === undefined) break;
+    probeCache.delete(oldest);
+  }
+  const ttl = result.connected ? PROBE_TTL_MS : PROBE_FAILURE_TTL_MS;
+  probeCache.set(key, { result, expiresAt: now + ttl });
+}
+
+async function requestViewer(base: string, token: string): Promise<ConnectionProbe> {
   try {
-    const res = await fetch(`${apiBase()}/user`, { headers: baseHeaders(token) });
+    const res = await fetch(`${base}/user`, { headers: baseHeaders(token), signal: readSignal() });
     if (!res.ok) {
       return { connected: false, viewerLogin: null, reason: classifyStatus(res.status, res) };
     }
@@ -134,6 +234,39 @@ export async function probeConnection(tokenOverride?: string | null): Promise<{
   } catch {
     return { connected: false, viewerLogin: null, reason: "network" };
   }
+}
+
+/**
+ * Asks GitHub who the token belongs to.
+ *
+ * A connected answer is reused for a minute and a failure for five seconds.
+ * An auth rejection is never reused: it drops the cached answer and the
+ * cached helper token, so a re-authenticated `gh` is picked up at once.
+ * Pass `fresh` to skip the cache, as an explicit sync does.
+ */
+export async function probeConnection(
+  tokenOverride?: string | null,
+  options: { fresh?: boolean } = {}
+): Promise<ConnectionProbe> {
+  const token = tokenOverride === undefined ? await readToken() : tokenOverride;
+  if (!token) {
+    return { connected: false, viewerLogin: null, reason: "auth" };
+  }
+  const base = apiBase();
+  const key = await connectionCacheKey(base, token);
+  if (!options.fresh) {
+    const hit = probeCache.get(key);
+    if (hit && hit.expiresAt > Date.now()) return { ...hit.result };
+  }
+  const generation = probeGeneration;
+  const result = await requestViewer(base, token);
+  if (result.reason === "auth") {
+    probeCache.delete(key);
+    clearTokenCache();
+  } else if (generation === probeGeneration) {
+    rememberProbe(key, result);
+  }
+  return { ...result };
 }
 
 function parseThread(raw: Record<string, unknown>): GhThread | null {
@@ -196,7 +329,7 @@ export async function listNotifications(
       if (firstPage && opts.ifModifiedSince) {
         headers["If-Modified-Since"] = opts.ifModifiedSince;
       }
-      const res = await fetch(url, { headers });
+      const res = await fetch(url, { headers, signal: readSignal() });
       if (res.status === 304) {
         return {
           ok: true,
@@ -326,7 +459,7 @@ function deriveFallbackUrl(thread: GhThread): string {
 
 export async function checkRepoExists(token: string, fullName: string): Promise<boolean | null> {
   try {
-    const res = await fetch(`${apiBase()}/repos/${fullName}`, { headers: baseHeaders(token) });
+    const res = await fetch(`${apiBase()}/repos/${fullName}`, { headers: baseHeaders(token), signal: readSignal() });
     if (res.status === 404) return false;
     if (res.ok) return true;
     return null;
@@ -402,7 +535,7 @@ export async function fetchDependabotAlert(
   apiUrl: string
 ): Promise<DependabotAlertDetails | null> {
   try {
-    const res = await fetch(apiUrl, { headers: baseHeaders(token) });
+    const res = await fetch(apiUrl, { headers: baseHeaders(token), signal: readSignal() });
     if (!res.ok) return null;
     const payload = (await res.json()) as {
       number?: unknown;
@@ -535,10 +668,23 @@ export async function fetchRelease(
   token: string,
   apiUrl: string
 ): Promise<ReleaseDetails | null> {
+  return (await fetchReleaseWithUrl(token, apiUrl))?.details ?? null;
+}
+
+/**
+ * A release plus the API url GitHub names it by. A release read by tag
+ * reports its by-id url, which is what a notification thread links to, so
+ * the two can be matched without reading the release twice.
+ */
+export async function fetchReleaseWithUrl(
+  token: string,
+  apiUrl: string
+): Promise<{ details: ReleaseDetails; apiUrl: string | null } | null> {
   try {
-    const res = await fetch(apiUrl, { headers: baseHeaders(token) });
+    const res = await fetch(apiUrl, { headers: baseHeaders(token), signal: readSignal() });
     if (!res.ok) return null;
     const payload = (await res.json()) as {
+      url?: unknown;
       tag_name?: unknown;
       name?: unknown;
       body?: unknown;
@@ -583,7 +729,7 @@ export async function fetchRelease(
             : null,
       });
     }
-    return {
+    const details: ReleaseDetails = {
       name: typeof payload.name === "string" && payload.name ? payload.name : null,
       tagName: payload.tag_name,
       body: typeof payload.body === "string" && payload.body ? payload.body : null,
@@ -599,6 +745,7 @@ export async function fetchRelease(
           : null,
       assets,
     };
+    return { details, apiUrl: typeof payload.url === "string" && payload.url ? payload.url : null };
   } catch {
     return null;
   }
@@ -620,7 +767,7 @@ export async function fetchSubjectContent(
   apiUrl: string
 ): Promise<SubjectContent | null> {
   try {
-    const res = await fetch(apiUrl, { headers: baseHeaders(token) });
+    const res = await fetch(apiUrl, { headers: baseHeaders(token), signal: readSignal() });
     if (!res.ok) return null;
     const payload = (await res.json()) as {
       title?: unknown;
@@ -668,7 +815,7 @@ export async function fetchThreadComments(
   commentsUrl: string
 ): Promise<ThreadComment[]> {
   try {
-    const res = await fetch(commentsUrl, { headers: baseHeaders(token) });
+    const res = await fetch(commentsUrl, { headers: baseHeaders(token), signal: readSignal() });
     if (!res.ok) return [];
     const payload = (await res.json()) as Array<{
       user?: unknown;
@@ -763,7 +910,7 @@ export async function fetchWorkflowRuns(
     if (input.branch) params.set("branch", input.branch);
     const res = await fetch(
       `${base}/repos/${input.owner}/${input.repo}/actions/runs?${params.toString()}`,
-      { headers: baseHeaders(token) }
+      { headers: baseHeaders(token), signal: readSignal() }
     );
     if (!res.ok) return [];
     const payload = (await res.json()) as { workflow_runs?: unknown };
@@ -829,11 +976,11 @@ export async function fetchCheckSummary(
     const [statusRes, runsRes] = await Promise.all([
       fetch(
         `${base}/repos/${input.owner}/${input.repo}/commits/${input.sha}/status`,
-        { headers }
+        { headers, signal: readSignal() }
       ).catch(() => null),
       fetch(
         `${base}/repos/${input.owner}/${input.repo}/commits/${input.sha}/check-runs`,
-        { headers }
+        { headers, signal: readSignal() }
       ).catch(() => null),
     ]);
     const states: string[] = [];
@@ -897,7 +1044,7 @@ export async function resolveSubject(
   };
   if (!thread.subjectApiUrl) return fallback;
   try {
-    const res = await fetch(thread.subjectApiUrl, { headers: baseHeaders(token) });
+    const res = await fetch(thread.subjectApiUrl, { headers: baseHeaders(token), signal: readSignal() });
     if (!res.ok) return fallback;
     const body: unknown = await res.json();
     if (!body || typeof body !== "object" || Array.isArray(body)) return fallback;

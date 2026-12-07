@@ -36,7 +36,7 @@ export default defineConfig({
           env: { TZ: "UTC" },
           // The unit layer must not inherit a credential from the
           // environment.
-          setupFiles: ["./tests/support/unit-setup.ts"],
+          setupFiles: ["./tests/support/unit-setup.ts", "./tests/support/reset-server-caches.ts"],
           include: ["tests/unit/**/*.test.{ts,tsx}"],
         },
       },
@@ -47,7 +47,10 @@ export default defineConfig({
           environment: "node",
           env: { TZ: "UTC" },
           include: ["tests/integration/**/*.test.{ts,tsx}"],
-          setupFiles: ["./tests/support/integration-setup.ts"],
+          setupFiles: [
+            "./tests/support/integration-setup.ts",
+            "./tests/support/reset-server-caches.ts",
+          ],
         },
       },
       {

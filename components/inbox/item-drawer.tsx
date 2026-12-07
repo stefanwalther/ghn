@@ -17,7 +17,7 @@ import {
   parseBranchFromTitle,
   parseWorkflowNameFromTitle,
 } from "@/lib/github";
-import { useThreadDetails, type ThreadDetails } from "@/lib/queries";
+import { usePrefetchThreads, useThreadDetails, type ThreadDetails } from "@/lib/queries";
 import {
   DRAWER_MAX_WIDTH,
   DRAWER_MIN_WIDTH,
@@ -80,6 +80,8 @@ export const ItemDrawer = React.memo(function ItemDrawer({
   hasPrev,
   hasNext,
   positionLabel,
+  prevId,
+  nextId,
 }: {
   item: InboxItem;
   syncing?: boolean;
@@ -90,6 +92,9 @@ export const ItemDrawer = React.memo(function ItemDrawer({
   hasPrev?: boolean;
   hasNext?: boolean;
   positionLabel?: string;
+  /** The items j and k step to, prefetched while the drawer rests here. */
+  prevId?: string;
+  nextId?: string;
 }) {
   const merged = isMergedItem({ reason: item.reason, prMerged: item.prMerged ?? false });
   const closed = isClosedItem({
@@ -101,6 +106,7 @@ export const ItemDrawer = React.memo(function ItemDrawer({
   // the previous direct fetch: alerts win, an explicit null content means no
   // preview with runs, otherwise the payload itself is the thread content.
   const detailsQuery = useThreadDetails(item.id);
+  usePrefetchThreads([nextId, prevId]);
   // With keepPreviousData the previous thread stays as placeholder data while
   // the new thread fetches. Treat placeholder as loading so selecting another
   // item shows a skeleton immediately instead of flashing stale content.

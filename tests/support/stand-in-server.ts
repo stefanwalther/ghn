@@ -14,7 +14,7 @@ const port = Number(process.env.STANDIN_PORT ?? 21141);
 const token = process.env.STANDIN_TOKEN ?? "e2e-stand-in-token";
 
 const now = nowMs();
-const standIn = await startGitHubStandIn({ port, token });
+const standIn = await startGitHubStandIn({ port, token, control: true });
 standIn.setThreads(buildSeedThreads(standIn.url, now));
 
 for (const [path, payload] of buildSeedSubjects(now)) {

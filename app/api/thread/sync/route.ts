@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { notifications } from "@/db/schema";
 import { nowMs } from "@/lib/clock";
 import { recordSubjectResolution } from "@/lib/subject-retries";
+import { invalidateThreadCache } from "@/lib/thread-preview-cache";
 import {
   fetchThread,
   getStoredToken,
@@ -30,6 +31,7 @@ export async function POST(request: Request) {
   const fetched = await fetchThread(token, id);
   if (!fetched.ok || !fetched.data) {
     if (fetched.status === 404) {
+      invalidateThreadCache(id);
       await db.update(notifications).set({ isDone: 1 }).where(eq(notifications.id, id));
       return NextResponse.json({ gone: true, id });
     }
@@ -39,6 +41,9 @@ export async function POST(request: Request) {
     );
   }
   const thread = fetched.data;
+  // An explicit sync asks for the current state, so the next preview reads
+  // GitHub again instead of the cached one.
+  invalidateThreadCache(id);
   const noSubjectUrl = !thread.subjectApiUrl.trim();
   const snapshot = noSubjectUrl ? null : await resolveSubject(token, thread);
   const isRead = thread.unread ? 0 : row.localUnread === 1 ? 0 : 1;

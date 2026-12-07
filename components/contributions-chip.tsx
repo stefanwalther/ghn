@@ -62,6 +62,9 @@ function weekdayOf(date: string): number {
   return new Date(`${date}T12:00:00Z`).getUTCDay();
 }
 
+/** Focus and visibility refreshes this close together count as one. */
+const REFRESH_GUARD_MS = 2_000;
+
 export function ContributionsChip() {
   const [count, setCount] = React.useState<number | null>(null);
   const [login, setLogin] = React.useState<string | null>(null);
@@ -97,11 +100,17 @@ export function ContributionsChip() {
     const controller = new AbortController();
     fetchToday(localToday(), controller.signal);
 
+    // Returning to the tab fires visibilitychange and focus back to back.
+    // Both ask for the same count, so they share one request.
+    let lastRefresh: { date: string; at: number } | null = null;
     const onFocusRefresh = () => {
       // Catch midnight rollover while the tab was hidden, then refresh.
       // The server's 5-min TTL for today absorbs focus spam.
       const now = localToday();
       setToday((prev) => (prev === now ? prev : now));
+      const at = Date.now();
+      if (lastRefresh?.date === now && at - lastRefresh.at < REFRESH_GUARD_MS) return;
+      lastRefresh = { date: now, at };
       fetchToday(now);
     };
     const onVisibility = () => {

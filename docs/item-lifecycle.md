@@ -8,16 +8,20 @@ and settings reuse the same states but do not redefine them.
 
 ## Definitions
 
-- Mark done: user intent to finish. Server sets `isDone=1` at once in
-  `app/api/notifications/bulk/route.ts`, then attempts `markThreadDone` on
-  GitHub. The row leaves the unread main flow and appears under the done
-  filter. Reversible only through unread.
+- Mark done: user intent to finish. `app/api/notifications/bulk/route.ts`
+  commits `isDone=1` and the queued GitHub write-back in one transaction,
+  answers, and then pushes `markThreadDone` to GitHub in the background
+  (`lib/background-drain.ts`). Every batch size takes this path. The row
+  leaves the unread main flow and appears under the done filter.
+  Reversible only through unread.
 - UI settled: a TanStack mutation reached `onSettled` in `lib/queries.ts`.
   Cache is invalidated, refetch is scheduled, busy flags in `app/page.tsx`
   drain. Says nothing about GitHub.
 - Remote settled: the writeback queue in `lib/queue.ts` drained against
-  GitHub. Until then the row stays hidden locally with an explicit queued
-  label. Offline done can stay in this state by design.
+  GitHub. Until then the row stays hidden locally. A push GitHub refused
+  or could not reach, or one with no credential, shows in the pending-push
+  banner until a retry succeeds; a push still on its first attempt does
+  not. Offline done can stay in this state by design.
 - Poison: a queued write whose thread is gone (404/410) drops after one
   drain instead of retrying. A write failing past 10 attempts stays stored
   with its last error but is no longer retried. Local state is unchanged
@@ -30,9 +34,10 @@ and settings reuse the same states but do not redefine them.
   now. Done state untouched.
 - Snooze: hide a repo until a timestamp without changing rhythm. This is
   the only repo mute word. Settled never means repo mute.
-- Read: marked read locally and on GitHub. Server sets `isRead=1` locally
-  in `app/api/notifications/bulk/route.ts`, then calls `markThreadRead`
-  (`PATCH`) in `lib/github.ts:281`, queued on failure. Row stays visible.
+- Read: marked read locally and on GitHub. Server commits `isRead=1` and
+  the queued write-back in `app/api/notifications/bulk/route.ts`, then
+  pushes `markThreadRead` (`PATCH`) in the background, the same way as
+  done. Row stays visible.
 - Unread: explicit restore, local only. Decision B tested GitHub parity
   and it failed. Live probe 2026-10-27: per thread PATCH with
   `read:false` returns 205 but leaves `unread:false`, the body is ignored.
@@ -72,13 +77,16 @@ settled names which layer confirmed.
   changes, the snapshot adopts data that is neither placeholder nor
   pending; placeholder rows, which hold the previous view's data while a
   fresh view loads, never become the base and render as an empty list.
+  An intent is released only after the refetch that confirms it lands, so
+  the snapshot taken before the commit never shows the rows again.
 - G2: done rows stay done across sync. `lib/sync.ts` skips rows with
   `isDone=1` on upsert. New GitHub activity on a done thread does not
   reopen it unless unread is used. If reopen on new activity is ever wanted,
   it needs an explicit product decision.
 - G3: UI settled and remote settled stay distinct in copy. Busy means
-  mutations in flight. Queued means hidden locally while GitHub retry is
-  pending. One must never imply the other.
+  mutations in flight, and ends when the local commit answers. The
+  pending-push banner means a push failed and waits for a retry. One must
+  never imply the other.
 - G4: rhythm never changes done state. Changing rhythm or snooze only moves
   rows between main flow and the collapsed quiet section. Repo-scoped done
   clears matching hidden quiet items too, following active state, type, and
@@ -94,15 +102,16 @@ settled names which layer confirmed.
 ## State transitions
 
 - unread main flow -> done: optimistic remove from list plus cache,
-  `isDone=1` locally, GitHub attempt, queue on failure.
+  `isDone=1` and a queued write-back in one transaction, background push,
+  the write-back stays queued while the push fails.
 - done -> unread: `isDone=0, localUnread=1`, queued retries for those ids
   deleted, row returns to unread placement per current rhythm.
 - quiet collapsed -> main flow: rhythm set to immediate, snooze expiry, or
   due date reached. No state write on the notification itself.
-- any -> done via repo action: server resolves pending ids for the repo
+- any -> done via repo action: server resolves pending ids for the repos
   matching the active state, type, and age filters (including matching quiet
-  rows), client removes main flow rows and drops the collapsed group on
-  confirm.
+  rows), in one request for any number of repos, and client removes main
+  flow rows and drops the collapsed group on confirm.
 
 ## Non-regression
 
@@ -110,8 +119,8 @@ These checks must exist and stay green:
 
 - Slow GET plus bulk done does not restore rows.
 - Repo wide done on a quiet repo empties the collapsed group.
-- Offline done stays hidden with a queued label, clears the label after sync
-  without the row returning.
+- Offline done stays hidden with the pending-push banner, clears the banner
+  after sync without the row returning.
 - Filter switches between unread, done and all never restore removed rows.
 - Pin and unpin leave counts and inbox placement unchanged, and search
   filters both repo sections.
@@ -123,7 +132,7 @@ These checks must exist and stay green:
 - `app/page.tsx`, `lib/queries.ts`, `lib/inbox-state.ts`
 - `app/api/notifications/route.ts`, `app/api/notifications/bulk/route.ts`
 - `app/api/sync/route.ts`, `app/api/thread/sync/route.ts`
-- `lib/sync.ts`, `lib/queue.ts`, `lib/digest.ts`
+- `lib/sync.ts`, `lib/queue.ts`, `lib/background-drain.ts`, `lib/digest.ts`
 - Pin owns only: `app/repos/page.tsx`, `components/repos/repo-row.tsx`,
   `app/api/repositories/route.ts`, `app/api/repositories/[id]/route.ts`,
   `db/schema.ts`, `db/ensure-schema.ts`, `lib/queries.ts` patch shape

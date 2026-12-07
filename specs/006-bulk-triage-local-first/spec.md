@@ -6,6 +6,16 @@
 
 **Status**: Implemented
 
+> **Superseded in part by
+> [009-ui-performance](../009-ui-performance/spec.md).** Every bulk size now
+> takes the local-first path: the route commits the local change and the
+> queued write-backs in one transaction, responds with
+> `remote: "background"`, and pushes to GitHub in the background. Small
+> bulks no longer wait for GitHub or report `remote: "partial"`. A push
+> GitHub refuses stays queued and shows in the pending-push banner until a
+> retry succeeds. `BULK_CONFIRM_THRESHOLD` (25) still decides when the
+> confirm dialog and the result notice appear. The rest of this spec stands.
+
 **Input**: Marking a repository with hundreds of items done held the request
 open for seconds while hundreds of GitHub calls drained, and a global busy
 flag blocked every other triage action meanwhile. The repo menu also showed

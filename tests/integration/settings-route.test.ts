@@ -7,19 +7,26 @@ import { withEnv } from "../support/test-env";
  * mocked here and the check asserts on the scripted answer instead of the
  * maintainer's real GitHub login.
  */
+const gh = vi.hoisted(() => ({ commands: [] as string[] }));
+
 vi.mock("bun", () => {
-  const shell = () => ({
-    quiet() {
-      return this;
-    },
-    nothrow() {
-      return this;
-    },
-    exitCode: 0,
-    text() {
-      return "github.com\n  ✓ Logged in to github.com account test-user (keyring)\n";
-    },
-  });
+  const shell = (strings: TemplateStringsArray) => {
+    const command = strings.join("");
+    gh.commands.push(command);
+    return {
+      quiet() {
+        return this;
+      },
+      nothrow() {
+        return this;
+      },
+      exitCode: 0,
+      text() {
+        if (command === "gh auth token") return "test-token\n";
+        return "github.com\n  ✓ Logged in to github.com account test-user (keyring)\n";
+      },
+    };
+  };
   return { $: shell };
 });
 
@@ -50,6 +57,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   standIn.reset();
+  gh.commands = [];
 });
 
 afterEach(() => {
@@ -107,5 +115,39 @@ describe("GET /api/settings", () => {
     });
     expect(github.ghCliDetail).toContain("disabled");
     expect(standIn.requests).toHaveLength(0);
+  });
+
+  test("the gh helper token is read once and checked with that same token", async () => {
+    useEnv({
+      GHN_TOKEN: undefined,
+      GH_TOKEN: undefined,
+      GITHUB_TOKEN: undefined,
+      GHN_API_BASE: standIn.url,
+      GHN_DB_PATH: DB_PATH,
+    });
+    const { body } = await settings();
+    const github = body.github as Record<string, unknown>;
+    expect(github).toMatchObject({
+      connected: true,
+      viewerLogin: "test-user",
+      tokenPresent: true,
+      tokenSource: "gh CLI",
+    });
+    expect(gh.commands.filter((c) => c === "gh auth token")).toHaveLength(1);
+    expect(standIn.requests.filter((r) => r.path === "/user")).toHaveLength(1);
+  });
+
+  test("a second settings read within a minute reuses the token and the check", async () => {
+    useEnv({
+      GHN_TOKEN: undefined,
+      GH_TOKEN: undefined,
+      GITHUB_TOKEN: undefined,
+      GHN_API_BASE: standIn.url,
+      GHN_DB_PATH: DB_PATH,
+    });
+    await settings();
+    await settings();
+    expect(gh.commands.filter((c) => c === "gh auth token")).toHaveLength(1);
+    expect(standIn.requests.filter((r) => r.path === "/user")).toHaveLength(1);
   });
 });

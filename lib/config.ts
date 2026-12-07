@@ -98,10 +98,23 @@ function getDataBaseDir(env: Env, homeDir: string): string {
 }
 
 /**
+ * Slugs already worked out, keyed by the directory and the git variables
+ * that change what `git rev-parse` sees. Resolving a slug spawns git, and
+ * the answer does not change while the process runs.
+ */
+const worktreeSlugCache = new Map<string, string | null>();
+
+/** Forget every cached worktree slug. */
+export function clearWorktreeSlugCache(): void {
+  worktreeSlugCache.clear();
+}
+
+/**
  * Worktree slug for per-checkout database isolation, or null outside a
  * linked worktree. The main checkout shares the user-level database;
  * linked worktrees get `worktrees/<slug>/ghn.db` so `db:seed` in one
- * checkout cannot wipe another.
+ * checkout cannot wipe another. Each answer is kept for the life of the
+ * process.
  */
 export function getWorktreeSlug(
   cwd: string = process.cwd(),
@@ -112,6 +125,20 @@ export function getWorktreeSlug(
     if (value === undefined) delete childEnv[key];
     else childEnv[key] = value;
   }
+  const cacheKey = [
+    cwd,
+    childEnv.GIT_DIR ?? "",
+    childEnv.GIT_WORK_TREE ?? "",
+    childEnv.GIT_CEILING_DIRECTORIES ?? "",
+  ].join("\0");
+  const cached = worktreeSlugCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const slug = resolveWorktreeSlug(cwd, childEnv);
+  worktreeSlugCache.set(cacheKey, slug);
+  return slug;
+}
+
+function resolveWorktreeSlug(cwd: string, childEnv: NodeJS.ProcessEnv): string | null {
   let top: string;
   try {
     top = execFileSync("git", ["rev-parse", "--show-toplevel"], {

@@ -4,6 +4,8 @@ import { eq, inArray } from "drizzle-orm";
 import { notifications, repositories } from "@/db/schema";
 import {
   checkRepoExists,
+  clearConnectionCache,
+  clearTokenCache,
   getStoredToken,
   listNotifications,
   markThreadDone,
@@ -26,6 +28,7 @@ import {
 } from "@/lib/sync";
 import { drainQueue, getQueuedThreadIds, queueHealth } from "@/lib/queue";
 import { retryPendingSubjects } from "@/lib/subject-retries";
+import { invalidateThreadCache } from "@/lib/thread-preview-cache";
 import {
   applyActiveSubjectUpdates,
   prefetchActiveSubjects,
@@ -84,7 +87,9 @@ export async function POST(request: Request) {
   const now = nowMs();
 
   const token = await getStoredToken();
-  const probe = await probeConnection(token);
+  // A sync always asks GitHub again; its answer refreshes the cached check
+  // the connection route serves.
+  const probe = await probeConnection(token, { fresh: true });
   if (!probe.connected || !token) {
     const lastSyncAt = Number.parseInt((await readSyncState(db, "lastSyncAt")) ?? "0", 10) || null;
     return NextResponse.json({
@@ -170,6 +175,12 @@ export async function POST(request: Request) {
     full ? Promise.resolve(null) : prefetchActiveSubjects(db, token),
   ]);
   if (!listed.ok || !listed.data) {
+    if (listed.reason === "auth") {
+      // The token stopped working between the check and the listing. Drop
+      // both caches so the next request reads the credential again.
+      clearTokenCache();
+      clearConnectionCache();
+    }
     return NextResponse.json({
       now,
       lastSyncAt,
@@ -220,6 +231,8 @@ export async function POST(request: Request) {
     (t) => resolveSubject(token, t)
   );
   const syncedThreadIds = new Set(threads.map((t) => t.id));
+  // Threads that changed on GitHub get a fresh drawer preview next time.
+  for (const id of syncedThreadIds) invalidateThreadCache(id);
   let markedDone = 0;
   if (full) {
     // Check unreachable repositories before applyRemoteDone marks their

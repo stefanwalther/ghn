@@ -60,9 +60,10 @@ export function getDatabaseStatus(): DatabaseStatus {
 }
 
 export async function getGithubStatus(): Promise<GithubStatus> {
-  const [token, probe, ghCli] = await Promise.all([
-    getStoredToken(),
-    probeConnection(),
+  // Resolve the token once and check that same token, so the `gh` helper is
+  // asked at most once per request.
+  const [{ token, probe }, ghCli] = await Promise.all([
+    getStoredToken().then(async (token) => ({ token, probe: await probeConnection(token) })),
     checkGhCli(),
   ]);
   return {

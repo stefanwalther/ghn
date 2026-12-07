@@ -25,6 +25,11 @@ export interface StandInOptions {
   threads?: StandInThread[];
   perPage?: number;
   rateLimit?: { limit: number; used: number; remaining: number; reset: number };
+  /**
+   * Serve `/__control/*` so a separate test process can script failures.
+   * Only the standalone end-to-end stand-in turns this on.
+   */
+  control?: boolean;
 }
 
 export interface StandInRequest {
@@ -158,6 +163,36 @@ export async function startGitHubStandIn(
         const url = new URL(req.url ?? "/", `http://${host}`);
         const path = url.pathname;
         const method = req.method ?? "GET";
+
+        // Control routes for the end-to-end layer, which runs the stand-in
+        // as its own process. They are not recorded as GitHub requests.
+        if (options.control && path.startsWith("/__control/")) {
+          const send = (status: number, payload: unknown) => {
+            res.writeHead(status, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(payload));
+          };
+          if (path === "/__control/scenario" && method === "POST") {
+            const input = safeParse(body) as { path?: string; status?: number | null } | null;
+            if (!input?.path) return send(400, { error: "path required" });
+            if (input.status == null) scenarios.delete(input.path);
+            else scenarios.set(input.path, { status: input.status });
+            return send(200, { ok: true });
+          }
+          if (path === "/__control/requests" && method === "GET") {
+            return send(
+              200,
+              requests.map((r) => ({ method: r.method, path: r.path }))
+            );
+          }
+          if (path === "/__control/clear" && method === "POST") {
+            // Scripted failures and the request log go; the dataset stays.
+            scenarios.clear();
+            delays.clear();
+            requests.length = 0;
+            return send(200, { ok: true });
+          }
+          return send(404, { error: "unknown control route" });
+        }
 
         const startedAt = performance.now();
         const record: StandInRequest = {

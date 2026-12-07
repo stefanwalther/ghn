@@ -167,17 +167,18 @@ export interface RepoItem extends ActionableItem {
  */
 export function applyRepoAction<T extends RepoItem>(
   items: T[],
-  repositoryId: string,
+  repositoryIds: string | readonly string[],
   action: "done" | "unsubscribe" | "read",
   state: string | string[]
 ): T[] {
+  const repos = new Set(typeof repositoryIds === "string" ? [repositoryIds] : repositoryIds);
   const { isAll, isDoneOnly } = stateFlags(state);
   if (action === "read") {
     // The repo-wide endpoint marks every unread row of the repo, including
     // done-but-unread ones, so the optimistic pass flips them all; the
     // confirming refetch then agrees instead of restoring them.
     return items.map((item) =>
-      item.repositoryId === repositoryId
+      repos.has(item.repositoryId)
         ? { ...item, isRead: 1, localUnread: false }
         : item
     );
@@ -185,10 +186,10 @@ export function applyRepoAction<T extends RepoItem>(
   if (isDoneOnly) return items;
   if (isAll) {
     return items.map((item) =>
-      item.repositoryId === repositoryId ? { ...item, isDone: 1, localUnread: false } : item
+      repos.has(item.repositoryId) ? { ...item, isDone: 1, localUnread: false } : item
     );
   }
-  return items.filter((item) => item.repositoryId !== repositoryId);
+  return items.filter((item) => !repos.has(item.repositoryId));
 }
 
 /**
