@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/stefanwalther/ghn/compare/ghn-v0.16.1...ghn-v0.17.0) (2026-12-07)
+
+
+### Features
+
+* **event-queue:** add flag-gated event queue viewer ([#169](https://github.com/stefanwalther/ghn/issues/169)) ([eb88173](https://github.com/stefanwalther/ghn/commit/eb881738cfac097fb0e0319544875ae03d4fd632))
+
 ## [0.16.1](https://github.com/stefanwalther/ghn/compare/ghn-v0.16.0...ghn-v0.16.1) (2026-12-07)
 
 
