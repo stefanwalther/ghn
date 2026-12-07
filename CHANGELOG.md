@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.1](https://github.com/stefanwalther/ghn/compare/ghn-v0.16.0...ghn-v0.16.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **sync:** handle palette sync on every route ([#166](https://github.com/stefanwalther/ghn/issues/166)) ([d960f3b](https://github.com/stefanwalther/ghn/commit/d960f3b65fb35abe54c7c5c3790c467ca6851a43)), closes [#158](https://github.com/stefanwalther/ghn/issues/158)
+
 ## [0.16.0](https://github.com/stefanwalther/ghn/compare/ghn-v0.15.0...ghn-v0.16.0) (2026-12-05)
 
 
