@@ -23,7 +23,7 @@ export async function GET() {
         createdAt: writebackQueue.createdAt,
       })
       .from(writebackQueue)
-      .orderBy(asc(writebackQueue.id))
+      .orderBy(asc(writebackQueue.createdAt), asc(writebackQueue.id))
       .limit(QUEUE_LIST_LIMIT),
     queueHealth(db, now),
   ]);
