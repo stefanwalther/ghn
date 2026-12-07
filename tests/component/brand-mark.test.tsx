@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { cleanup, screen } from "@testing-library/react";
+import { act, cleanup, screen } from "@testing-library/react";
 import { BrandMark } from "@/components/brand-mark";
+import { resetUIStore, useUIStore } from "@/lib/ui-store";
 import { renderWithQuery } from "./support/render-with-query";
 
 function stubConnection(body: object) {
@@ -12,6 +13,7 @@ function stubConnection(body: object) {
 beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
+  resetUIStore();
 });
 
 afterEach(() => {
@@ -63,5 +65,37 @@ describe("BrandMark", () => {
     expect(svgs).toHaveLength(2);
     expect(svgs[1]?.getAttribute("style")).toContain("var(--primary)");
     expect(svgs[1]?.querySelector("rect")).not.toBeNull();
+  });
+
+  test("shows the working bar while a global sync run is in flight", async () => {
+    stubConnection({
+      connected: true,
+      lastSyncAt: Date.now(),
+      pollIntervalSecs: 60,
+    });
+    const { container } = renderWithQuery(<BrandMark />);
+    expect(
+      await screen.findByRole("link", { name: /synced/ })
+    ).toBeInTheDocument();
+
+    let runId = 0;
+    act(() => {
+      runId = useUIStore.getState().beginSync("full");
+    });
+    expect(
+      await screen.findByRole("link", { name: /syncing/ })
+    ).toBeInTheDocument();
+    expect(container.querySelectorAll("svg")[1]?.querySelector("rect")).not.toBeNull();
+
+    act(() => {
+      useUIStore.getState().finishSync(runId, {
+        mode: "full",
+        ok: true,
+        error: null,
+      });
+    });
+    expect(
+      await screen.findByRole("link", { name: /synced/ })
+    ).toBeInTheDocument();
   });
 });
