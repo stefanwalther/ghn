@@ -150,4 +150,29 @@ describe("event queue feature flag", () => {
       eventQueue: false,
     });
   });
+
+  test("a failed toggle rolls back to the last confirmed value, not the default", () => {
+    localStorage.setItem(FEATURE_FLAGS_KEY, JSON.stringify({ eventQueue: true }));
+    const { result } = renderHook(() => useEventQueueEnabled());
+    expect(result.current.enabled).toBe(true);
+
+    // Storage breaks after the value was confirmed: both reads and
+    // writes fail, so a re-read would return the default off.
+    const broken = {
+      getItem: () => {
+        throw new Error("blocked");
+      },
+      setItem: () => {
+        throw new Error("blocked");
+      },
+      removeItem: () => {},
+    };
+    vi.stubGlobal("localStorage", broken);
+
+    act(() => {
+      result.current.setEnabled(false);
+    });
+
+    expect(result.current.enabled).toBe(true);
+  });
 });

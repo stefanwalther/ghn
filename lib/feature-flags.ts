@@ -73,15 +73,25 @@ export function useEventQueueEnabled(): {
 } {
   const [enabled, setEnabledState] = React.useState(false);
   const [mounted, setMounted] = React.useState(false);
+  /**
+   * Last value every reader agreed on. Storage reads can fail after
+   * writes did, so rollback restores this instead of re-reading storage
+   * and landing on the default.
+   */
+  const confirmedRef = React.useRef(false);
 
   React.useEffect(() => {
-    setEnabledState(readEventQueueEnabled());
+    const initial = readEventQueueEnabled();
+    confirmedRef.current = initial;
+    setEnabledState(initial);
     setMounted(true);
   }, []);
 
   React.useEffect(() => {
     function sync(): void {
-      setEnabledState(readEventQueueEnabled());
+      const current = readEventQueueEnabled();
+      confirmedRef.current = current;
+      setEnabledState(current);
     }
     function onStorage(e: StorageEvent): void {
       if (e.key === null || e.key === FEATURE_FLAGS_KEY) sync();
@@ -96,10 +106,14 @@ export function useEventQueueEnabled(): {
 
   const setEnabled = React.useCallback((next: boolean) => {
     setEnabledState(next);
-    if (!saveFeatureFlags({ ...loadFeatureFlags(), eventQueue: next })) {
+    if (saveFeatureFlags({ ...loadFeatureFlags(), eventQueue: next })) {
+      confirmedRef.current = next;
+    } else {
       // Storage refused the write, so nothing was broadcast and every
-      // other reader still holds the old value: revert to match them.
-      setEnabledState(readEventQueueEnabled());
+      // other reader still holds the last confirmed value: revert to it.
+      // Re-reading storage here could return the default when reads fail
+      // too, which would split this reader from the rest.
+      setEnabledState(confirmedRef.current);
     }
   }, []);
 
