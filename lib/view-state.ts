@@ -188,16 +188,6 @@ export function filtersEqual(a: InboxFilters, b: InboxFilters): boolean {
   );
 }
 
-export const PALETTE_LIMIT_DEFAULT = 400;
-export const PALETTE_LIMIT_MAX = 400;
-
-export function parsePaletteLimit(raw: string | null): number | null {
-  if (raw === null) return null;
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed)) return PALETTE_LIMIT_DEFAULT;
-  return Math.min(PALETTE_LIMIT_MAX, Math.max(1, parsed));
-}
-
 export function saveLastOpened(id: string): void {
   try {
     sessionStorage.setItem(LAST_OPENED_KEY, id);

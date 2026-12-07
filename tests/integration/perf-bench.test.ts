@@ -34,9 +34,14 @@ describe("one benchmark size", () => {
     ]) {
       expect(ms).toBeGreaterThanOrEqual(0);
     }
-    // Two identical mutes should leave one row. Without a unique index the
-    // conflict clause has nothing to conflict on.
-    expect(result.mutedRows).toBeGreaterThanOrEqual(1);
+    // Each sync writes inside a transaction, which is part of its run.
+    expect(result.upsertInsertLockMs).toBeGreaterThan(0);
+    expect(result.upsertInsertLockMs).toBeLessThanOrEqual(result.upsertInsertMs);
+    expect(result.upsertUpdateLockMs).toBeGreaterThan(0);
+    expect(result.upsertUpdateLockMs).toBeLessThanOrEqual(result.upsertUpdateMs);
+    // Two identical mutes leave one row: the unique index turns the second
+    // into a no-op.
+    expect(result.mutedRows).toBe(1);
   });
 });
 
@@ -54,6 +59,8 @@ describe("the report", () => {
         updated: 500,
         upsertInsertMs: 12.34,
         upsertUpdateMs: 5,
+        upsertInsertLockMs: 7.81,
+        upsertUpdateLockMs: 2,
         inboxItems: 425,
         inboxMs: 3.2,
         inboxBytes: 154_000,
@@ -67,6 +74,8 @@ describe("the report", () => {
     const lines = table.trim().split("\n");
     expect(lines).toHaveLength(3);
     expect(lines[0]).toContain("upsert insert");
+    expect(lines[0]).toContain("insert lock");
+    expect(lines[2]).toContain("7.8 ms");
     expect(lines[2]).toContain("500");
     expect(lines[2]).toContain("12.3 ms");
     expect(lines[2]).toContain("150.4 KB");

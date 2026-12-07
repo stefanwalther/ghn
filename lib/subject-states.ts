@@ -1,13 +1,13 @@
 import { and, eq, inArray, like, or } from "drizzle-orm";
 import { notifications, syncState } from "@/db/schema";
 import type { Db } from "@/db/client";
+import { writeTransaction, type Tx } from "@/db/tx";
 import { nowMs } from "@/lib/clock";
 import {
   apiBases,
   fetchThread,
 } from "@/lib/github";
-import { chunkIds } from "@/lib/queue";
-import { mapWithLimit } from "@/lib/sync";
+import { chunkIds, mapWithLimit } from "@/lib/batch";
 import { readSubjectRetries } from "@/lib/subject-retries";
 
 const API_VERSION = "2022-11-28";
@@ -397,37 +397,29 @@ async function readPendingThreadChecks(
   return pending;
 }
 
-async function writePendingThreadCheck(
-  db: Db,
-  entry: PendingThreadCheck
-): Promise<void> {
+function writePendingThreadCheck(tx: Tx, entry: PendingThreadCheck): void {
   const key = `${THREAD_CHECK_PREFIX}${entry.id}`;
   const value = JSON.stringify(entry);
-  await db
-    .insert(syncState)
+  tx.insert(syncState)
     .values({ key, value })
-    .onConflictDoUpdate({ target: syncState.key, set: { value } });
+    .onConflictDoUpdate({ target: syncState.key, set: { value } })
+    .run();
 }
 
-async function deletePendingThreadChecks(db: Db, ids: string[]): Promise<void> {
-  if (ids.length === 0) return;
+function deletePendingThreadChecks(tx: Tx, ids: string[]): void {
   for (const chunk of chunkIds(ids)) {
     const keys = chunk.map((id) => `${THREAD_CHECK_PREFIX}${id}`);
-    await db.delete(syncState).where(inArray(syncState.key, keys));
+    tx.delete(syncState).where(inArray(syncState.key, keys)).run();
   }
 }
 
-async function scheduleThreadCheckRetry(
-  db: Db,
-  entry: PendingThreadCheck,
-  now: number
-): Promise<void> {
+function scheduleThreadCheckRetry(tx: Tx, entry: PendingThreadCheck, now: number): void {
   const nextAttempts = entry.attempts + 1;
   if (nextAttempts >= MAX_THREAD_CHECK_ATTEMPTS) {
-    await deletePendingThreadChecks(db, [entry.id]);
+    deletePendingThreadChecks(tx, [entry.id]);
     return;
   }
-  await writePendingThreadCheck(db, {
+  writePendingThreadCheck(tx, {
     id: entry.id,
     attempts: nextAttempts,
     nextAttemptAt: now + threadCheckDelay(nextAttempts),
@@ -463,29 +455,33 @@ export async function applyActiveSubjectUpdates(
       excluded.add(id);
     }
 
-    for (const [id, next] of prefetched.states) {
-      if (excluded.has(id)) continue;
-      const row = prefetched.rowsById.get(id);
-      if (!row) continue;
-      const nextPrMerged = row.subjectType === "PullRequest" && next.merged ? 1 : 0;
-      const changed =
-        row.subjectState !== next.state || (row.prMerged ?? 0) !== nextPrMerged;
-      if (!changed) continue;
-      const saved = await db
-        .update(notifications)
-        .set({
-          subjectState: next.state,
-          prMerged: nextPrMerged,
-        })
-        .where(and(eq(notifications.id, id), eq(notifications.isDone, 0)))
-        .returning({ id: notifications.id });
-      if (saved.length > 0) {
-        updated += 1;
-        if (row.isRead === 0 && (row.localUnread ?? 0) === 0) {
-          newlyChangedUnreadIds.push(id);
+    // Every state change commits together.
+    writeTransaction(db, (tx) => {
+      for (const [id, next] of prefetched.states) {
+        if (excluded.has(id)) continue;
+        const row = prefetched.rowsById.get(id);
+        if (!row) continue;
+        const nextPrMerged = row.subjectType === "PullRequest" && next.merged ? 1 : 0;
+        const changed =
+          row.subjectState !== next.state || (row.prMerged ?? 0) !== nextPrMerged;
+        if (!changed) continue;
+        const saved = tx
+          .update(notifications)
+          .set({
+            subjectState: next.state,
+            prMerged: nextPrMerged,
+          })
+          .where(and(eq(notifications.id, id), eq(notifications.isDone, 0)))
+          .returning({ id: notifications.id })
+          .all();
+        if (saved.length > 0) {
+          updated += 1;
+          if (row.isRead === 0 && (row.localUnread ?? 0) === 0) {
+            newlyChangedUnreadIds.push(id);
+          }
         }
       }
-    }
+    });
   }
 
   const pendingChecks = await readPendingThreadChecks(db);
@@ -540,49 +536,54 @@ export async function applyActiveSubjectUpdates(
     }
   }
 
-  await deletePendingThreadChecks(db, obsoleteIds);
-
-  due.sort((a, b) => a.nextAttemptAt - b.nextAttemptAt);
+  // Ties break on the id so the checks that overflow do not depend on the
+  // order the query plan happens to return rows in.
+  due.sort((a, b) => a.nextAttemptAt - b.nextAttemptAt || a.id.localeCompare(b.id));
 
   const maxThreadChecks = Math.max(0, opts?.maxThreadChecks ?? DEFAULT_MAX_THREAD_CHECKS);
   const toCheck = due.slice(0, maxThreadChecks);
-  for (const overflow of due.slice(maxThreadChecks)) {
-    await writePendingThreadCheck(db, overflow);
-  }
+  const overflow = due.slice(maxThreadChecks);
+
+  // GitHub answers every check first; the bookkeeping and the results then
+  // commit together.
+  const checks = await mapWithLimit(toCheck, 6, async (entry) => ({
+    entry,
+    fetched: await fetchThread(token, entry.id),
+  }));
 
   let threadsSynced = 0;
-
-  if (toCheck.length > 0) {
-    await mapWithLimit(toCheck, 6, async (entry) => {
-      const fetched = await fetchThread(token, entry.id);
+  writeTransaction(db, (tx) => {
+    deletePendingThreadChecks(tx, obsoleteIds);
+    for (const entry of overflow) writePendingThreadCheck(tx, entry);
+    for (const { entry, fetched } of checks) {
       if (!fetched.ok) {
         if (fetched.status === 404) {
-          const marked = await db
+          const marked = tx
             .update(notifications)
             .set({ isDone: 1 })
             .where(and(eq(notifications.id, entry.id), eq(notifications.localUnread, 0)))
-            .returning({ id: notifications.id });
+            .returning({ id: notifications.id })
+            .all();
           if (marked.length > 0) threadsSynced += 1;
-          await deletePendingThreadChecks(db, [entry.id]);
-          return;
+          deletePendingThreadChecks(tx, [entry.id]);
+          continue;
         }
-        await scheduleThreadCheckRetry(db, entry, now);
-        return;
+        scheduleThreadCheckRetry(tx, entry, now);
+        continue;
       }
       if (!fetched.data) {
-        await scheduleThreadCheckRetry(db, entry, now);
-        return;
+        scheduleThreadCheckRetry(tx, entry, now);
+        continue;
       }
       const thread = fetched.data;
-      const isRead = thread.unread ? 0 : 1;
-      const saved = await db
+      const saved = tx
         .update(notifications)
         .set({
           subject: thread.subjectTitle.slice(0, 200) || "Untitled",
           reason: thread.reason,
           createdAt: thread.updatedAt,
           githubUpdatedAt: thread.updatedAt,
-          isRead,
+          isRead: thread.unread ? 0 : 1,
         })
         .where(
           and(
@@ -591,11 +592,12 @@ export async function applyActiveSubjectUpdates(
             eq(notifications.localUnread, 0)
           )
         )
-        .returning({ id: notifications.id });
+        .returning({ id: notifications.id })
+        .all();
       if (saved.length > 0) threadsSynced += 1;
-      await deletePendingThreadChecks(db, [entry.id]);
-    });
-  }
+      deletePendingThreadChecks(tx, [entry.id]);
+    }
+  });
 
   return { checked: prefetched.checked, updated, threadsSynced };
 }

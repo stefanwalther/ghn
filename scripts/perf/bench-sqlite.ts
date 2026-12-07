@@ -8,6 +8,9 @@
  *
  *   upsert insert   a first sync writing every thread into an empty inbox
  *   upsert update   a second sync touching every thread again
+ *   insert lock     how long the first sync holds the write lock: the
+ *   update lock     time inside its write transactions, which is all the
+ *                   time other writers wait (readers never wait in WAL)
  *   inbox GET       the median time of `GET /api/notifications`, and its
  *                   JSON payload size
  *   drain           draining a queue of "done" intents against a remote
@@ -49,6 +52,9 @@ export interface BenchResult {
   updated: number;
   upsertInsertMs: number;
   upsertUpdateMs: number;
+  /** Time inside write transactions, which is what blocks other writers. */
+  upsertInsertLockMs: number;
+  upsertUpdateLockMs: number;
   inboxItems: number;
   inboxMs: number;
   inboxBytes: number;
@@ -105,6 +111,30 @@ async function timed<T>(fn: () => Promise<T>): Promise<{ ms: number; value: T }>
   return { ms: performance.now() - start, value };
 }
 
+/**
+ * Runs `fn` and adds up the time spent inside `db.transaction`, which is
+ * how long `fn` held the write lock.
+ */
+async function lockHeld<T>(db: Db, fn: () => Promise<T>): Promise<{ ms: number; value: T }> {
+  const original = db.transaction;
+  let held = 0;
+  const timedTransaction = function (this: Db, ...args: Parameters<Db["transaction"]>) {
+    const start = performance.now();
+    try {
+      return original.apply(this, args);
+    } finally {
+      held += performance.now() - start;
+    }
+  };
+  Object.defineProperty(db, "transaction", { value: timedTransaction, configurable: true });
+  try {
+    const value = await fn();
+    return { ms: held, value };
+  } finally {
+    delete (db as { transaction?: unknown }).transaction;
+  }
+}
+
 /** Runs every in-process phase at one size. */
 export async function benchSize(db: Db, size: number): Promise<BenchResult> {
   const dataset = buildSyntheticDataset(benchSpec(size), PERF_NOW);
@@ -123,9 +153,15 @@ export async function benchSize(db: Db, size: number): Promise<BenchResult> {
   // thread again.
   await clearTables(db);
   const first = dataset.items.map((item) => toThread(item, item.createdAt));
-  const insert = await timed(() => upsertThreads(db, first, "acme", PERF_NOW, resolve));
+  const insertLock = await lockHeld(db, () =>
+    timed(() => upsertThreads(db, first, "acme", PERF_NOW, resolve))
+  );
+  const insert = insertLock.value;
   const second = dataset.items.map((item) => toThread(item, item.createdAt + 60_000));
-  const update = await timed(() => upsertThreads(db, second, "acme", PERF_NOW, resolve));
+  const updateLock = await lockHeld(db, () =>
+    timed(() => upsertThreads(db, second, "acme", PERF_NOW, resolve))
+  );
+  const update = updateLock.value;
 
   // The inbox read, against the seeded shape the browser profile uses.
   await clearTables(db);
@@ -167,6 +203,8 @@ export async function benchSize(db: Db, size: number): Promise<BenchResult> {
     updated: update.value.upserted,
     upsertInsertMs: insert.ms,
     upsertUpdateMs: update.ms,
+    upsertInsertLockMs: insertLock.ms,
+    upsertUpdateLockMs: updateLock.ms,
     inboxItems: inbox.mainFlow.length,
     inboxMs: median(inboxTimes),
     inboxBytes: Buffer.byteLength(body),
@@ -244,6 +282,8 @@ export function formatTable(results: BenchResult[]): string {
     "size",
     "upsert insert",
     "upsert update",
+    "insert lock",
+    "update lock",
     "inbox GET",
     "inbox JSON",
     "drain",
@@ -254,6 +294,8 @@ export function formatTable(results: BenchResult[]): string {
     String(r.size),
     formatMs(r.upsertInsertMs),
     formatMs(r.upsertUpdateMs),
+    formatMs(r.upsertInsertLockMs),
+    formatMs(r.upsertUpdateLockMs),
     formatMs(r.inboxMs),
     formatBytes(r.inboxBytes),
     `${formatMs(r.drainMs)} (${r.drained})`,

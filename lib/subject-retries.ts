@@ -1,6 +1,7 @@
 import { and, eq, like, sql } from "drizzle-orm";
 import { notifications, syncState } from "@/db/schema";
 import type { Db } from "@/db/client";
+import { writeTransaction, type Tx } from "@/db/tx";
 import type { GhThread, SubjectSnapshot } from "@/lib/github";
 
 const PREFIX = "subjectRetry:";
@@ -47,30 +48,39 @@ export async function readSubjectRetries(db: Db) {
   return retries;
 }
 
-/** One record per notification, with compare-and-swap writes across overlapping syncs. */
-export async function recordSubjectResolution(db: Db, thread: GhThread, ok: boolean, now: number) {
+/**
+ * Records how one subject lookup went, inside the caller's write
+ * transaction: a lookup that failed for the newest version of a thread
+ * leaves a retry record, and anything that settles the thread removes it.
+ * One record per notification; a record for a newer version wins.
+ */
+export function recordSubjectResolutionInTx(tx: Tx, thread: GhThread, ok: boolean, now: number): void {
   const key = `${PREFIX}${thread.id}`;
+  const stored = tx.select().from(syncState).where(eq(syncState.key, key)).get();
+  const previous = stored ? parseRetry(stored.value) : null;
+  if (previous && previous.thread.updatedAt > thread.updatedAt) return;
+  const row = tx
+    .select({ isDone: notifications.isDone, githubUpdatedAt: notifications.githubUpdatedAt })
+    .from(notifications)
+    .where(eq(notifications.id, thread.id))
+    .get();
   const nonResolvable = !thread.subjectApiUrl.trim();
-  for (;;) {
-    const [stored] = await db.select().from(syncState).where(eq(syncState.key, key));
-    const previous = stored ? parseRetry(stored.value) : null;
-    if (previous && previous.thread.updatedAt > thread.updatedAt) return;
-    const [row] = await db.select().from(notifications).where(eq(notifications.id, thread.id));
-    if (ok || nonResolvable || !row || row.isDone === 1 || (row.githubUpdatedAt ?? -1) >= thread.updatedAt) {
-      if (!stored) return;
-      const removed = await db.delete(syncState)
-        .where(and(eq(syncState.key, key), eq(syncState.value, stored.value))).returning({ key: syncState.key });
-      if (removed.length) return;
-      continue;
-    }
-    const attempts = previous?.thread.updatedAt === thread.updatedAt ? previous.attempts + 1 : 1;
-    const value = JSON.stringify({ thread, attempts, nextAttemptAt: now + retryDelay(attempts) });
-    const saved = stored
-      ? await db.update(syncState).set({ value })
-        .where(and(eq(syncState.key, key), eq(syncState.value, stored.value))).returning({ key: syncState.key })
-      : await db.insert(syncState).values({ key, value }).onConflictDoNothing().returning({ key: syncState.key });
-    if (saved.length) return;
+  if (ok || nonResolvable || !row || row.isDone === 1 || (row.githubUpdatedAt ?? -1) >= thread.updatedAt) {
+    if (stored) tx.delete(syncState).where(eq(syncState.key, key)).run();
+    return;
   }
+  const attempts = previous?.thread.updatedAt === thread.updatedAt ? previous.attempts + 1 : 1;
+  const value = JSON.stringify({ thread, attempts, nextAttemptAt: now + retryDelay(attempts) });
+  if (stored) {
+    tx.update(syncState).set({ value }).where(eq(syncState.key, key)).run();
+  } else {
+    tx.insert(syncState).values({ key, value }).run();
+  }
+}
+
+/** `recordSubjectResolutionInTx` in a write transaction of its own. */
+export async function recordSubjectResolution(db: Db, thread: GhThread, ok: boolean, now: number) {
+  writeTransaction(db, (tx) => recordSubjectResolutionInTx(tx, thread, ok, now));
 }
 
 /** Run only after the global poll gate, including on empty and 304 listings. */

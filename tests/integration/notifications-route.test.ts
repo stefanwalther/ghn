@@ -1,15 +1,17 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { eq, inArray } from "drizzle-orm";
-import { db } from "../support/db-client.node";
+import { db, sqlite } from "../support/db-client.node";
 import { seedTestDataset } from "../support/fixtures";
 import { withEnv } from "../support/test-env";
 import { notifications, repositories, syncState, writebackQueue } from "@/db/schema";
 import { writeSyncState } from "@/lib/sync";
 import { buildSeedNotifications } from "@/lib/seed-data";
+import { inboxPageQuery } from "@/lib/notifications-query";
+import { parseInboxFilters } from "@/lib/view-state";
 
 vi.mock("@/db/client", async () => {
   const mod = await import("../support/db-client.node");
-  return { db: mod.db };
+  return { db: mod.db, sqlite: mod.sqlite };
 });
 
 /**
@@ -73,6 +75,9 @@ interface InboxResponse {
   lastSyncAt: number | null;
   stale: boolean;
   queueDepth: number;
+  totalCount: number;
+  hasMore: boolean;
+  nextCursor: string | null;
   mainFlow: InboxItem[];
   collapsedSection: CollapsedGroup[];
   facets: { types: TypeFacet[]; repos: RepoFacet[] };
@@ -561,5 +566,153 @@ describe("mute beats rhythm without flipping done", () => {
 
     const rows = await db.select().from(notifications);
     expect(rows.every((row) => row.isDone === 0)).toBe(true);
+  });
+});
+
+/** Adds `count` open rows to the immediate acme/web repository. */
+async function addMainRows(count: number): Promise<void> {
+  const rows = Array.from({ length: count }, (_, i) => ({
+    id: `extra_${String(i).padStart(4, "0")}`,
+    repositoryId: "acme--web",
+    subject: `Extra ${i}`,
+    reason: "mention",
+    // Every third row shares its creation time with the row before, so
+    // the id decides their order.
+    createdAt: NOW - 60_000 * (i - (i % 3 === 2 ? 1 : 0)),
+    sourceUrl: `https://github.com/acme/web/issues/${1000 + i}`,
+  }));
+  for (let i = 0; i < rows.length; i += 200) {
+    await db.insert(notifications).values(rows.slice(i, i + 200));
+  }
+}
+
+async function loadRaw(query: string): Promise<Response> {
+  const { GET } = await import("@/app/api/notifications/route");
+  return GET(new Request(`http://localhost/api/notifications${query}`));
+}
+
+function expectNewestFirst(items: InboxItem[]): void {
+  for (let i = 1; i < items.length; i++) {
+    const a = items[i - 1]!;
+    const b = items[i]!;
+    expect(a.createdAt > b.createdAt || (a.createdAt === b.createdAt && a.id > b.id)).toBe(true);
+  }
+}
+
+describe("pages of the main flow", () => {
+  test("an inbox of up to 200 rows comes back whole on the first page", async () => {
+    const body = await load();
+    expect(body.mainFlow).toHaveLength(30);
+    expect(body.totalCount).toBe(30);
+    expect(body.hasMore).toBe(false);
+    expect(body.nextCursor).toBeNull();
+  });
+
+  test("a page holds 200 rows by default and the cursor continues after it", async () => {
+    await addMainRows(230);
+    const first = await load();
+    expect(first.mainFlow).toHaveLength(200);
+    expect(first.totalCount).toBe(260);
+    expect(first.hasMore).toBe(true);
+    expect(first.nextCursor).toMatch(/^[A-Za-z0-9_-]+$/);
+
+    const second = await load(`?cursor=${first.nextCursor}`);
+    expect(second.mainFlow).toHaveLength(60);
+    expect(second.totalCount).toBe(260);
+    expect(second.hasMore).toBe(false);
+    expect(second.nextCursor).toBeNull();
+
+    const all = [...first.mainFlow, ...second.mainFlow];
+    expect(new Set(all.map((item) => item.id)).size).toBe(260);
+    expectNewestFirst(all);
+  });
+
+  test("the limit is clamped to 1..400", async () => {
+    await addMainRows(450);
+    expect((await load("?limit=0")).mainFlow).toHaveLength(1);
+    expect((await load("?limit=1000")).mainFlow).toHaveLength(400);
+    expect((await load("?limit=37")).mainFlow).toHaveLength(37);
+    expect((await load("?limit=lots")).mainFlow).toHaveLength(200);
+  });
+
+  test.each([
+    ["not base64url", "nope!"],
+    ["not a cursor", Buffer.from("{}").toString("base64url")],
+    ["an empty value", ""],
+  ])("a cursor that is %s answers 400", async (_name, cursor) => {
+    const res = await loadRaw(`?cursor=${encodeURIComponent(cursor)}`);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "invalid cursor" });
+  });
+
+  test("marking rows done between pages leaves no gap and no repeat", async () => {
+    const order = (await load()).mainFlow.map((item) => item.id);
+    const markedBeforeSeen = new Set<string>();
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: InboxResponse = await load(
+        `?limit=7${cursor === null ? "" : `&cursor=${cursor}`}`
+      );
+      seen.push(...page.mainFlow.map((item) => item.id));
+      cursor = page.nextCursor;
+      // Between pages, mark one row already shown and one still ahead done.
+      const shown = seen[seen.length - 1];
+      const ahead = order.find((id) => !seen.includes(id) && !markedBeforeSeen.has(id));
+      const doneIds = [shown, ahead].filter((id): id is string => id !== undefined);
+      if (ahead) markedBeforeSeen.add(ahead);
+      if (doneIds.length > 0) {
+        await db.update(notifications).set({ isDone: 1 }).where(inArray(notifications.id, doneIds));
+      }
+    } while (cursor !== null);
+
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen).toEqual(order.filter((id) => !markedBeforeSeen.has(id)));
+  });
+
+  test("every page carries the facets, digest groups and total of the whole inbox", async () => {
+    await addMainRows(20);
+    const whole = await load("?limit=400");
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const page: InboxResponse = await load(
+        `?limit=9${cursor === null ? "" : `&cursor=${cursor}`}`
+      );
+      expect(page.totalCount).toBe(50);
+      expect(page.facets).toEqual(whole.facets);
+      expect(page.collapsedSection).toEqual(whole.collapsedSection);
+      cursor = page.nextCursor;
+      pages += 1;
+    } while (cursor !== null);
+    expect(pages).toBe(6);
+    expect(typeCount(whole.facets, "all")).toBe(50);
+    expect(whole.collapsedSection.reduce((n, g) => n + g.pendingCount, 0)).toBe(170);
+  });
+});
+
+describe("the page query plan", () => {
+  function plan(query: string): string {
+    const built = inboxPageQuery(
+      db,
+      { filters: parseInboxFilters(new URLSearchParams(query)), now: NOW },
+      { limit: 200, cursor: { createdAt: NOW, id: "n_100" } }
+    ).toSQL();
+    const rows = sqlite
+      .prepare(`EXPLAIN QUERY PLAN ${built.sql}`)
+      .all(...(built.params as never[])) as Array<{ detail: string }>;
+    return rows.map((row) => row.detail).join("\n");
+  }
+
+  test("the open inbox walks the done and created index in order", () => {
+    const detail = plan("");
+    expect(detail).toMatch(/notifications USING (COVERING )?INDEX notifications_done_created_idx \(is_done=\? AND \(created_at,id\)<\(\?,\?\)\)/);
+    expect(detail).not.toContain("TEMP B-TREE");
+  });
+
+  test("one repository walks the repository index in order", () => {
+    const detail = plan("repo=acme--web");
+    expect(detail).toMatch(/notifications USING (COVERING )?INDEX notifications_repo_done_created_idx \(repository_id=\? AND is_done=\? AND \(created_at,id\)<\(\?,\?\)\)/);
+    expect(detail).not.toContain("TEMP B-TREE");
   });
 });

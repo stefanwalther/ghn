@@ -1,5 +1,6 @@
 import { and, asc, count, eq, gt, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
 import { writebackQueue } from "@/db/schema";
+import { writeTransaction } from "@/db/tx";
 import type { Db } from "@/db/client";
 import {
   markThreadDone,
@@ -7,7 +8,7 @@ import {
   setSubscriptionIgnored,
   type GhResult,
 } from "@/lib/github";
-import { mapWithLimit } from "@/lib/sync";
+import { chunkIds, mapWithLimit } from "@/lib/batch";
 
 export type WritebackAction = "done" | "read" | "unsubscribe";
 
@@ -41,14 +42,6 @@ async function withDrainLock<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/** SQLite-friendly chunking for large id lists (variable cap + fast batches). */
-export const QUEUE_CHUNK_SIZE = 200;
-
-export function chunkIds(ids: string[], size: number = QUEUE_CHUNK_SIZE): string[][] {
-  const out: string[][] = [];
-  for (let i = 0; i < ids.length; i += size) out.push(ids.slice(i, i + size));
-  return out;
-}
 
 export async function enqueueWriteback(
   db: Db,
@@ -323,45 +316,46 @@ export async function drainQueue(
   let succeeded = 0;
   let failed = 0;
   const succeededItems: { threadId: string; action: WritebackAction }[] = [];
-  for (const [idx, row] of rows.entries()) {
-    const result = results[idx];
-    if (result === undefined) continue;
-    if (result.ok) {
-      // The intent may have been withdrawn mid-drain: mark-unread deletes
-      // the queue row and clears isDone locally. Reporting this stale
-      // success would let the sync heal set isDone back to 1, reversing
-      // the newer user action.
-      const stillQueued = await db
-        .select({ id: writebackQueue.id })
-        .from(writebackQueue)
-        .where(eq(writebackQueue.id, row.id));
-      if (stillQueued.length === 0) continue;
-      await db.delete(writebackQueue).where(eq(writebackQueue.id, row.id));
-      processed += 1;
-      succeeded += 1;
-      succeededItems.push({ threadId: row.threadId, action: row.action as WritebackAction });
-    } else if (isTerminalStatus(result.status)) {
-      // The thread is gone and will never drain: drop the row so it
-      // stops inflating every later sync.
-      const stillQueued = await db
-        .select({ id: writebackQueue.id })
-        .from(writebackQueue)
-        .where(eq(writebackQueue.id, row.id));
-      if (stillQueued.length === 0) continue;
-      await db.delete(writebackQueue).where(eq(writebackQueue.id, row.id));
-      processed += 1;
-    } else {
-      await db
-        .update(writebackQueue)
-        .set({
-          attempts: sql`${writebackQueue.attempts} + 1`,
-          lastError: result.reason ?? "unknown",
-        })
-        .where(eq(writebackQueue.id, row.id));
-      processed += 1;
-      failed += 1;
+  // Every result commits together once GitHub has answered. One prepared
+  // statement per kind of write, run per row: building the SQL again for
+  // every row would hold the write lock several times longer.
+  writeTransaction(db, (tx) => {
+    const remove = tx
+      .delete(writebackQueue)
+      .where(eq(writebackQueue.id, sql.placeholder("id")))
+      .returning({ id: writebackQueue.id })
+      .prepare();
+    const retry = tx
+      .update(writebackQueue)
+      .set({
+        attempts: sql`${writebackQueue.attempts} + 1`,
+        lastError: sql`${sql.placeholder("lastError")}`,
+      })
+      .where(eq(writebackQueue.id, sql.placeholder("id")))
+      .prepare();
+    for (const [idx, row] of rows.entries()) {
+      const result = results[idx];
+      if (result === undefined) continue;
+      if (result.ok || isTerminalStatus(result.status)) {
+        // A successful push is done; a thread that is gone will never
+        // drain, so its row goes too. Either way the row may already be
+        // gone: mark-unread deletes it and clears isDone locally, and
+        // reporting that stale success would let the sync heal set isDone
+        // back to 1, reversing the newer user action.
+        const removed = remove.all({ id: row.id });
+        if (removed.length === 0) continue;
+        processed += 1;
+        if (result.ok) {
+          succeeded += 1;
+          succeededItems.push({ threadId: row.threadId, action: row.action as WritebackAction });
+        }
+      } else {
+        retry.run({ id: row.id, lastError: result.reason ?? "unknown" });
+        processed += 1;
+        failed += 1;
+      }
     }
-  }
+  });
   return { processed, succeeded, failed, succeededItems };
   });
 }

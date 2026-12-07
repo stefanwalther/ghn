@@ -53,8 +53,6 @@ function repoFacets(count: number) {
     quiet: 0,
     pending: 2,
     unread: 1,
-    readable: 1,
-    pendingAll: 2,
     isSnoozed: false,
     rhythm: "immediate",
   }));

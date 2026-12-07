@@ -74,14 +74,27 @@ function ageLabel(createdAt: number): string {
   return `${Math.round(hours / 24)}d ago`;
 }
 
+const countFormat = new Intl.NumberFormat("en-US");
+
+/** "12 items", or "Showing 200 of 1,700 items" while more rows wait to load. */
+export function itemCountLabel(loaded: number, total: number = loaded): string {
+  if (total > loaded) {
+    return `Showing ${countFormat.format(loaded)} of ${countFormat.format(total)} items`;
+  }
+  return `${countFormat.format(loaded)} ${loaded === 1 ? "item" : "items"}`;
+}
+
 export function ListToolbar({
   items,
+  totalCount,
   selected,
   showHints,
   onToggleAll,
   onQuickSelect,
 }: {
   items: InboxItem[];
+  /** Every matching row, loaded or not. Defaults to the loaded rows. */
+  totalCount?: number;
   selected: Set<string>;
   showHints: boolean;
   onToggleAll: () => void;
@@ -98,7 +111,7 @@ export function ListToolbar({
         aria-label="Select all visible"
       />
       <span className="text-xs text-muted-foreground">
-        {items.length} {items.length === 1 ? "item" : "items"}
+        {itemCountLabel(items.length, totalCount)}
       </span>
       <span className="ml-auto flex items-center gap-1">
         {showHints ? (
@@ -154,6 +167,7 @@ export function NotificationList({
   onQuickSelect,
   onMenuAction,
   onOpen,
+  onReachRow,
   hideToolbar,
   ref,
 }: {
@@ -169,6 +183,8 @@ export function NotificationList({
   onQuickSelect: (reason: string) => void;
   onMenuAction: (item: InboxItem, action: ItemMenuAction) => void;
   onOpen: (item: InboxItem) => void;
+  /** Reports the last row the list renders whenever it changes. */
+  onReachRow?: (index: number) => void;
   hideToolbar?: boolean;
   ref?: React.Ref<NotificationListHandle>;
 }) {
@@ -222,6 +238,15 @@ export function NotificationList({
     estimateSize: ROW_ESTIMATE,
     getItemKey,
   });
+
+  // The last rendered row, overscan included, tells the caller how close
+  // the reader is to the end of the loaded rows.
+  const lastRendered = virtualizer
+    ? (virtualizer.getVirtualItems().at(-1)?.index ?? -1)
+    : items.length - 1;
+  React.useEffect(() => {
+    if (lastRendered >= 0) onReachRow?.(lastRendered);
+  }, [lastRendered, onReachRow]);
 
   // Keyboard stepping can target a row outside the rendered window. Remember
   // it, scroll it in, and finish after the render that mounts it.

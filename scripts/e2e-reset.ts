@@ -67,5 +67,27 @@ db.insert(syncState)
   .onConflictDoUpdate({ target: syncState.key, set: { value: "1" } })
   .run();
 
-console.log(JSON.stringify({ path, ...result }));
+// Pagination checks need an inbox longer than one 200-row page. These rows
+// go to the immediate acme/web repository and are older than every seeded
+// row, so the seeded list order stays as it is. Their ids do not start with
+// "n_", so the first sync's seed cleanup leaves them alone.
+const extraRows = Number.parseInt(process.env.GHN_E2E_EXTRA_ROWS ?? "0", 10) || 0;
+if (extraRows > 0) {
+  const oldest = nowMs() - 1000 * 24 * 60 * 60 * 1000;
+  const rows = Array.from({ length: extraRows }, (_, i) => ({
+    id: `p_${String(i).padStart(3, "0")}`,
+    repositoryId: "acme--web",
+    subject: `Paged item ${i}`,
+    subjectType: "Issue",
+    subjectState: "open",
+    reason: "subscribed",
+    createdAt: oldest - i * 60_000,
+    sourceUrl: `https://github.com/acme/web/issues/${5000 + i}`,
+  }));
+  for (let i = 0; i < rows.length; i += 200) {
+    db.insert(schema.notifications).values(rows.slice(i, i + 200)).run();
+  }
+}
+
+console.log(JSON.stringify({ path, ...result, extraRows }));
 sqlite.close();

@@ -1,220 +1,35 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
-import { notifications, repositories } from "@/db/schema";
-import { formatDueDate, isDue } from "@/lib/digest";
-import { formatSnoozeUntil, isSnoozed } from "@/lib/snooze";
-import { isClosedItem, isMergedItem, matchAnyAge, matchesAnyTypeFilter, TYPE_FILTERS } from "@/lib/filters";
+import { decodeCursor, parsePageLimit, readInboxPage } from "@/lib/notifications-query";
 import { parseInboxFilters } from "@/lib/view-state";
-import { parsePaletteLimit } from "@/lib/view-state";
 import { readSyncStatus } from "@/lib/sync";
 import { failedWritebackDepth } from "@/lib/queue";
 
 export const dynamic = "force-dynamic";
 
+/**
+ * One page of the inbox. `limit` sets the page size (1..400, 200 by
+ * default) and `cursor` continues from the `nextCursor` of the page before.
+ * The facets, the digest groups and `totalCount` cover every matching row
+ * on every page.
+ */
 export async function GET(request: Request) {
   const { db } = await import("@/db/client");
   const url = new URL(request.url);
-  const parsed = parseInboxFilters(url.searchParams);
-  const repoSet = new Set(parsed.repos);
-  const hasUnread = parsed.states.includes("unread");
-  const hasDone = parsed.states.includes("done");
-  const isAllStates = hasUnread && hasDone;
-  const isDoneOnly = hasDone && !hasUnread;
-  const typeSet = parsed.types;
-  const ageSet = parsed.ages;
-  const limit = parsePaletteLimit(url.searchParams.get("limit"));
+  const rawCursor = url.searchParams.get("cursor");
+  const cursor = rawCursor === null ? null : decodeCursor(rawCursor);
+  if (rawCursor !== null && cursor === null) {
+    return NextResponse.json({ error: "invalid cursor" }, { status: 400 });
+  }
+  const filters = parseInboxFilters(url.searchParams);
+  const limit = parsePageLimit(url.searchParams.get("limit"));
   const now = nowMs();
 
-  const repos = await db.select().from(repositories);
-  const reposById = new Map(repos.map((r) => [r.id, r]));
   const { lastSyncAt, stale } = await readSyncStatus(db, now);
   // Only pushes that already failed are waiting on GitHub. Rows queued by a
   // triage action a moment ago are still being delivered in the background.
-  const pendingPushes = await failedWritebackDepth(db);
+  const queueDepth = await failedWritebackDepth(db);
+  const page = await readInboxPage(db, { filters, now }, { limit, cursor });
 
-  const rows = await db.select().from(notifications);
-  const repoName = (id: string) => reposById.get(id)?.fullName ?? id;
-
-  const matchRepo = (n: (typeof rows)[number]) =>
-    repoSet.size === 0 || repoSet.has(n.repositoryId);
-  const matchStateFn = (isDone: number) =>
-    isAllStates ? true : isDoneOnly ? isDone === 1 : isDone === 0;
-  const matchType = (n: (typeof rows)[number]) =>
-    matchesAnyTypeFilter(n.reason, n.subjectType, typeSet, {
-      prMerged: (n.prMerged ?? 0) === 1,
-      subjectState: n.subjectState ?? null,
-    });
-  const matchAgeFn = (n: (typeof rows)[number]) => matchAnyAge(n.createdAt, now, ageSet);
-
-  const filtered = rows.filter(
-    (n) => matchStateFn(n.isDone) && matchRepo(n) && matchType(n) && matchAgeFn(n)
-  );
-
-  const matchState = matchStateFn;
-  const matchBase = (
-    n: (typeof rows)[number],
-    ignore: "type" | "repo" | "none"
-  ) =>
-    matchState(n.isDone) &&
-    (ignore === "repo" || matchRepo(n)) &&
-    (ignore === "type" || matchType(n)) &&
-    matchAgeFn(n);
-
-  const placement = (n: (typeof rows)[number]): "main" | "quiet" => {
-    if (n.isDone === 1) return "main";
-    const repo = reposById.get(n.repositoryId);
-    if (!repo) return "main";
-    if (isSnoozed(repo.snoozedUntil, now)) return "quiet";
-    return isDue(repo, now) ? "main" : "quiet";
-  };
-
-  const typeCounts = new Map<string, number>();
-  let pullRequestCount = 0;
-  let mergedCount = 0;
-  let closedCount = 0;
-  let totalMain = 0;
-  for (const n of rows) {
-    if (!matchBase(n, "type")) continue;
-    if (placement(n) !== "main") continue;
-    totalMain += 1;
-    typeCounts.set(n.reason, (typeCounts.get(n.reason) ?? 0) + 1);
-    if (n.subjectType === "PullRequest") pullRequestCount += 1;
-    const prMerged = (n.prMerged ?? 0) === 1;
-    const subjectState = n.subjectState ?? null;
-    if (isMergedItem({ reason: n.reason, prMerged })) mergedCount += 1;
-    if (isClosedItem({ reason: n.reason, prMerged, subjectState })) closedCount += 1;
-  }
-  const repoFacets = new Map<
-    string,
-    { main: number; quiet: number; pending: number; unread: number }
-  >();
-  // Actionable counts follow the active state, type, and age filters (while
-  // ignoring the repo filter) so sidebar menu counts match what repo bulk
-  // done/read will update, including quiet rows that match those filters.
-  for (const n of rows) {
-    if (!matchBase(n, "repo")) continue;
-    const entry = repoFacets.get(n.repositoryId) ?? {
-      main: 0,
-      quiet: 0,
-      pending: 0,
-      unread: 0,
-    };
-    entry[placement(n)] += 1;
-    if (n.isDone === 0) entry.pending += 1;
-    if (n.isRead === 0) entry.unread += 1;
-    repoFacets.set(n.repositoryId, entry);
-  }
-
-  const facets = {
-    types: TYPE_FILTERS.map((t) => ({
-      value: t.value,
-      label: t.label,
-      count:
-        t.value === "all"
-          ? totalMain
-          : t.value === "pull_request"
-            ? pullRequestCount
-            : t.value === "merged"
-              ? mergedCount
-              : t.value === "closed"
-                ? closedCount
-                : (typeCounts.get(t.value) ?? 0),
-    })),
-    repos: repos.map((r) => ({
-      id: r.id,
-      fullName: r.fullName,
-      main: repoFacets.get(r.id)?.main ?? 0,
-      quiet: repoFacets.get(r.id)?.quiet ?? 0,
-      pending: repoFacets.get(r.id)?.pending ?? 0,
-      unread: repoFacets.get(r.id)?.unread ?? 0,
-      isSnoozed: isSnoozed(r.snoozedUntil, now),
-      rhythm: r.rhythm,
-    })),
-  };
-
-  filtered.sort((a, b) => b.createdAt - a.createdAt);
-
-  const mainFlow: unknown[] = [];
-  const collapsedByRepo = new Map<
-    string,
-    { repositoryId: string; items: unknown[] }
-  >();
-
-  for (const n of filtered) {
-    if (n.isDone === 1) {
-      mainFlow.push({
-        id: n.id,
-        repositoryId: n.repositoryId,
-        repositoryName: repoName(n.repositoryId),
-        subject: n.subject,
-        subjectType: n.subjectType ?? null,
-        subjectState: n.subjectState ?? null,
-        reason: n.reason,
-        prMerged: (n.prMerged ?? 0) === 1,
-        createdAt: n.createdAt,
-        isRead: n.isRead,
-        isDone: n.isDone,
-        localUnread: n.localUnread === 1,
-        sourceUrl: n.sourceUrl,
-        due: true,
-        dueLabel: null,
-      });
-      continue;
-    }
-    const repo = reposById.get(n.repositoryId);
-    const snoozed = repo ? isSnoozed(repo.snoozedUntil, now) : false;
-    const due = (repo ? isDue(repo, now) : true) && !snoozed;
-    const justPromoted =
-      !!repo &&
-      repo.rhythm === "immediate" &&
-      repo.lastPromotedAt != null &&
-      now - repo.lastPromotedAt < 24 * 3600 * 1000;
-    const item = {
-      id: n.id,
-      repositoryId: n.repositoryId,
-      repositoryName: repoName(n.repositoryId),
-      subject: n.subject,
-      subjectType: n.subjectType ?? null,
-      subjectState: n.subjectState ?? null,
-      reason: n.reason,
-      prMerged: (n.prMerged ?? 0) === 1,
-      createdAt: n.createdAt,
-      isRead: n.isRead,
-      isDone: n.isDone,
-      localUnread: n.localUnread === 1,
-      sourceUrl: n.sourceUrl,
-      due,
-      dueLabel: repo && due && (repo.rhythm !== "immediate" || justPromoted) ? "Digest due" : null,
-    };
-    if (due) {
-      mainFlow.push(item);
-    } else {
-      const entry = collapsedByRepo.get(n.repositoryId) ?? {
-        repositoryId: n.repositoryId,
-        items: [],
-      };
-      (entry.items as unknown[]).push(item);
-      collapsedByRepo.set(n.repositoryId, entry);
-    }
-  }
-
-  const collapsedSection = [...collapsedByRepo.entries()].map(([id, entry]) => {
-    const repo = reposById.get(id);
-    const snoozed = repo ? isSnoozed(repo.snoozedUntil, now) : false;
-    const items = entry.items as Array<{ isRead?: number }>;
-    return {
-      repositoryId: id,
-      repositoryName: repo?.fullName ?? id,
-      rhythm: repo?.rhythm ?? "weekly",
-      nextDueAt: repo?.nextDueAt ?? null,
-      nextDueLabel: formatDueDate(repo?.nextDueAt ?? null),
-      pendingCount: items.length,
-      unreadCount: items.filter((i) => (i.isRead ?? 0) === 0).length,
-      items: isDoneOnly ? [] : [],
-      isSnoozed: snoozed,
-      snoozeLabel: formatSnoozeUntil(repo?.snoozedUntil ?? null, now),
-    };
-  });
-
-  return NextResponse.json({ now, lastSyncAt, stale, queueDepth: pendingPushes, mainFlow: limit !== null ? mainFlow.slice(0, limit) : mainFlow, collapsedSection, facets });
+  return NextResponse.json({ now, lastSyncAt, stale, queueDepth, ...page });
 }

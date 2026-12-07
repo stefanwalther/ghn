@@ -1,5 +1,5 @@
 import { beforeAll, beforeEach, afterAll, describe, expect, test, vi } from "vitest";
-import { db } from "../support/db-client.node";
+import { db, sqlite } from "../support/db-client.node";
 import { withEnv } from "../support/test-env";
 import {
   startGitHubStandIn,
@@ -9,7 +9,7 @@ import { contributionDays, syncState } from "@/db/schema";
 
 vi.mock("@/db/client", async () => {
   const mod = await import("../support/db-client.node");
-  return { db: mod.db };
+  return { db: mod.db, sqlite: mod.sqlite };
 });
 
 /**
@@ -88,6 +88,36 @@ describe("GET /api/contributions?days=N", () => {
 
     const rows = await db.select().from(contributionDays);
     expect(rows.map((r) => [r.date, r.count])).toEqual([["2026-01-09", 7]]);
+  });
+
+  test("the fetched range is stored in one transaction", async () => {
+    const statements: string[] = [];
+    const prepare = sqlite.prepare.bind(sqlite);
+    const exec = sqlite.exec.bind(sqlite);
+    const prepareSpy = vi.spyOn(sqlite, "prepare").mockImplementation((text: string) => {
+      statements.push(text);
+      return prepare(text);
+    });
+    const execSpy = vi.spyOn(sqlite, "exec").mockImplementation((text: string) => {
+      statements.push(text);
+      return exec(text);
+    });
+    try {
+      const { status } = await load("?days=180");
+      expect(status).toBe(200);
+    } finally {
+      prepareSpy.mockRestore();
+      execSpy.mockRestore();
+    }
+    const writes = statements.filter((text) => /^\s*insert into "contribution_days"/i.test(text));
+    expect(writes).toHaveLength(1);
+    const begin = statements.findIndex((text) => /^BEGIN/i.test(text));
+    const commit = statements.findIndex((text) => /^COMMIT/i.test(text));
+    expect(begin).toBeGreaterThanOrEqual(0);
+    expect(statements.indexOf(writes[0]!)).toBeGreaterThan(begin);
+    expect(statements.indexOf(writes[0]!)).toBeLessThan(commit);
+    // The stand-in reports one day of the range; the rest count as zero.
+    expect(await db.select().from(contributionDays)).toHaveLength(1);
   });
 
   test("serves a fully cached range without calling GitHub", async () => {

@@ -9,13 +9,13 @@ import {
   type BulkRepoScope,
 } from "@/lib/bulk";
 import { scheduleBackgroundDrain } from "@/lib/background-drain";
+import { chunkIds } from "@/lib/batch";
 import { matchAnyAge, matchesAnyTypeFilter } from "@/lib/filters";
-import { chunkIds, enqueueWritebacksSync, type WritebackAction } from "@/lib/queue";
+import { enqueueWritebacksSync, type WritebackAction } from "@/lib/queue";
 import type { Db } from "@/db/client";
+import { writeTransaction } from "@/db/tx";
 
 export const dynamic = "force-dynamic";
-
-type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 /** What each remote-backed action changes locally. */
 const LOCAL_CHANGE: Record<WritebackAction, Partial<typeof notifications.$inferInsert>> = {
@@ -26,8 +26,8 @@ const LOCAL_CHANGE: Record<WritebackAction, Partial<typeof notifications.$inferI
 
 /**
  * Chunked update inside a transaction so 1000+ id lists stay under SQLite
- * variable caps. Bun SQLite transactions take a sync callback, so this uses
- * `.run()` and never awaits.
+ * variable caps. Transactions are synchronous, so this uses `.run()` and
+ * never awaits.
  */
 function updateChunked(
   tx: Pick<Db, "update">,
@@ -56,8 +56,7 @@ async function commitAndPushLater(
   mutes: Array<{ repositoryId: string; subject: string }> = []
 ) {
   const now = nowMs();
-  // Awaited so a failed commit fails the request under every driver.
-  await db.transaction((tx: Tx) => {
+  writeTransaction(db, (tx) => {
     updateChunked(tx, ids, LOCAL_CHANGE[action]);
     for (const mute of mutes) {
       tx.insert(mutedSubjects).values(mute).onConflictDoNothing().run();
@@ -209,7 +208,7 @@ export async function POST(request: Request) {
     // Local only. The user's latest intent wins: drop superseded retries in
     // the same transaction so a queued done or read cannot resurrect the
     // row on the next drain.
-    await db.transaction((tx: Tx) => {
+    writeTransaction(db, (tx) => {
       updateChunked(tx, ids, { isDone: 0, isRead: 0, localUnread: 1 });
       for (const chunk of chunkIds(ids)) {
         tx.delete(writebackQueue).where(inArray(writebackQueue.threadId, chunk)).run();

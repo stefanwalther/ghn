@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { contributionDays } from "@/db/schema";
+import { writeTransaction } from "@/db/tx";
 import { getStoredToken } from "@/lib/github";
 import { readSyncState } from "@/lib/sync";
 import {
@@ -68,15 +69,20 @@ export async function GET(request: Request) {
         return NextResponse.json({ days: partial, cached: true, login, partial: true });
       return NextResponse.json({ error: "github unreachable" }, { status: 503 });
     }
-    for (const date of dates) {
-      if (typeof counts[date] !== "number") continue;
-      await db
-        .insert(contributionDays)
-        .values({ date, count: counts[date], fetchedAt: now })
-        .onConflictDoUpdate({
-          target: contributionDays.date,
-          set: { count: counts[date], fetchedAt: now },
-        });
+    // The whole range in one statement and one commit.
+    const fetched = dates
+      .filter((date) => typeof counts[date] === "number")
+      .map((date) => ({ date, count: counts[date]!, fetchedAt: now }));
+    if (fetched.length > 0) {
+      writeTransaction(db, (tx) => {
+        tx.insert(contributionDays)
+          .values(fetched)
+          .onConflictDoUpdate({
+            target: contributionDays.date,
+            set: { count: sql`excluded.count`, fetchedAt: sql`excluded.fetched_at` },
+          })
+          .run();
+      });
     }
     return NextResponse.json({
       days: dates.map((date) => ({ date, count: typeof counts[date] === "number" ? counts[date] : byDate.get(date)?.count ?? 0 })),
