@@ -18,6 +18,7 @@ export const queryKeys = {
   connection: () => ["connection"] as const,
   thread: (id: string) => ["thread", id] as const,
   rateLimits: () => ["rate-limits"] as const,
+  queueHealth: () => ["queue", "health"] as const,
   settings: () => ["settings"] as const,
   settingsDatabase: () => ["settings", "database"] as const,
   settingsGithub: () => ["settings", "github"] as const,

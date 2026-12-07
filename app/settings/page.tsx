@@ -2,11 +2,13 @@
 
 import * as React from "react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { SyncSpinner } from "@/components/ui/sync-spinner";
 import { ThemePicker } from "@/components/theme-picker";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { LoadingSettingsSection } from "@/components/inbox/empty-states";
 import { formatDatabaseSize } from "@/lib/format-database-size";
+import { useEventQueueProgressbarEnabled } from "@/lib/feature-flags";
 import { useSettingsDatabase, useSettingsGithub } from "@/lib/queries";
 
 function StatusDot({ ok }: { ok: boolean }) {
@@ -33,6 +35,11 @@ function SectionError({ message, onRetry }: { message: string; onRetry: () => vo
 export default function SettingsPage() {
   const databaseQuery = useSettingsDatabase();
   const githubQuery = useSettingsGithub();
+  const {
+    enabled: progressbarEnabled,
+    setEnabled: setProgressbarEnabled,
+    mounted: flagsMounted,
+  } = useEventQueueProgressbarEnabled();
   const refreshing = databaseQuery.isFetching || githubQuery.isFetching;
   const initialLoading = databaseQuery.isPending && githubQuery.isPending;
 
@@ -47,7 +54,7 @@ export default function SettingsPage() {
         <div>
           <h1 className="text-xl font-semibold">Settings</h1>
           <p className="text-sm text-muted-foreground">
-            Appearance, database location, and GitHub auth status.
+            Appearance, experimental features, database location, and GitHub auth status.
           </p>
         </div>
         <Button
@@ -74,6 +81,34 @@ export default function SettingsPage() {
         </CardHeader>
         <CardContent>
           <ThemePicker />
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-sm">
+            Experimental features
+          </CardTitle>
+          <CardDescription>
+            Unfinished or diagnostic UI. Stored in this browser, off by default.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <label className="flex cursor-pointer items-start gap-3">
+            <Checkbox
+              checked={flagsMounted ? progressbarEnabled : false}
+              onChange={(e) => setProgressbarEnabled(e.target.checked)}
+              aria-label="Show the event queue progressbar"
+              className="mt-0.5"
+            />
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium">Event queue progressbar</span>
+              <span className="block text-sm text-muted-foreground">
+                Show a 3px progress bar on top reflecting how many event
+                queue rows wait for their retry against GitHub.
+              </span>
+            </span>
+          </label>
         </CardContent>
       </Card>
 

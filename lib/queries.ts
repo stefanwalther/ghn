@@ -740,3 +740,30 @@ export function useRateLimits() {
     },
   });
 }
+
+export interface QueueHealthResponse {
+  depth: number;
+  oldestAgeMs: number;
+  fetchedAt: number;
+}
+
+/** Poll interval for the top event-queue progressbar (15s, quiet enough). */
+export const QUEUE_HEALTH_POLL_MS = 15_000;
+
+/**
+ * Lightweight queue health for the experimental top progressbar. Stays
+ * disabled until the flag is on so the default path adds no requests.
+ */
+export function useQueueHealth(
+  options?: { enabled?: boolean; refetchIntervalMs?: number }
+) {
+  return useQuery({
+    queryKey: queryKeys.queueHealth(),
+    queryFn: () =>
+      fetchJson<QueueHealthResponse>("/api/queue/health", {
+        cache: "no-store",
+      }),
+    enabled: options?.enabled,
+    refetchInterval: options?.refetchIntervalMs ?? QUEUE_HEALTH_POLL_MS,
+  });
+}
