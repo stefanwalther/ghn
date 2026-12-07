@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.1](https://github.com/stefanwalther/ghn/compare/ghn-v0.17.0...ghn-v0.17.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **inbox:** scope repo bulk actions to active filters ([#168](https://github.com/stefanwalther/ghn/issues/168)) ([be402a5](https://github.com/stefanwalther/ghn/commit/be402a52349e3fa9f92dc30c497c281c2e674d83))
+
 ## [0.17.0](https://github.com/stefanwalther/ghn/compare/ghn-v0.16.1...ghn-v0.17.0) (2026-12-07)
 
 
