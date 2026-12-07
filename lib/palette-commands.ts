@@ -117,6 +117,14 @@ export function staticEntries(): PaletteEntry[] {
       action: { type: "navigate", href: "/rate-limits" },
     },
     {
+      id: "go-queue",
+      section: "go",
+      title: "Go to Event queue",
+      subtitle: "/event-queue",
+      keywords: "go event queue writeback pending retry experimental",
+      action: { type: "navigate", href: "/event-queue" },
+    },
+    {
       id: "go-settings",
       section: "go",
       title: "Go to Settings",

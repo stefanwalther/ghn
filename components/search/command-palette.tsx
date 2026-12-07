@@ -28,6 +28,7 @@ import {
 import { rankSearch } from "@/lib/search";
 import { useDialogFocus } from "@/lib/dialog-focus";
 import { TYPE_FILTERS, type AgeFilter } from "@/lib/filters";
+import { useEventQueueEnabled } from "@/lib/feature-flags";
 import { useNotifications, useRepositories } from "@/lib/queries";
 import { useUIStore } from "@/lib/ui-store";
 import { parseInboxFilters, repoFilterHref, saveLastOpened, serializeInboxFilters, type InboxFilters } from "@/lib/view-state";
@@ -147,6 +148,9 @@ export function CommandPalette() {
   );
   const reposQuery = useRepositories({ enabled: open });
   const loading = open && (threadsQuery.isFetching || reposQuery.isFetching);
+  // The event queue is an experimental feature: its palette shortcut stays
+  // hidden until the flag is on, matching the sidebar.
+  const { enabled: eventQueueEnabled } = useEventQueueEnabled();
 
   const threads = React.useMemo<ThreadRow[]>(
     () =>
@@ -279,7 +283,9 @@ export function CommandPalette() {
   );
 
   const allEntries = React.useMemo<PaletteEntry[]>(() => {
-    const statics = staticEntries();
+    const statics = eventQueueEnabled
+      ? staticEntries()
+      : staticEntries().filter((e) => e.id !== "go-queue");
     const threadDynamics: PaletteEntry[] = threads.map(threadEntry);
     const repoDynamics: PaletteEntry[] = repos.map(repoEntry);
     const dynamic: PaletteEntry[] = [...threadDynamics, ...repoDynamics];
@@ -332,7 +338,7 @@ export function CommandPalette() {
     // the top missing repo matches back in before the sidebar handoff.
     const withRepos = ensureRepoEntries(ranked, trimmedTerm, repos);
     return [...syntaxEntries, ...withFilterListEntry(withRepos, trimmedTerm, repoMatchCount)];
-  }, [query, trimmedTerm, scope, threads, repos, repoMatchCount, typeValueEntries, dimensions]);
+  }, [query, trimmedTerm, scope, threads, repos, repoMatchCount, typeValueEntries, dimensions, eventQueueEnabled]);
 
   const grouped = React.useMemo(() => {
     const map = new Map<PaletteSection, PaletteEntry[]>();

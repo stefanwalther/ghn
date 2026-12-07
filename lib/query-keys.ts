@@ -21,4 +21,5 @@ export const queryKeys = {
   settings: () => ["settings"] as const,
   settingsDatabase: () => ["settings", "database"] as const,
   settingsGithub: () => ["settings", "github"] as const,
+  queue: () => ["queue"] as const,
 };
