@@ -78,7 +78,7 @@ async function selectRepos(...names: string[]) {
       });
     });
   });
-  await screen.findByText("Fix flaky login redirect");
+  await screen.findByRole("checkbox", { name: "Select Fix flaky login redirect" });
 }
 
 const firstItem: InboxItem = {
@@ -2412,6 +2412,111 @@ describe("sidebar multi-select bulk fan-out", () => {
         types: ["pull_request"],
       },
     ]);
+  });
+
+  test("repo done and read stay blocked while placeholder facets show during a filter change", async () => {
+    nav.params = new URLSearchParams("type=pull_request");
+    const prPayload = {
+      ...notificationsPayload,
+      facets: {
+        types: [
+          { value: "all", label: "All", count: 58 },
+          { value: "pull_request", label: "Pull requests", count: 9 },
+        ],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 9,
+            quiet: 0,
+            pending: 9,
+            unread: 5,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    const allPayload = {
+      ...notificationsPayload,
+      facets: {
+        types: [
+          { value: "all", label: "All", count: 58 },
+          { value: "pull_request", label: "Pull requests", count: 9 },
+        ],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 58,
+            quiet: 0,
+            pending: 58,
+            unread: 53,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    let resolveAll: (value: Response) => void = () => {};
+    const allGate = new Promise<Response>((resolve) => {
+      resolveAll = resolve;
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        return Response.json({ updated: 1, action: "done" });
+      }
+      if (url.includes("/api/notifications")) {
+        return url.includes("type=pull_request") ? Response.json(prPayload) : allGate;
+      }
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    // Clear the PR filter while the new unfiltered fetch stays pending:
+    // placeholder data still shows the old 9/5 counts, so both actions
+    // must be disabled and blocked from hitting the bulk endpoint.
+    withLiveRoute(() => {
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Show all" }));
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText("Fix flaky login redirect")).not.toBeInTheDocument();
+    });
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const staleMenu = await screen.findByRole("menu", { name: "Actions for acme/web" });
+    const staleDone = within(staleMenu).getByRole("menuitem", { name: "Mark all as done (9)" });
+    const staleRead = within(staleMenu).getByRole("menuitem", { name: "Mark all as read (5)" });
+    expect(staleDone).toBeDisabled();
+    expect(staleRead).toBeDisabled();
+    fireEvent.click(staleDone);
+    fireEvent.click(staleRead);
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+
+    // Once the fresh unfiltered facets arrive, both actions re-enable and
+    // Done confirms against the new count of 58 instead of skipping confirmation.
+    resolveAll(Response.json(allPayload));
+    await screen.findByText("Fix flaky login redirect");
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const freshMenu = await screen.findByRole("menu", { name: "Actions for acme/web" });
+    const freshDone = within(freshMenu).getByRole("menuitem", { name: "Mark all as done (58)" });
+    const freshRead = within(freshMenu).getByRole("menuitem", { name: "Mark all as read (53)" });
+    expect(freshDone).not.toBeDisabled();
+    expect(freshRead).not.toBeDisabled();
+    fireEvent.click(freshDone);
+
+    expect(
+      await screen.findByRole("alertdialog", { name: /Mark 58 as done/ })
+    ).toBeInTheDocument();
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
   });
 
   test("bulk done skips repos with nothing pending", async () => {

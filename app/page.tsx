@@ -671,6 +671,9 @@ function InboxView() {
       scope?: { states: Filters["states"]; types: Filters["types"]; ages: Filters["ages"] };
     }
   ) {
+    // Placeholder facets belong to the previous filter while a filter change is
+    // loading; block repo actions until the active filter's facets arrive.
+    if (notifQuery.isPlaceholderData) return;
     const requested = Array.isArray(repositoryIds) ? repositoryIds : [repositoryIds];
     // Only repos with pending items under the active filters act. Zero-count
     // members are neither confirmed, busied, nor sent.
@@ -963,13 +966,15 @@ function InboxView() {
   }
 
   // Per-repo pending (busyRepoIds) replaced the global busy flag here, so
-  // this flag now carries only the done-only disable. OR it with the
-  // per-repo flag in the consumers: a plain ?? would let a present but
-  // empty pending set swallow the done-only disable.
-  const markAllDoneBusy = isDoneOnly(filters);
+  // these flags carry view-wide disables (done-only and placeholder facets
+  // during a filter transition). OR them with the per-repo flag in consumers:
+  // a plain ?? would let a present but empty pending set swallow them.
+  const markAllDoneBusy = isDoneOnly(filters) || notifQuery.isPlaceholderData;
+  const markAllReadBusy = notifQuery.isPlaceholderData;
 
   /** Marks every matching unread item of one or more repos read, with rollback on failure. */
   async function markRepoRead(repositoryIds: string | string[]) {
+    if (notifQuery.isPlaceholderData) return;
     const requested = Array.isArray(repositoryIds) ? repositoryIds : [repositoryIds];
     // Only repos with unread items under the active filters act; zero-count
     // members are neither busied nor sent.
@@ -1487,6 +1492,7 @@ function InboxView() {
             markAllDoneBusy={markAllDoneBusy}
             busyRepoIds={pendingRepos}
             onMarkAllRead={markRepoRead}
+            markAllReadBusy={markAllReadBusy}
             onCopied={handleRepoCopied}
             onBulkSnooze={bulkSnooze}
             onBulkRhythm={bulkRhythm}
@@ -1699,6 +1705,7 @@ function InboxView() {
               markAllDoneBusy={markAllDoneBusy}
               busyRepoIds={pendingRepos}
               onMarkAllRead={markRepoRead}
+              markAllReadBusy={markAllReadBusy}
               onCopied={handleRepoCopied}
             />
           ) : null}
