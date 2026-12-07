@@ -23,6 +23,7 @@ import {
   BULK_CONFIRM_THRESHOLD,
 } from "@/lib/bulk";
 import {
+  hasRepoBulkAgeScope,
   matchesRepoDoneScope,
   sameRepoBulkScope,
   useBulkAction,
@@ -741,13 +742,18 @@ function InboxView() {
     const prevDrawer = drawerItem;
     const startDrawerGen = drawerOpenGenRef.current;
     const scopeMatchesLive = sameRepoBulkScope(scope, startFilters);
+    const deferOptimistic =
+      hasRepoBulkAgeScope(scope) && (!scopeMatchesLive || Boolean(opts?.confirmed));
     const scopeNow = notifQuery.data?.now ?? Date.now();
-    const targets = items.filter(
-      (i) =>
-        ids.includes(i.repositoryId) &&
-        (scopeMatchesLive || matchesRepoDoneScope(i, scope, scopeNow))
-    );
+    const targets = deferOptimistic
+      ? []
+      : items.filter(
+          (i) =>
+            ids.includes(i.repositoryId) &&
+            (scopeMatchesLive || matchesRepoDoneScope(i, scope, scopeNow))
+        );
     if (
+      !deferOptimistic &&
       prevDrawer != null &&
       (scopeMatchesLive
         ? ids.includes(prevDrawer.repositoryId)
@@ -755,24 +761,26 @@ function InboxView() {
     ) {
       setDrawerItem(null);
     }
-    const intents: PendingIntent[] = scopeMatchesLive
-      ? ids.map((repositoryId) => ({
-          action: "done",
-          ids: targets.filter((t) => t.repositoryId === repositoryId).map((t) => t.id),
-          state: filters.states,
-          repositoryId,
-          viewKey,
-        }))
-      : targets.length > 0
-        ? [
-            {
-              action: "done",
-              ids: targets.map((t) => t.id),
-              state: filters.states,
-              viewKey,
-            },
-          ]
-        : [];
+    const intents: PendingIntent[] = deferOptimistic
+      ? []
+      : scopeMatchesLive
+        ? ids.map((repositoryId) => ({
+            action: "done",
+            ids: targets.filter((t) => t.repositoryId === repositoryId).map((t) => t.id),
+            state: filters.states,
+            repositoryId,
+            viewKey,
+          }))
+        : targets.length > 0
+          ? [
+              {
+                action: "done",
+                ids: targets.map((t) => t.id),
+                state: filters.states,
+                viewKey,
+              },
+            ]
+          : [];
     pendingRef.current = [...pendingRef.current, ...intents];
     setSelected((prev) => {
       if (prev.size === 0) return prev;
@@ -792,7 +800,13 @@ function InboxView() {
     const bodies: BulkMutationBody[] = [];
     for (const id of ids) {
       try {
-        bodies.push(await markRepoDoneMutation.mutateAsync({ repositoryId: id, scope }));
+        bodies.push(
+          await markRepoDoneMutation.mutateAsync({
+            repositoryId: id,
+            scope,
+            confirmed: opts?.confirmed,
+          })
+        );
         succeeded.push(id);
       } catch {
         failed.push(id);
@@ -864,13 +878,14 @@ function InboxView() {
     // items, so neither may appear as marked done here. Partial state is
     // reported on the per-repo line instead.
     const partialIds = new Set(partialPairs.map((p) => p.id));
-    const hiddenPending = scopeMatchesLive
-      ? collapsed
-          .filter(
-            (g) => succeeded.includes(g.repositoryId) && !partialIds.has(g.repositoryId)
-          )
-          .reduce((n, g) => n + g.pendingCount, 0)
-      : 0;
+    const hiddenPending =
+      scopeMatchesLive && !deferOptimistic
+        ? collapsed
+            .filter(
+              (g) => succeeded.includes(g.repositoryId) && !partialIds.has(g.repositoryId)
+            )
+            .reduce((n, g) => n + g.pendingCount, 0)
+        : 0;
     const hiddenRepoName =
       succeeded.length === 1
         ? (repoFacets.find((r) => r.id === succeeded[0])?.fullName ??
@@ -887,7 +902,7 @@ function InboxView() {
         } else if (remote === "background") {
           // Updated counts visible plus quiet; only the visible rows just left
           // the screen, so spell out the split or the total looks wrong.
-          const quietDone = Math.max(0, bgUpdated - bgVisibleCount);
+          const quietDone = deferOptimistic ? 0 : Math.max(0, bgUpdated - bgVisibleCount);
           parts.push(
             quietDone > 0
               ? `${bgUpdated} marked done (${bgVisibleCount} visible + ${quietDone} quiet), syncing to GitHub in background.`
@@ -945,7 +960,7 @@ function InboxView() {
       // user changed while the batch ran. Every filter field counts.
       const liveFilters = filtersRef.current;
       const filtersUnchanged = filtersEqual(liveFilters, startFilters);
-      if (isUnreadOnly(liveFilters) && filtersUnchanged && scopeMatchesLive) {
+      if (isUnreadOnly(liveFilters) && filtersUnchanged && scopeMatchesLive && !deferOptimistic) {
         const activeSet = new Set(liveFilters.repos);
         const emptiedActive = succeeded.filter((id) => activeSet.has(id));
         if (activeSet.size > 0 && emptiedActive.length > 0) {

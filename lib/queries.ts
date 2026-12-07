@@ -298,6 +298,11 @@ function normalizeBulkValues<T extends string>(values: readonly T[]): T[] {
   return [...new Set(values.filter((v) => v !== "all"))].sort();
 }
 
+/** True when a repo bulk scope narrows by at least one concrete age bucket. */
+export function hasRepoBulkAgeScope(scope: RepoBulkFilterScope): boolean {
+  return normalizeBulkValues(scope.ages).length > 0;
+}
+
 /** True when two repo bulk filter scopes target the exact same slice of rows. */
 export function sameRepoBulkScope(
   a: RepoBulkFilterScope,
@@ -361,7 +366,11 @@ export function useMarkRepoDone(filters: InboxFilters) {
   const client = useQueryClient();
   const key = queryKeys.notifications(filters);
   return useMutation({
-    mutationFn: (vars: { repositoryId: string; scope?: RepoBulkFilterScope }) =>
+    mutationFn: (vars: {
+      repositoryId: string;
+      scope?: RepoBulkFilterScope;
+      confirmed?: boolean;
+    }) =>
       fetchJson<BulkMutationBody>(
         "/api/notifications/bulk",
         {
@@ -378,6 +387,12 @@ export function useMarkRepoDone(filters: InboxFilters) {
       if (!previous) return { previous };
       const scope = vars.scope ?? filters;
       const scopeMatchesLive = sameRepoBulkScope(scope, filters);
+      // Age cutoffs are evaluated against current server time on POST; defer
+      // optimistic updates for age-scoped confirmations or mismatched scopes
+      // so rows crossing an age boundary are not hidden before server refresh.
+      if (hasRepoBulkAgeScope(scope) && (!scopeMatchesLive || vars.confirmed)) {
+        return { previous };
+      }
       // Done rows stay put in the done-only view and are marked in place
       // when both states show, matching the confirmed server state. Only
       // the unread-only view removes rows.

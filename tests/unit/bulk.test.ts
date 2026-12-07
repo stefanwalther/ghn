@@ -1,6 +1,10 @@
 import { describe, expect, test } from "vitest";
 import { validateBulkInput, validateBulkRepoInput } from "@/lib/bulk";
-import { matchesRepoDoneScope, sameRepoBulkScope } from "@/lib/queries";
+import {
+  hasRepoBulkAgeScope,
+  matchesRepoDoneScope,
+  sameRepoBulkScope,
+} from "@/lib/queries";
 import type { InboxItem } from "@/components/inbox/notification-list";
 
 describe("bulk validation", () => {
@@ -202,5 +206,12 @@ describe("repo bulk scope matching", () => {
         now
       )
     ).toBe(false);
+  });
+
+  test("hasRepoBulkAgeScope detects concrete age buckets and ignores 'all'", () => {
+    expect(hasRepoBulkAgeScope({ states: ["unread"], types: [], ages: [] })).toBe(false);
+    expect(hasRepoBulkAgeScope({ states: ["unread"], types: [], ages: ["all"] })).toBe(false);
+    expect(hasRepoBulkAgeScope({ states: ["unread"], types: [], ages: ["24h"] })).toBe(true);
+    expect(hasRepoBulkAgeScope({ states: ["unread"], types: [], ages: ["all", "7d"] })).toBe(true);
   });
 });

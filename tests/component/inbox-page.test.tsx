@@ -2858,6 +2858,232 @@ describe("sidebar multi-select bulk fan-out", () => {
     });
   });
 
+  test("age-scoped repo done confirmation defers optimistic removal when a row crosses the 24h boundary before confirm", async () => {
+    nav.params = new URLSearchParams("age=24h");
+    // Row created 23h 59m before the cached query timestamp, so it matched
+    // age=24h when the confirmation opened, then crosses 24h before the
+    // server handles the confirmed POST.
+    const boundaryItem: InboxItem = {
+      ...firstItem,
+      id: "n_boundary",
+      subject: "Crosses 24h boundary while confirming",
+      createdAt: Date.parse("2026-01-15T10:00:00Z"),
+    };
+    const age24hPayload = {
+      ...notificationsPayload,
+      now: Date.parse("2026-01-16T09:59:00Z"),
+      mainFlow: [boundaryItem],
+      facets: {
+        types: [{ value: "all", label: "All", count: 30 }],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 30,
+            quiet: 0,
+            pending: 30,
+            unread: 30,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    const allTimeBeforeBulk = {
+      ...notificationsPayload,
+      now: Date.parse("2026-01-16T09:59:30Z"),
+      mainFlow: [boundaryItem],
+      facets: {
+        types: [{ value: "all", label: "All", count: 30 }],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 30,
+            quiet: 0,
+            pending: 30,
+            unread: 30,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    const allTimeAfterBulk = {
+      ...notificationsPayload,
+      now: Date.parse("2026-01-16T10:05:00Z"),
+      mainFlow: [boundaryItem],
+      facets: {
+        types: [{ value: "all", label: "All", count: 1 }],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 1,
+            quiet: 0,
+            pending: 1,
+            unread: 1,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    let bulkSettled = false;
+    let resolveBulk: (value: Response) => void = () => {};
+    const bulkGate = new Promise<Response>((resolve) => {
+      resolveBulk = resolve;
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        const res = await bulkGate;
+        bulkSettled = true;
+        return res;
+      }
+      if (url.includes("/api/notifications")) {
+        if (url.includes("age=24h")) return Response.json(age24hPayload);
+        return Response.json(bulkSettled ? allTimeAfterBulk : allTimeBeforeBulk);
+      }
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Crosses 24h boundary while confirming");
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (30)" }));
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+
+    // Switch live age filter to All time while the dialog remains open.
+    withLiveRoute(() => {
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Age: Last 24 hours" }));
+      });
+      act(() => {
+        fireEvent.click(screen.getByRole("radio", { name: "Filter by age All time" }));
+      });
+    });
+    await screen.findByText("Crosses 24h boundary while confirming");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Mark 30 done" }));
+
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+    const [, init] = callsTo(fetchMock, "/api/notifications/bulk")[0]!;
+    expect(JSON.parse(String(init?.body))).toEqual({
+      repositoryId: "acme--web",
+      action: "done",
+      states: ["unread"],
+      ages: ["24h"],
+    });
+
+    // While the bulk request is in flight, the row that crossed the 24h
+    // cutoff is NOT optimistically hidden or zeroed out.
+    expect(screen.getByText("Crosses 24h boundary while confirming")).toBeInTheDocument();
+    const repoButton = screen.getByRole("button", { name: "Filter by acme/web" });
+    expect(repoButton.parentElement?.textContent).toContain("30");
+
+    // Server settles leaving the boundary-crossing row pending; refetch
+    // updates the badge to 1 while keeping the row visible throughout.
+    resolveBulk(Response.json({ updated: 29, action: "done" }));
+    await waitFor(() => {
+      expect(repoButton.parentElement?.textContent).toContain("1");
+    });
+    expect(screen.getByText("Crosses 24h boundary while confirming")).toBeInTheDocument();
+  });
+
+  test("same-filter age-scoped repo done confirmation also defers optimistic removal until server settlement", async () => {
+    nav.params = new URLSearchParams("age=24h");
+    const boundaryItem: InboxItem = {
+      ...firstItem,
+      id: "n_boundary_same",
+      subject: "Crosses 24h boundary on same view",
+      createdAt: Date.parse("2026-01-15T10:00:00Z"),
+    };
+    const beforePayload = {
+      ...notificationsPayload,
+      now: Date.parse("2026-01-16T09:59:00Z"),
+      mainFlow: [boundaryItem],
+      facets: {
+        types: [{ value: "all", label: "All", count: 30 }],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 30,
+            quiet: 0,
+            pending: 30,
+            unread: 30,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    const afterPayload = {
+      ...notificationsPayload,
+      now: Date.parse("2026-01-16T10:05:00Z"),
+      mainFlow: [],
+      facets: {
+        types: [{ value: "all", label: "All", count: 0 }],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 0,
+            quiet: 0,
+            pending: 0,
+            unread: 0,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    let bulkSettled = false;
+    let resolveBulk: (value: Response) => void = () => {};
+    const bulkGate = new Promise<Response>((resolve) => {
+      resolveBulk = resolve;
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        const res = await bulkGate;
+        bulkSettled = true;
+        return res;
+      }
+      if (url.includes("/api/notifications")) {
+        return Response.json(bulkSettled ? afterPayload : beforePayload);
+      }
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Crosses 24h boundary on same view");
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (30)" }));
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Mark 30 done" }));
+
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+    // Row stays visible while the age-scoped confirmation is in flight.
+    expect(screen.getByText("Crosses 24h boundary on same view")).toBeInTheDocument();
+
+    resolveBulk(Response.json({ updated: 29, action: "done", remote: "background", queued: 29 }));
+    expect(
+      await screen.findByText("29 marked done, syncing to GitHub in background.")
+    ).toBeInTheDocument();
+  });
+
   test("bulk done skips repos with nothing pending", async () => {
     nav.params = new URLSearchParams("repo=acme--api");
     const zeroPayload = {
