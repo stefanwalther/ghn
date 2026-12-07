@@ -1,5 +1,11 @@
 import { describe, expect, test } from "vitest";
 import { validateBulkInput, validateBulkRepoInput } from "@/lib/bulk";
+import {
+  hasRepoBulkAgeScope,
+  matchesRepoDoneScope,
+  sameRepoBulkScope,
+} from "@/lib/queries";
+import type { InboxItem } from "@/components/inbox/notification-list";
 
 describe("bulk validation", () => {
   test("rejects empty ids", () => {
@@ -63,5 +69,149 @@ describe("bulk repo validation", () => {
       repositoryId: "acme--web",
       action: "read",
     });
+  });
+
+  test("accepts and normalizes optional filter scopes", () => {
+    expect(
+      validateBulkRepoInput("acme--web", "done", {
+        states: ["unread", "unread"],
+        types: ["pull_request", "all", "pull_request", " mention "],
+        ages: ["24h", "7d", "24h"],
+      })
+    ).toEqual({
+      ok: true,
+      repositoryId: "acme--web",
+      action: "done",
+      states: ["unread"],
+      types: ["pull_request", "mention"],
+      ages: ["24h", "7d"],
+    });
+    expect(
+      validateBulkRepoInput("acme--web", "read", {
+        types: ["all"],
+        ages: ["all"],
+      })
+    ).toEqual({
+      ok: true,
+      repositoryId: "acme--web",
+      action: "read",
+    });
+    expect(
+      validateBulkRepoInput("acme--web", "read", {
+        types: [],
+        ages: [],
+      })
+    ).toEqual({
+      ok: true,
+      repositoryId: "acme--web",
+      action: "read",
+    });
+  });
+
+  test("rejects malformed filter scopes", () => {
+    expect(validateBulkRepoInput("acme--web", "done", { states: [] })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkRepoInput("acme--web", "done", { states: ["bogus"] })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkRepoInput("acme--web", "done", { states: "unread" })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkRepoInput("acme--web", "done", { types: "pull_request" })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkRepoInput("acme--web", "done", { types: [""] })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkRepoInput("acme--web", "done", { ages: "24h" })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkRepoInput("acme--web", "done", { ages: ["not-an-age"] })).toEqual({
+      ok: false,
+      status: 400,
+    });
+  });
+});
+
+describe("repo bulk scope matching", () => {
+  const now = Date.parse("2026-01-15T12:00:00Z");
+  const baseItem: InboxItem = {
+    id: "n_1",
+    repositoryId: "acme--web",
+    repositoryName: "acme/web",
+    subject: "Fix login",
+    subjectType: "PullRequest",
+    subjectState: "open",
+    reason: "mention",
+    prMerged: false,
+    createdAt: Date.parse("2026-01-15T10:00:00Z"),
+    isRead: 0,
+    isDone: 0,
+    sourceUrl: "https://github.com/acme/web/pull/1",
+    due: true,
+    dueLabel: null,
+  };
+
+  test("sameRepoBulkScope normalizes all-states, ordering, and 'all' sentinels", () => {
+    expect(
+      sameRepoBulkScope(
+        { states: ["unread", "done"], types: ["mention", "pull_request"], ages: ["24h"] },
+        { states: [], types: ["pull_request", "mention", "all"], ages: ["24h", "all"] }
+      )
+    ).toBe(true);
+    expect(
+      sameRepoBulkScope(
+        { states: ["unread"], types: ["mention"], ages: [] },
+        { states: ["unread"], types: [], ages: [] }
+      )
+    ).toBe(false);
+    expect(
+      sameRepoBulkScope(
+        { states: ["unread"], types: [], ages: ["24h"] },
+        { states: ["unread"], types: [], ages: ["7d"] }
+      )
+    ).toBe(false);
+    expect(
+      sameRepoBulkScope(
+        { states: ["unread"], types: [], ages: [] },
+        { states: ["unread", "done"], types: [], ages: [] }
+      )
+    ).toBe(false);
+  });
+
+  test("matchesRepoDoneScope filters by isDone, state, type, and age", () => {
+    expect(
+      matchesRepoDoneScope(baseItem, { states: ["unread"], types: ["mention"], ages: ["24h"] }, now)
+    ).toBe(true);
+    expect(
+      matchesRepoDoneScope({ ...baseItem, isDone: 1 }, { states: ["unread", "done"], types: [], ages: [] }, now)
+    ).toBe(false);
+    expect(
+      matchesRepoDoneScope(baseItem, { states: ["done"], types: [], ages: [] }, now)
+    ).toBe(false);
+    expect(
+      matchesRepoDoneScope(baseItem, { states: ["unread"], types: ["ci_activity"], ages: [] }, now)
+    ).toBe(false);
+    expect(
+      matchesRepoDoneScope(
+        { ...baseItem, createdAt: Date.parse("2025-12-01T00:00:00Z") },
+        { states: ["unread"], types: ["mention"], ages: ["24h"] },
+        now
+      )
+    ).toBe(false);
+  });
+
+  test("hasRepoBulkAgeScope detects concrete age buckets and ignores 'all'", () => {
+    expect(hasRepoBulkAgeScope({ states: ["unread"], types: [], ages: [] })).toBe(false);
+    expect(hasRepoBulkAgeScope({ states: ["unread"], types: [], ages: ["all"] })).toBe(false);
+    expect(hasRepoBulkAgeScope({ states: ["unread"], types: [], ages: ["24h"] })).toBe(true);
+    expect(hasRepoBulkAgeScope({ states: ["unread"], types: [], ages: ["all", "7d"] })).toBe(true);
   });
 });

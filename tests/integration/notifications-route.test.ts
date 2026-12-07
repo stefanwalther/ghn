@@ -50,10 +50,8 @@ interface RepoFacet {
   fullName: string;
   main: number;
   quiet: number;
-  pending?: number;
-  unread?: number;
-  readable?: number;
-  pendingAll?: number;
+  pending: number;
+  unread: number;
   isSnoozed: boolean;
 }
 
@@ -397,22 +395,16 @@ describe("the facet counts", () => {
     expect(repoFacet(body.facets, "acme--web")).toMatchObject({
       pending: 10,
       unread: 0,
-      readable: 0,
-      pendingAll: 10,
     });
     // acme/api is seeded fully unread: 10 pending and 10 unread.
     expect(repoFacet(body.facets, "acme--api")).toMatchObject({
       pending: 10,
       unread: 10,
-      readable: 10,
-      pendingAll: 10,
     });
     // A quiet repo reports both totals: 25 pending, 16 unread.
     expect(repoFacet(body.facets, "vendor--slow-dep")).toMatchObject({
       pending: 25,
       unread: 16,
-      readable: 16,
-      pendingAll: 25,
     });
     const group = body.collapsedSection.find(
       (g) => g.repositoryId === "vendor--slow-dep"
@@ -421,34 +413,59 @@ describe("the facet counts", () => {
     expect(group?.unreadCount).toBe(16);
   });
 
-  test("the repo-wide readable count ignores the current filter", async () => {
-    // After marking acme/api done, the unread view reports nothing
-    // actionable for it, but the repo-wide read scope still holds every
-    // unread row (all 10 are done-but-unread now).
+  test("done-but-unread rows appear under the done view unread count", async () => {
     await db
       .update(notifications)
       .set({ isDone: 1 })
       .where(eq(notifications.repositoryId, "acme--api"));
-    const body = await load();
-    expect(repoFacet(body.facets, "acme--api")).toMatchObject({
+    // Unread view hides done rows, so actionable counts are zero there.
+    const unreadView = await load();
+    expect(repoFacet(unreadView.facets, "acme--api")).toMatchObject({
       main: 0,
       quiet: 0,
       pending: 0,
       unread: 0,
-      readable: 10,
-      pendingAll: 0,
+    });
+    // Done view exposes those 10 done-but-unread rows for mark-all-read.
+    const doneView = await load("?state=done");
+    expect(repoFacet(doneView.facets, "acme--api")).toMatchObject({
+      main: 10,
+      quiet: 0,
+      pending: 0,
+      unread: 10,
     });
   });
 
-  test("the repo-wide pendingAll count ignores the current filter", async () => {
-    // In the done view every filtered count is zero for a repo with nothing
-    // done, but the repo-wide done scope still holds all 10 pending rows.
-    const body = await load("?state=done");
-    expect(repoFacet(body.facets, "acme--api")).toMatchObject({
-      main: 0,
+  test("type filters narrow repository pending and unread counts to matching items", async () => {
+    const rows = await db
+      .select({ id: notifications.id })
+      .from(notifications)
+      .where(eq(notifications.repositoryId, "acme--api"));
+    const prIds = rows.slice(0, 4).map((r) => r.id);
+    const ciIds = rows.slice(4).map((r) => r.id);
+    for (const id of prIds) {
+      await db
+        .update(notifications)
+        .set({ subjectType: "PullRequest", reason: "author", isRead: 0 })
+        .where(eq(notifications.id, id));
+    }
+    await db
+      .update(notifications)
+      .set({ isRead: 1 })
+      .where(eq(notifications.id, prIds[0]!));
+    for (const id of ciIds) {
+      await db
+        .update(notifications)
+        .set({ subjectType: "CheckSuite", reason: "ci_activity", isRead: 0 })
+        .where(eq(notifications.id, id));
+    }
+
+    const prOnly = await load("?type=pull_request");
+    expect(repoFacet(prOnly.facets, "acme--api")).toMatchObject({
+      main: 4,
       quiet: 0,
-      pending: 0,
-      pendingAll: 10,
+      pending: 4,
+      unread: 3,
     });
   });
 

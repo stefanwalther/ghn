@@ -818,16 +818,15 @@ describe("FilterSidebar", () => {
     expect(screen.queryByRole("button", { name: "Filter by acme/empty" })).not.toBeInTheDocument();
   });
 
-  test("hides a done-only repository even when it still has unread rows", () => {
+  test("hides a zero-count repository even when it has unread counts set", () => {
     renderSidebar({
       repos: repoFacets.map((r) =>
-        r.id === "acme--empty" ? { ...r, readable: 5, pendingAll: 0 } : r
+        r.id === "acme--empty" ? { ...r, unread: 5, pending: 0 } : r
       ),
     });
 
-    // Badge shows main (0 here). readable stays for the row action, but
-    // must not keep a 0-badge row in the list. The repo stays reachable
-    // via the done/all views and via the active-repo pin.
+    // Visibility follows main and quiet counts so 0-badge rows stay hidden.
+    // The repo stays reachable via the done/all views and via the active-repo pin.
     expect(screen.queryByRole("button", { name: "Filter by acme/empty" })).not.toBeInTheDocument();
   });
 
@@ -835,7 +834,7 @@ describe("FilterSidebar", () => {
     renderSidebar({
       activeRepo: "acme--empty",
       repos: repoFacets.map((r) =>
-        r.id === "acme--empty" ? { ...r, readable: 5 } : r
+        r.id === "acme--empty" ? { ...r, unread: 5 } : r
       ),
     });
 
@@ -893,19 +892,24 @@ describe("FilterSidebar", () => {
     ).toBeInTheDocument();
   });
 
-  test("prefers the repo-wide pending total for Mark all as done", () => {
+  test("uses the filter-scoped pending and unread counts for Mark all actions", () => {
     renderSidebar({
       onSnooze: vi.fn(),
       onMarkAllDone: vi.fn(),
+      onMarkAllRead: vi.fn(),
       repos: repoFacets.map((r) =>
-        r.id === "acme--web" ? { ...r, pending: 0, pendingAll: 9 } : r
+        r.id === "acme--web" ? { ...r, main: 3, quiet: 1, pending: 2, unread: 1 } : r
       ),
     });
 
     fireEvent.contextMenu(screen.getByText("acme/web"));
 
+    const done = screen.getByRole("menuitem", { name: "Mark all as done (2)" });
+    expect(done).toBeInTheDocument();
+    // main + quiet (4) exceeds pending (2) (e.g. all-states view), so omit the split.
+    expect(done.textContent).toBe("Mark all as done (2)Removes from inbox");
     expect(
-      screen.getByRole("menuitem", { name: "Mark all as done (9)" })
+      screen.getByRole("menuitem", { name: "Mark all as read (1)" })
     ).toBeInTheDocument();
   });
 

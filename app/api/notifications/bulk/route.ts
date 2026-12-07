@@ -3,6 +3,7 @@ import { nowMs } from "@/lib/clock";
 import { and, eq, inArray } from "drizzle-orm";
 import { mutedSubjects, notifications, writebackQueue } from "@/db/schema";
 import { BULK_CONFIRM_THRESHOLD, validateBulkInput, validateBulkRepoInput } from "@/lib/bulk";
+import { matchAnyAge, matchesAnyTypeFilter } from "@/lib/filters";
 import {
   getStoredToken,
   markThreadDone,
@@ -207,26 +208,41 @@ export async function POST(request: Request) {
   const { db } = await import("@/db/client");
   const body = await request.json().catch(() => null);
 
-  // Repo-wide bulk: { repositoryId, action: "done" | "read" } applies to
-  // every actionable notification of one repository, including quiet
-  // digests and rows hidden by the current list filter. The client never
-  // has those ids. Done targets every not-done row; read targets every
-  // unread row (including done-but-unread, which the old isDone-only
-  // filter missed and reported as "No pending" while items remained).
+  // Repo-scoped bulk: { repositoryId, action: "done" | "read", states?, types?, ages? }
+  // applies to every matching notification of one repository, including quiet
+  // digests. Optional filter fields mirror GET /api/notifications so the menu
+  // counts and the mutation always agree; omitting them keeps whole-repo scope
+  // for direct callers.
   if (body != null && typeof body === "object" && "repositoryId" in body) {
-    const checked = validateBulkRepoInput(
-      (body as { repositoryId?: unknown }).repositoryId,
-      (body as { action?: unknown }).action
-    );
+    const repoBody = body as {
+      repositoryId?: unknown;
+      action?: unknown;
+      states?: unknown;
+      types?: unknown;
+      ages?: unknown;
+    };
+    const checked = validateBulkRepoInput(repoBody.repositoryId, repoBody.action, {
+      states: repoBody.states,
+      types: repoBody.types,
+      ages: repoBody.ages,
+    });
     if (!checked.ok) {
       return NextResponse.json(
         { error: "repositoryId must be non-empty and action one of done, read" },
         { status: checked.status }
       );
     }
-    const { repositoryId, action } = checked;
+    const { repositoryId, action, states, types, ages } = checked;
     const actionable = await db
-      .select({ id: notifications.id })
+      .select({
+        id: notifications.id,
+        isDone: notifications.isDone,
+        reason: notifications.reason,
+        subjectType: notifications.subjectType,
+        subjectState: notifications.subjectState,
+        prMerged: notifications.prMerged,
+        createdAt: notifications.createdAt,
+      })
       .from(notifications)
       .where(
         and(
@@ -236,7 +252,32 @@ export async function POST(request: Request) {
             : eq(notifications.isDone, 0)
         )
       );
-    const cleanIds = actionable.map((n) => n.id);
+    const hasUnread = states ? states.includes("unread") : true;
+    const hasDone = states ? states.includes("done") : true;
+    const isAllStates = hasUnread && hasDone;
+    const isDoneOnly = hasDone && !hasUnread;
+    const now = nowMs();
+    const cleanIds = actionable
+      .filter((n) => {
+        if (!isAllStates && (isDoneOnly ? n.isDone !== 1 : n.isDone !== 0)) {
+          return false;
+        }
+        if (
+          types &&
+          types.length > 0 &&
+          !matchesAnyTypeFilter(n.reason, n.subjectType, types, {
+            prMerged: (n.prMerged ?? 0) === 1,
+            subjectState: n.subjectState ?? null,
+          })
+        ) {
+          return false;
+        }
+        if (ages && ages.length > 0 && !matchAnyAge(n.createdAt, now, ages)) {
+          return false;
+        }
+        return true;
+      })
+      .map((n) => n.id);
     if (cleanIds.length === 0) {
       return NextResponse.json({ updated: 0, action, repositoryId });
     }
