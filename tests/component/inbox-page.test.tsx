@@ -2615,6 +2615,249 @@ describe("sidebar multi-select bulk fan-out", () => {
     expect(screen.queryByText("No pending items for acme/web.")).not.toBeInTheDocument();
   });
 
+  test("confirmed repo done after a filter change only removes matching rows optimistically in unread view", async () => {
+    nav.params = new URLSearchParams("type=mention");
+    const ciItem: InboxItem = {
+      ...firstItem,
+      id: "n_ci",
+      subject: "Nightly build finished",
+      subjectType: "CheckSuite",
+      reason: "ci_activity",
+      isRead: 0,
+      isDone: 0,
+    };
+    const mentionPayload = {
+      ...notificationsPayload,
+      now: Date.parse("2026-01-15T12:00:00Z"),
+      mainFlow: [firstItem],
+      facets: {
+        types: [
+          { value: "all", label: "All", count: 31 },
+          { value: "mention", label: "Mention", count: 30 },
+          { value: "ci_activity", label: "CI activity", count: 1 },
+        ],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 30,
+            quiet: 0,
+            pending: 30,
+            unread: 30,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    const allTypesPayload = {
+      ...notificationsPayload,
+      now: Date.parse("2026-01-15T12:00:00Z"),
+      mainFlow: [firstItem, ciItem],
+      collapsedSection: [
+        {
+          repositoryId: "acme--web",
+          repositoryName: "acme/web",
+          rhythm: "daily",
+          nextDueAt: null,
+          nextDueLabel: "tomorrow",
+          pendingCount: 2,
+          unreadCount: 2,
+        },
+      ],
+      facets: {
+        types: [
+          { value: "all", label: "All", count: 31 },
+          { value: "mention", label: "Mention", count: 30 },
+          { value: "ci_activity", label: "CI activity", count: 1 },
+        ],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 31,
+            quiet: 2,
+            pending: 33,
+            unread: 31,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    let resolveBulk: (value: Response) => void = () => {};
+    const bulkGate = new Promise<Response>((resolve) => {
+      resolveBulk = resolve;
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) return bulkGate;
+      if (url.includes("/api/notifications")) {
+        return url.includes("type=mention")
+          ? Response.json(mentionPayload)
+          : Response.json(allTypesPayload);
+      }
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (30)" }));
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+
+    // Switch live filters to unread-only with all types before confirming.
+    withLiveRoute(() => {
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Show all" }));
+      });
+    });
+    await screen.findByText("Nightly build finished");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Mark 30 done" }));
+
+    // While the request is in flight, only the mention row leaves the list;
+    // the unrelated CI row stays visible and counts do not collapse to 0.
+    await waitFor(() => {
+      expect(screen.queryByText("Fix flaky login redirect")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("Nightly build finished")).toBeInTheDocument();
+    const repoButton = screen.getByRole("button", { name: "Filter by acme/web" });
+    expect(repoButton.parentElement?.textContent).toContain("30");
+    expect(repoButton.parentElement?.textContent).toContain("+2");
+
+    resolveBulk(Response.json({ updated: 30, action: "done" }));
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+  });
+
+  test("confirmed repo done after switching to all-states only marks matching rows done optimistically", async () => {
+    nav.params = new URLSearchParams("type=mention");
+    const mentionItem: InboxItem = { ...firstItem, localUnread: true };
+    const ciItem: InboxItem = {
+      ...firstItem,
+      id: "n_ci",
+      subject: "Nightly build finished",
+      subjectType: "CheckSuite",
+      reason: "ci_activity",
+      isRead: 0,
+      isDone: 0,
+      localUnread: true,
+    };
+    const mentionPayload = {
+      ...notificationsPayload,
+      now: Date.parse("2026-01-15T12:00:00Z"),
+      mainFlow: [mentionItem],
+      facets: {
+        types: [
+          { value: "all", label: "All", count: 31 },
+          { value: "mention", label: "Mention", count: 30 },
+          { value: "ci_activity", label: "CI activity", count: 1 },
+        ],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 30,
+            quiet: 0,
+            pending: 30,
+            unread: 30,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    const allStatesPayload = {
+      ...notificationsPayload,
+      now: Date.parse("2026-01-15T12:00:00Z"),
+      mainFlow: [mentionItem, ciItem],
+      facets: {
+        types: [
+          { value: "all", label: "All", count: 31 },
+          { value: "mention", label: "Mention", count: 30 },
+          { value: "ci_activity", label: "CI activity", count: 1 },
+        ],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 31,
+            quiet: 0,
+            pending: 31,
+            unread: 31,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    let resolveBulk: (value: Response) => void = () => {};
+    const bulkGate = new Promise<Response>((resolve) => {
+      resolveBulk = resolve;
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) return bulkGate;
+      if (url.includes("/api/notifications")) {
+        return url.includes("type=mention")
+          ? Response.json(mentionPayload)
+          : Response.json(allStatesPayload);
+      }
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (30)" }));
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+
+    // Switch live filters to all-states + all types while the dialog stays open.
+    withLiveRoute(() => {
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "State: Unread" }));
+      });
+      act(() => {
+        fireEvent.click(screen.getByRole("checkbox", { name: "Filter by state Done" }));
+      });
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Show all" }));
+      });
+    });
+    await screen.findByText("Nightly build finished");
+    expect(screen.getAllByText("local only")).toHaveLength(2);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Mark 30 done" }));
+
+    // Only the mention row is marked done in place (clearing its localUnread flag);
+    // the unrelated CI row stays pending and keeps its local-only marker.
+    await waitFor(() => {
+      expect(screen.getAllByText("local only")).toHaveLength(1);
+    });
+    const mentionRow = document.getElementById("notification-n_001");
+    const ciRow = document.getElementById("notification-n_ci");
+    expect(mentionRow?.textContent).not.toContain("local only");
+    expect(ciRow?.textContent).toContain("local only");
+
+    // Pending count decrements by the matched row (31 -> 30), not to 0.
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const liveMenu = await screen.findByRole("menu", { name: "Actions for acme/web" });
+    expect(within(liveMenu).getByRole("menuitem", { name: "Mark all as done (30)" })).toBeInTheDocument();
+
+    resolveBulk(Response.json({ updated: 30, action: "done" }));
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+  });
+
   test("bulk done skips repos with nothing pending", async () => {
     nav.params = new URLSearchParams("repo=acme--api");
     const zeroPayload = {

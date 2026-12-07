@@ -23,6 +23,8 @@ import {
   BULK_CONFIRM_THRESHOLD,
 } from "@/lib/bulk";
 import {
+  matchesRepoDoneScope,
+  sameRepoBulkScope,
   useBulkAction,
   useMarkRepoDone,
   useMarkRepoRead,
@@ -738,17 +740,39 @@ function InboxView() {
         : `${ids.length} repositories`;
     const prevDrawer = drawerItem;
     const startDrawerGen = drawerOpenGenRef.current;
-    const targets = items.filter((i) => ids.includes(i.repositoryId));
-    if (prevDrawer != null && ids.includes(prevDrawer.repositoryId)) {
+    const scopeMatchesLive = sameRepoBulkScope(scope, startFilters);
+    const scopeNow = notifQuery.data?.now ?? Date.now();
+    const targets = items.filter(
+      (i) =>
+        ids.includes(i.repositoryId) &&
+        (scopeMatchesLive || matchesRepoDoneScope(i, scope, scopeNow))
+    );
+    if (
+      prevDrawer != null &&
+      (scopeMatchesLive
+        ? ids.includes(prevDrawer.repositoryId)
+        : targets.some((t) => t.id === prevDrawer.id))
+    ) {
       setDrawerItem(null);
     }
-    const intents: PendingIntent[] = ids.map((repositoryId) => ({
-      action: "done",
-      ids: targets.filter((t) => t.repositoryId === repositoryId).map((t) => t.id),
-      state: filters.states,
-      repositoryId,
-      viewKey,
-    }));
+    const intents: PendingIntent[] = scopeMatchesLive
+      ? ids.map((repositoryId) => ({
+          action: "done",
+          ids: targets.filter((t) => t.repositoryId === repositoryId).map((t) => t.id),
+          state: filters.states,
+          repositoryId,
+          viewKey,
+        }))
+      : targets.length > 0
+        ? [
+            {
+              action: "done",
+              ids: targets.map((t) => t.id),
+              state: filters.states,
+              viewKey,
+            },
+          ]
+        : [];
     pendingRef.current = [...pendingRef.current, ...intents];
     setSelected((prev) => {
       if (prev.size === 0) return prev;
@@ -840,11 +864,13 @@ function InboxView() {
     // items, so neither may appear as marked done here. Partial state is
     // reported on the per-repo line instead.
     const partialIds = new Set(partialPairs.map((p) => p.id));
-    const hiddenPending = collapsed
-      .filter(
-        (g) => succeeded.includes(g.repositoryId) && !partialIds.has(g.repositoryId)
-      )
-      .reduce((n, g) => n + g.pendingCount, 0);
+    const hiddenPending = scopeMatchesLive
+      ? collapsed
+          .filter(
+            (g) => succeeded.includes(g.repositoryId) && !partialIds.has(g.repositoryId)
+          )
+          .reduce((n, g) => n + g.pendingCount, 0)
+      : 0;
     const hiddenRepoName =
       succeeded.length === 1
         ? (repoFacets.find((r) => r.id === succeeded[0])?.fullName ??
@@ -919,7 +945,7 @@ function InboxView() {
       // user changed while the batch ran. Every filter field counts.
       const liveFilters = filtersRef.current;
       const filtersUnchanged = filtersEqual(liveFilters, startFilters);
-      if (isUnreadOnly(liveFilters) && filtersUnchanged) {
+      if (isUnreadOnly(liveFilters) && filtersUnchanged && scopeMatchesLive) {
         const activeSet = new Set(liveFilters.repos);
         const emptiedActive = succeeded.filter((id) => activeSet.has(id));
         if (activeSet.size > 0 && emptiedActive.length > 0) {

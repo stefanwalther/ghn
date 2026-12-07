@@ -10,7 +10,12 @@ import type {
   WorkflowRun,
 } from "@/lib/github";
 import { type BulkAction, applyOptimisticList, applyRepoAction } from "./inbox-state";
-import { matchesTypeFilter, type AgeFilter } from "./filters";
+import {
+  matchAnyAge,
+  matchesAnyTypeFilter,
+  matchesTypeFilter,
+  type AgeFilter,
+} from "./filters";
 import { pollWindow } from "./inbox-state";
 import { syncErrorMessage } from "./sync-errors";
 import type { InboxItem } from "@/components/inbox/notification-list";
@@ -91,6 +96,7 @@ export async function fetchJson<T>(
 }
 
 export interface NotificationsResponse {
+  now?: number;
   mainFlow: InboxItem[];
   collapsedSection: DigestGroup[];
   facets: { types: TypeFacet[]; repos: RepoFacet[] };
@@ -278,6 +284,55 @@ export type ThreadSyncResult =
 
 export type RepoBulkFilterScope = Pick<InboxFilters, "states" | "types" | "ages">;
 
+function normalizeBulkStates(states: readonly StateFilter[]): StateFilter[] {
+  if (
+    states.length === 0 ||
+    (states.includes("unread") && states.includes("done"))
+  ) {
+    return ["done", "unread"];
+  }
+  return [...new Set(states)].sort();
+}
+
+function normalizeBulkValues<T extends string>(values: readonly T[]): T[] {
+  return [...new Set(values.filter((v) => v !== "all"))].sort();
+}
+
+/** True when two repo bulk filter scopes target the exact same slice of rows. */
+export function sameRepoBulkScope(
+  a: RepoBulkFilterScope,
+  b: RepoBulkFilterScope
+): boolean {
+  const sa = normalizeBulkStates(a.states);
+  const sb = normalizeBulkStates(b.states);
+  if (sa.length !== sb.length || sa.some((v, i) => v !== sb[i])) return false;
+  const ta = normalizeBulkValues(a.types);
+  const tb = normalizeBulkValues(b.types);
+  if (ta.length !== tb.length || ta.some((v, i) => v !== tb[i])) return false;
+  const aa = normalizeBulkValues(a.ages);
+  const ab = normalizeBulkValues(b.ages);
+  return aa.length === ab.length && aa.every((v, i) => v === ab[i]);
+}
+
+/** True when an inbox row would be marked done by a repo-scoped done request. */
+export function matchesRepoDoneScope(
+  item: InboxItem,
+  scope: RepoBulkFilterScope,
+  now: number
+): boolean {
+  if (item.isDone !== 0) return false;
+  if (scope.states.length > 0 && !scope.states.includes("unread")) return false;
+  if (
+    !matchesAnyTypeFilter(item.reason, item.subjectType ?? null, scope.types, {
+      prMerged: item.prMerged ?? false,
+      subjectState: item.subjectState ?? null,
+    })
+  ) {
+    return false;
+  }
+  return matchAnyAge(item.createdAt, now, scope.ages);
+}
+
 function buildRepoBulkBody(
   repositoryId: string,
   action: "done" | "read",
@@ -321,44 +376,101 @@ export function useMarkRepoDone(filters: InboxFilters) {
       await client.cancelQueries({ queryKey: key });
       const previous = client.getQueryData<NotificationsResponse>(key);
       if (!previous) return { previous };
+      const scope = vars.scope ?? filters;
+      const scopeMatchesLive = sameRepoBulkScope(scope, filters);
       // Done rows stay put in the done-only view and are marked in place
       // when both states show, matching the confirmed server state. Only
       // the unread-only view removes rows.
       const isUnreadOnly =
         filters.states.includes("unread") && !filters.states.includes("done");
       const leavesView = isUnreadOnly;
-      const removed = leavesView
-        ? previous.mainFlow.filter((item) => item.repositoryId === vars.repositoryId)
-        : [];
-      const nextMainFlow = applyRepoAction(previous.mainFlow, vars.repositoryId, "done", filters.states);
-      const nextTypes = previous.facets.types.map((facet) => {
-        if (facet.value === "all") {
-          return { ...facet, count: Math.max(0, facet.count - removed.length) };
-        }
-        const dec = removed.filter((item) =>
-          matchesTypeFilter(item.reason, item.subjectType ?? null, facet.value, {
-            prMerged: item.prMerged ?? false,
-            subjectState: item.subjectState ?? null,
-          })
-        ).length;
-        return { ...facet, count: Math.max(0, facet.count - dec) };
-      });
-      const nextRepos = previous.facets.repos.map((repo) =>
-        repo.id === vars.repositoryId
-          ? leavesView
-            ? { ...repo, main: 0, quiet: 0, pending: 0, unread: 0 }
-            : { ...repo, pending: 0 }
-          : repo
+      const decrementTypes = (removed: InboxItem[]) =>
+        previous.facets.types.map((facet) => {
+          if (facet.value === "all") {
+            return { ...facet, count: Math.max(0, facet.count - removed.length) };
+          }
+          const dec = removed.filter((item) =>
+            matchesTypeFilter(item.reason, item.subjectType ?? null, facet.value, {
+              prMerged: item.prMerged ?? false,
+              subjectState: item.subjectState ?? null,
+            })
+          ).length;
+          return { ...facet, count: Math.max(0, facet.count - dec) };
+        });
+
+      if (scopeMatchesLive) {
+        const removed = leavesView
+          ? previous.mainFlow.filter((item) => item.repositoryId === vars.repositoryId)
+          : [];
+        const nextMainFlow = applyRepoAction(
+          previous.mainFlow,
+          vars.repositoryId,
+          "done",
+          filters.states
+        );
+        const nextTypes = decrementTypes(removed);
+        const nextRepos = previous.facets.repos.map((repo) =>
+          repo.id === vars.repositoryId
+            ? leavesView
+              ? { ...repo, main: 0, quiet: 0, pending: 0, unread: 0 }
+              : { ...repo, pending: 0 }
+            : repo
+        );
+        const nextCollapsed = leavesView
+          ? (previous.collapsedSection ?? []).filter(
+              (group) => group.repositoryId !== vars.repositoryId
+            )
+          : (previous.collapsedSection ?? []);
+        const next: NotificationsResponse = {
+          ...previous,
+          mainFlow: nextMainFlow,
+          collapsedSection: nextCollapsed,
+          facets: { types: nextTypes, repos: nextRepos },
+        };
+        client.setQueryData<NotificationsResponse>(key, next);
+        return { previous };
+      }
+
+      // Saved confirmation scope differs from live filters: mutate only the
+      // visible rows selected by the saved scope and decrement counts by
+      // those rows; quiet and collapsed groups refresh on settle.
+      const now = previous.now ?? Date.now();
+      const matched = previous.mainFlow.filter(
+        (item) =>
+          item.repositoryId === vars.repositoryId &&
+          matchesRepoDoneScope(item, scope, now)
       );
-      const nextCollapsed = leavesView
-        ? (previous.collapsedSection ?? []).filter(
-            (group) => group.repositoryId !== vars.repositoryId
-          )
-        : (previous.collapsedSection ?? []);
+      const matchedIds = matched.map((item) => item.id);
+      const removed = leavesView ? matched : [];
+      const removedUnread = removed.filter((item) => item.isRead === 0).length;
+      const nextMainFlow = applyOptimisticList(
+        previous.mainFlow,
+        matchedIds,
+        "done",
+        filters.states
+      );
+      const nextTypes = decrementTypes(removed);
+      const nextRepos = previous.facets.repos.map((repo) => {
+        if (repo.id !== vars.repositoryId) return repo;
+        const nextMain = leavesView ? Math.max(0, repo.main - removed.length) : repo.main;
+        const nextPending =
+          repo.pending !== undefined
+            ? Math.max(0, repo.pending - matched.length)
+            : undefined;
+        const nextUnread =
+          leavesView && repo.unread !== undefined
+            ? Math.max(0, repo.unread - removedUnread)
+            : repo.unread;
+        return {
+          ...repo,
+          main: nextMain,
+          ...(nextPending !== undefined ? { pending: nextPending } : {}),
+          ...(nextUnread !== undefined ? { unread: nextUnread } : {}),
+        };
+      });
       const next: NotificationsResponse = {
         ...previous,
         mainFlow: nextMainFlow,
-        collapsedSection: nextCollapsed,
         facets: { types: nextTypes, repos: nextRepos },
       };
       client.setQueryData<NotificationsResponse>(key, next);
