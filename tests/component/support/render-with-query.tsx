@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, type RenderOptions } from "@testing-library/react";
 import * as React from "react";
+import { TooltipProvider } from "@/components/ui/tooltip";
 
 /**
  * Fresh Query client per check: no retries (a failing stub must surface as
@@ -23,11 +24,19 @@ export function createTestQueryClient(): QueryClient {
   });
 }
 
+/**
+ * Renders under the app's client providers. They go in as the `wrapper`, so
+ * `rerender(<Page />)` keeps the same tree and the page does not remount.
+ */
 export function renderWithQuery(ui: React.ReactElement, options?: RenderOptions) {
   const client = createTestQueryClient();
-  const result = render(
-    <QueryClientProvider client={client}>{ui}</QueryClientProvider>,
-    options
-  );
+  function Wrapper({ children }: { children: React.ReactNode }) {
+    return (
+      <QueryClientProvider client={client}>
+        <TooltipProvider delayDuration={0}>{children}</TooltipProvider>
+      </QueryClientProvider>
+    );
+  }
+  const result = render(ui, { ...options, wrapper: Wrapper });
   return { client, ...result };
 }

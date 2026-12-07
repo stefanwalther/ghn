@@ -1,21 +1,25 @@
 #!/bin/bash
 # Ensure the ghn web UI is running locally, starting it when down,
-# then open it in the browser.
+# then open it in the browser. Serves the production build by default;
+# --dev opts into the hot-reloading development server.
 #
 # - App already running  -> open http://localhost:<port>/ and exit.
-# - App not running      -> install deps when stale, start the server in
-#                           the background, wait until it answers, then open it.
+# - App not running      -> install deps when stale, build the production
+#                           bundle when it no longer matches the checkout,
+#                           start the server in the background, wait until
+#                           it answers, then open it.
 # - App running but stale -> kill it first, rebuild, then launch the new
 #                           version: a newer commit, changed dependencies,
-#                           or a dev/prod mode switch stops the old server,
-#                           clears the Next.js cache (dev) or rebuilds the
-#                           bundle (prod), and starts a fresh server.
+#                           a dev/prod mode switch, or (prod) uncommitted
+#                           edits since the last build stop the old server,
+#                           clear the Next.js cache (dev) or rebuild the
+#                           bundle (prod), and start a fresh server.
 #
 # This is the single canonical entrypoint owning those internals; thin
 # launchers (e.g. Raycast scripts, Makefile targets) just call this file
 # instead of reimplementing the checks.
 #
-# Usage: ensure-web.sh [--prod] [--port N] [--no-open] [--no-restart] [--help]
+# Usage: scripts/ensure-web.sh [--prod] [--dev] [--port N] [--no-open] [--no-restart] [--help]
 
 set -u
 
@@ -24,16 +28,20 @@ WEB_PORT="${WEB_PORT:-}"
 OPEN=1
 RESTART=1
 REBUILD=0
-MODE="dev"
+MODE="prod"
 
 usage() {
   cat <<EOF
-Usage: ensure-web.sh [options]
+Usage: scripts/ensure-web.sh [--prod] [--dev] [--port N] [--no-open] [--no-restart] [--help]
 
-Ensure the ghn web UI is running locally, then open it.
+Ensure the ghn web UI is running locally, then open it. Serves the
+production build by default.
 
 Options:
-  --prod           Start the production server (build + start) instead of dev.
+  --prod           Production server (build + start). The default; kept
+                   as an alias for older launchers.
+  --dev            Start the development server (next dev, hot reload)
+                   instead of the production build.
   --port N         Listen on port N (default: per-workspace port, or \$PORT).
   --no-open        Ensure running, but do not open the browser.
   --no-restart     Never restart a running server; just open it even
@@ -42,14 +50,17 @@ Options:
 
 Behavior:
   1. When http://localhost:<port>/ answers and the server matches the
-     checkout (same commit, fresh deps, same dev/prod mode), just open it.
+     checkout (same commit, fresh deps, same dev/prod mode and, in
+     production, no edits since the bundle was built), just open it.
   2. When the server answers but predates the checkout (newer commit,
-     stale node_modules, or dev/prod mismatch), kill it, rebuild, then
-     open the fresh server. Pass --no-restart to open a stale server
-     as-is.
+     stale node_modules, dev/prod mismatch, or a production bundle that
+     is missing, older than package.json, or built before the latest
+     uncommitted edits), kill it, rebuild, then open the fresh server.
+     Pass --no-restart to open a stale server as-is.
   3. Otherwise installs deps with bun when node_modules is stale,
-     starts the server in the background (dev by default), waits
-     until it answers, then opens it.
+     rebuilds the production bundle only when it no longer matches the
+     checkout, starts the server in the background, waits until it
+     answers, then opens it.
 
 Port allocation (bg-style):
   Each checkout resolves a stable per-workspace port via
@@ -58,7 +69,7 @@ Port allocation (bg-style):
 
 Examples:
   scripts/ensure-web.sh
-  scripts/ensure-web.sh --prod
+  scripts/ensure-web.sh --dev
   PORT=21121 scripts/ensure-web.sh --no-open
 EOF
 }
@@ -67,6 +78,7 @@ PORT_FROM_CLI=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --prod) MODE="prod"; shift ;;
+    --dev) MODE="dev"; shift ;;
     --port) PORT_FROM_CLI="${2:?--port needs a value}"; shift 2 ;;
     --port=*) PORT_FROM_CLI="${1#--port=}"; shift ;;
     --no-open) OPEN=0; shift ;;
@@ -176,15 +188,59 @@ running_mode() {
   echo "unknown"
 }
 
+# A cheap fingerprint of uncommitted work: "clean" for a clean checkout,
+# otherwise a hash over the status, the tracked diff, and the untracked
+# files' contents, so a second edit to an already modified file still
+# changes it. Production serves a fixed bundle, so this is how a dirty
+# checkout tells a current build from one that predates the latest edit.
+tree_fingerprint() {
+  local status
+  status="$(git status --porcelain --untracked-files=all 2>/dev/null)" || {
+    echo "unknown"
+    return 0
+  }
+  if [ -z "${status}" ]; then
+    echo "clean"
+    return 0
+  fi
+  {
+    printf '%s\n' "${status}"
+    git diff HEAD --no-ext-diff --binary 2>/dev/null
+    git ls-files --others --exclude-standard 2>/dev/null | git hash-object --stdin-paths 2>/dev/null
+  } | git hash-object --stdin 2>/dev/null || echo "unknown"
+}
+
 state_field() {
   sed -n "s/^$1=//p" "$STATE_FILE" 2>/dev/null | head -n1
 }
 
 # Record what is serving this port so later runs can tell a stale server
 # from a fresh one. Also adopts servers this script did not start: the
-# next run then restarts them once the checkout moves on.
+# next run then restarts them once the checkout moves on. The working-tree
+# fingerprint is taken after the build, so files the build itself rewrites
+# (next-env.d.ts) never read as fresh edits.
 write_state() {
-  printf 'SHA=%s\nMODE=%s\nAPP_DIR=%s\n' "$(current_sha)" "$MODE" "$APP_DIR" >"$STATE_FILE" 2>/dev/null || true
+  printf 'SHA=%s\nMODE=%s\nAPP_DIR=%s\nTREE=%s\n' \
+    "$(current_sha)" "$MODE" "$APP_DIR" "$(tree_fingerprint)" >"$STATE_FILE" 2>/dev/null || true
+}
+
+# Prints why the production bundle in .next/ must be rebuilt before it is
+# served, or nothing when it matches this checkout. A server this script
+# did not start has no recorded tree and is adopted as-is.
+bundle_stale_reason() {
+  if [ ! -f .next/BUILD_ID ]; then
+    echo "production bundle is missing"
+    return 0
+  fi
+  if [ package.json -nt .next/BUILD_ID ] || { [ -f bun.lock ] && [ bun.lock -nt .next/BUILD_ID ]; }; then
+    echo "production bundle is older than package.json or bun.lock"
+    return 0
+  fi
+  if [ -n "$(state_field SHA)" ] && [ "$(state_field TREE)" != "$(tree_fingerprint)" ]; then
+    echo "working tree changed since the production bundle was built"
+    return 0
+  fi
+  return 1
 }
 
 # Stop only listeners we own: node/bun processes whose working directory
@@ -282,9 +338,9 @@ stale_reason() {
     echo "server runs in ${detected} mode but ${MODE} was requested"
     return 0
   fi
-  if [ "${MODE}" = "prod" ] && { [ ! -f .next/BUILD_ID ] || [ package.json -nt .next/BUILD_ID ]; }; then
-    echo "production bundle is missing or older than package.json"
-    return 0
+  if [ "${MODE}" = "prod" ]; then
+    bundle_stale_reason
+    return $?
   fi
   return 1
 }
@@ -297,7 +353,12 @@ if is_up; then
     REASON="$(stale_reason || true)"
   fi
   if [ -z "${REASON}" ]; then
-    write_state
+    # A fresh server already matches the state. Only record a server we
+    # have no state for (adoption): with --no-restart a stale server must
+    # stay recorded as stale so the next normal run still restarts it.
+    if [ "${RESTART}" -eq 1 ] || [ ! -f "${STATE_FILE}" ]; then
+      write_state
+    fi
     [ "${OPEN}" -eq 1 ] && open_url
     exit 0
   fi
@@ -355,18 +416,34 @@ fi
 
 cd "${APP_DIR}" || exit 1
 
-if [ ! -d node_modules ] || [ package.json -nt node_modules ] || { [ -f bun.lock ] && [ bun.lock -nt node_modules ]; }; then
+if deps_stale; then
   echo "ensure-web.sh: installing dependencies (bun install)"
   bun install || exit 1
   # A no-op install leaves node_modules older than the manifests, which
   # would read as "stale deps" on every later run and restart the server
   # in a loop. Mark deps current once the install succeeds.
   [ -d node_modules ] && touch node_modules
+  REBUILD=1
 fi
 
 if [ "${MODE}" = "prod" ]; then
-  echo "ensure-web.sh: building production bundle"
-  bun run build || exit 1
+  # Rebuild only when the bundle no longer matches the checkout: a new
+  # version, fresh deps, no record of the last build (or a dev server used
+  # .next/ since), or uncommitted edits made after it.
+  BUILD_REASON=""
+  if [ "${REBUILD}" -eq 1 ]; then
+    BUILD_REASON="the checkout changed"
+  elif [ "$(state_field APP_DIR)" != "${APP_DIR}" ] || [ "$(state_field MODE)" != "prod" ]; then
+    BUILD_REASON="no record of a production build for this checkout"
+  else
+    BUILD_REASON="$(bundle_stale_reason || true)"
+  fi
+  if [ -n "${BUILD_REASON}" ]; then
+    echo "ensure-web.sh: building production bundle (${BUILD_REASON})"
+    bun run build || exit 1
+  else
+    echo "ensure-web.sh: production bundle matches the checkout; skipping the build"
+  fi
 elif [ "${REBUILD}" -eq 1 ] && [ -d .next ]; then
   # Dev compiles on demand, but a new version must not reuse the old
   # cache (stale chunks survive a plain restart). Clear it so the new
@@ -385,11 +462,13 @@ else
   nohup bun --bun next dev -p "$PORT" >"$LOG_FILE" 2>&1 &
 fi
 
-for _ in $(seq 1 60); do
+# Poll four times a second so the browser opens as soon as the server
+# answers, for up to 60 seconds.
+for _ in $(seq 1 240); do
   if is_up; then
     break
   fi
-  sleep 1
+  sleep 0.25
 done
 
 if ! is_up; then

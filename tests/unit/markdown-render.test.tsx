@@ -59,3 +59,10 @@ describe("Markdown PR autolinks", () => {
     expect(html).not.toContain("/issues/4489");
   });
 });
+
+describe("Markdown memoization", () => {
+  // The drawer re-renders on unrelated state; the body must not re-parse.
+  test("the component is memoized", () => {
+    expect((Markdown as unknown as { $$typeof: symbol }).$$typeof).toBe(Symbol.for("react.memo"));
+  });
+});

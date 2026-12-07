@@ -4,6 +4,27 @@ export interface SnoozePreset {
   at: number;
 }
 
+// Cached formatters: presets and labels render for every repository row,
+// and building locale data per call was a measurable share of mount time.
+let timeFormat: Intl.DateTimeFormat | null = null;
+let weekdayFormat: Intl.DateTimeFormat | null = null;
+let monthDayFormat: Intl.DateTimeFormat | null = null;
+
+function formatTime(ts: number): string {
+  timeFormat ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+  return timeFormat.format(ts);
+}
+
+function formatWeekday(ts: number): string {
+  weekdayFormat ??= new Intl.DateTimeFormat(undefined, { weekday: "short" });
+  return weekdayFormat.format(ts);
+}
+
+function formatMonthDay(ts: number): string {
+  monthDayFormat ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+  return monthDayFormat.format(ts);
+}
+
 function atTime(base: Date, hours: number, minutes = 0): number {
   const d = new Date(base);
   d.setHours(hours, minutes, 0, 0);
@@ -50,12 +71,9 @@ export function snoozePresets(now: number): SnoozePreset[] {
   nextMonthBase.setDate(Math.min(base.getDate(), lastDayNextMonth));
   const nextMonthAt = nextMonthBase.getTime();
 
-  const time = (ts: number) =>
-    new Date(ts).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-  const weekday = (ts: number) =>
-    new Date(ts).toLocaleDateString(undefined, { weekday: "short" });
-  const monthDay = (ts: number) =>
-    new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  const time = formatTime;
+  const weekday = formatWeekday;
+  const monthDay = formatMonthDay;
 
   return [
     { value: "1h", label: `In 1 hour (${time(in1h)})`, at: in1h },
@@ -82,15 +100,11 @@ export function isSnoozed(snoozedUntil: number | null, now: number): boolean {
 export function formatSnoozeUntil(snoozedUntil: number | null, now: number): string {
   if (!isSnoozed(snoozedUntil, now)) return "Not snoozed";
   const ts = snoozedUntil as number;
-  const time = new Date(ts).toLocaleTimeString(undefined, {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  const time = formatTime(ts);
   const startOfToday = new Date(now).setHours(0, 0, 0, 0);
   const startOfTs = new Date(ts).setHours(0, 0, 0, 0);
   const dayDiff = Math.round((startOfTs - startOfToday) / (24 * 3600 * 1000));
   if (dayDiff <= 0) return `Today ${time}`;
   if (dayDiff === 1) return `Tomorrow ${time}`;
-  const weekday = new Date(ts).toLocaleDateString(undefined, { weekday: "short" });
-  return `${weekday} ${time}`;
+  return `${formatWeekday(ts)} ${time}`;
 }

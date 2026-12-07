@@ -18,12 +18,18 @@ const Checkbox = React.forwardRef<HTMLInputElement, CheckboxProps>(
     React.useEffect(() => {
       if (innerRef.current) innerRef.current.indeterminate = indeterminate === true;
     }, [indeterminate]);
+    // Stable merged ref: an inline callback would detach and re-attach the
+    // node on every render, once per row in a long list.
+    const mergedRef = React.useCallback(
+      (node: HTMLInputElement | null) => {
+        innerRef.current = node;
+        setRef(ref, node);
+      },
+      [ref]
+    );
     return (
       <input
-        ref={(node) => {
-          innerRef.current = node;
-          setRef(ref, node);
-        }}
+        ref={mergedRef}
         type="checkbox"
         checked={checked}
         aria-checked={indeterminate ? "mixed" : undefined}

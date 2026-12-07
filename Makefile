@@ -83,14 +83,14 @@ test-build-version: ## Verify version computation (manifest + git SHA + .dirty, 
 dev: install ## Run the dev server with hot reload in the foreground (per-workspace port via resolve-dev-runtime.sh; explicit PORT wins).
 	$(BUN) run dev
 
-web-open: ## Ensure the web UI is running and fresh (restart when stale), then open it.
+web-open: ## Ensure the production web UI is running and fresh (rebuild and restart when stale), then open it.
 	scripts/ensure-web.sh
 
 web-serve: build ## Build and serve production in the foreground (per-workspace port via resolve-dev-runtime.sh; explicit PORT wins).
 	$(BUN) run start
 
-start: ## Build, serve production in the background and open it (install when stale; explicit PORT wins).
-	scripts/ensure-web.sh --prod
+start: ## Serve production in the background and open it, building only when stale (same as web-open; explicit PORT wins).
+	scripts/ensure-web.sh
 
 up: ## Build and start the container in the background (needs .env with GH_TOKEN).
 	@if [ ! -f .env ]; then echo "Missing .env. Copy .env.example to .env and set GH_TOKEN first."; exit 1; fi

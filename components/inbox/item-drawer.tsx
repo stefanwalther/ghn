@@ -65,7 +65,12 @@ function runDotClass(conclusion: string | null): string {
   return "h-2 w-2 shrink-0 rounded-full bg-muted";
 }
 
-export function ItemDrawer({
+/**
+ * The preview drawer. Memoized: with stable callbacks from the inbox, an
+ * unrelated inbox update (a selection, a notice) does not re-render the
+ * drawer or its markdown.
+ */
+export const ItemDrawer = React.memo(function ItemDrawer({
   item,
   syncing,
   onClose,
@@ -485,4 +490,4 @@ export function ItemDrawer({
       </aside>
     </div>
   );
-}
+});

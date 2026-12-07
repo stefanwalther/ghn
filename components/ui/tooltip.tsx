@@ -5,8 +5,14 @@ import * as TooltipPrimitive from "@radix-ui/react-tooltip";
 
 import { cn } from "@/lib/utils";
 
+// Set by TooltipProvider so a Tooltip can tell whether a provider already
+// sits above it. The app mounts one provider at the root; a component
+// rendered on its own (isolated tests, stories) falls back to a private one.
+const TooltipProviderPresentContext = React.createContext(false);
+
 function TooltipProvider({
   delayDuration = 0,
+  children,
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Provider>) {
   return (
@@ -14,18 +20,20 @@ function TooltipProvider({
       data-slot="tooltip-provider"
       delayDuration={delayDuration}
       {...props}
-    />
+    >
+      <TooltipProviderPresentContext.Provider value={true}>
+        {children}
+      </TooltipProviderPresentContext.Provider>
+    </TooltipPrimitive.Provider>
   );
 }
 
 function Tooltip({
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Root>) {
-  return (
-    <TooltipProvider>
-      <TooltipPrimitive.Root data-slot="tooltip" {...props} />
-    </TooltipProvider>
-  );
+  const hasProvider = React.useContext(TooltipProviderPresentContext);
+  const root = <TooltipPrimitive.Root data-slot="tooltip" {...props} />;
+  return hasProvider ? root : <TooltipProvider>{root}</TooltipProvider>;
 }
 
 function TooltipTrigger({

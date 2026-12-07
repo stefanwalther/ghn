@@ -51,10 +51,11 @@ export function splitInbox<T extends GroupableNotification>(
   return { mainFlow, collapsedRepoIds };
 }
 
+// One cached formatter: the label renders for every digest row.
+let dueDateFormat: Intl.DateTimeFormat | null = null;
+
 export function formatDueDate(nextDueAt: number | null): string {
   if (nextDueAt == null) return "Immediate";
-  return new Date(nextDueAt).toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-  });
+  dueDateFormat ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+  return dueDateFormat.format(nextDueAt);
 }

@@ -91,8 +91,32 @@ that is reported rather than failed.
 bun run dev      # local inbox on http://localhost:21120
 bun run db:seed  # replace all notifications and repositories with demo data; development database only (the UI never seeds)
 bun run db:push  # explicit schema push, also runs automatically on boot
-make web-open    # ensure the server is running and fresh (restart when stale), then open it
+make start       # serve the production build in the background and open it
+make dev         # hot-reloading dev server in the foreground
 ```
+
+### The local launcher
+
+`make start`, `make web-open` and `scripts/open-ghn-web.sh` all run
+`scripts/ensure-web.sh`, which serves the production build. Production is
+the default because the dev server compiles on demand: the first load and
+every route switch wait for webpack, which makes the app feel slow.
+
+```text
+Usage: scripts/ensure-web.sh [--prod] [--dev] [--port N] [--no-open] [--no-restart] [--help]
+```
+
+- `--dev` starts `next dev` in the background instead, for hot reload.
+- `--prod` is the default and stays accepted for older launchers.
+- `--no-restart` opens a running server as-is, even when it is stale.
+
+A running server is rebuilt and restarted when the checkout moved on: a new
+commit, changed dependencies, a dev/prod switch, or, in production, a
+missing or outdated `.next/BUILD_ID` or uncommitted edits made since the
+last build. The launcher records a fingerprint of the working tree after
+each production build, so editing a file in a dirty checkout and running
+`make start` again picks the edit up. When nothing changed, a stopped
+server restarts without a rebuild.
 
 ## Configuration
 

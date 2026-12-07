@@ -16,7 +16,6 @@ import {
   matchesTypeFilter,
   type AgeFilter,
 } from "./filters";
-import { pollWindow } from "./inbox-state";
 import { syncErrorMessage } from "./sync-errors";
 import type { InboxItem } from "@/components/inbox/notification-list";
 import type { DigestGroup } from "@/components/inbox/digest-section";
@@ -736,12 +735,9 @@ export function useSyncFlow(filters: InboxFilters) {
   const syncing = useUIStore((s) => s.activeSyncRuns.length > 0);
   const pollSecs = useUIStore((s) => s.syncPollSecs);
   const syncError = useUIStore((s) => s.syncError);
-  const [nowMs, setNowMs] = React.useState(() => Date.now());
-
-  React.useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, []);
+  // No clock here: the poll-window countdown and "synced 2 mins ago" tick
+  // inside leaf components (components/inbox/sync-status-controls.tsx), so
+  // an idle inbox never re-renders its rows once a second.
 
   const refresh = React.useCallback(
     async (opts?: { full?: boolean }) => {
@@ -757,7 +753,6 @@ export function useSyncFlow(filters: InboxFilters) {
         ? connectionQuery.data.lastSyncAt
         : null;
   const stale = notifQuery.data?.stale === true;
-  const poll = pollWindow(lastSyncAt, pollSecs, nowMs);
   const connData = connectionQuery.data;
   const conn: ConnectionState | null = connData
     ? { connected: connData.connected === true, reason: connData.reason }
@@ -767,13 +762,10 @@ export function useSyncFlow(filters: InboxFilters) {
     refresh,
     syncing,
     pollSecs,
-    countdownSecs: poll.countdownSecs,
-    inPollWindow: poll.inWindow && !syncing,
     lastSyncAt,
     stale,
     syncError,
     conn,
-    nowMs,
   };
 }
 

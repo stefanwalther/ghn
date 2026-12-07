@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
-import { snoozePresets } from "@/lib/snooze";
+import type { SnoozePreset } from "@/lib/snooze";
 
 export interface RepoRowData {
   id: string;
@@ -27,20 +27,26 @@ function toLocalInputValue(ts: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function RepoRow({
+/**
+ * One repository on the repositories page. Memoized, and the snooze presets
+ * come from the page: every row offers the same six, so they are computed
+ * once instead of once per row.
+ */
+export const RepoRow = React.memo(function RepoRow({
   repo,
+  presets,
   onRhythm,
   onSnooze,
   onPin,
   busy,
 }: {
   repo: RepoRowData;
+  presets: SnoozePreset[];
   onRhythm: (id: string, rhythm: string) => void;
   onSnooze: (id: string, snoozedUntil: number | null) => void;
   onPin: (id: string, pinned: boolean) => void;
   busy: boolean;
 }) {
-  const presets = React.useMemo(() => snoozePresets(Date.now()), []);
   const [customOpen, setCustomOpen] = React.useState(false);
   const [customValue, setCustomValue] = React.useState(() =>
     toLocalInputValue(Date.now() + 24 * 3600 * 1000)
@@ -158,4 +164,4 @@ export function RepoRow({
       ) : null}
     </div>
   );
-}
+});
