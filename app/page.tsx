@@ -672,11 +672,13 @@ function InboxView() {
     }
   ) {
     // Placeholder facets belong to the previous filter while a filter change is
-    // loading; block repo actions until the active filter's facets arrive.
-    if (notifQuery.isPlaceholderData) return;
+    // loading; block unconfirmed repo actions until the active filter's facets arrive.
+    if (!opts?.confirmed && notifQuery.isPlaceholderData) return;
     const requested = Array.isArray(repositoryIds) ? repositoryIds : [repositoryIds];
     // Only repos with pending items under the active filters act. Zero-count
-    // members are neither confirmed, busied, nor sent.
+    // members are neither confirmed, busied, nor sent. Confirmed actions
+    // already validated their repo list against the captured confirmation
+    // scope, so they bypass live-facet eligibility checks.
     const pendingOf = (id: string) => {
       const facet = repoFacets.find((r) => r.id === id);
       const quietGroup = collapsed.find((g) => g.repositoryId === id);
@@ -685,7 +687,9 @@ function InboxView() {
         (((facet?.main ?? 0) + (facet?.quiet ?? 0)) || quietGroup?.pendingCount || 0)
       );
     };
-    const ids = requested.filter((id) => pendingOf(id) > 0);
+    const ids = opts?.confirmed
+      ? requested
+      : requested.filter((id) => pendingOf(id) > 0);
     const first = requested[0] ?? "";
     const requestedName =
       requested.length === 1
@@ -706,21 +710,23 @@ function InboxView() {
       types: startFilters.types,
       ages: startFilters.ages,
     };
-    // Totals use the filter-scoped pending count so the dialog and mutation
-    // match what the active filters select.
-    let total = 0;
-    let main = 0;
-    for (const id of ids) total += pendingOf(id);
-    for (const id of ids) main += repoFacets.find((r) => r.id === id)?.main ?? 0;
-    // In the unread view, facet main + quiet matches the filter-scoped
-    // pending total even when type or age filters are active. The all view
-    // folds already-done rows into facet main, so only the unread view
-    // shares the total's scope.
-    const splitExact = isUnreadOnly(filters);
-    const quiet = splitExact ? Math.max(0, total - main) : 0;
-    if (!opts?.confirmed && total > BULK_CONFIRM_THRESHOLD) {
-      setConfirmDone({ repositoryIds: ids, total, main, quiet, scope });
-      return;
+    if (!opts?.confirmed) {
+      // Totals use the filter-scoped pending count so the dialog and mutation
+      // match what the active filters select.
+      let total = 0;
+      let main = 0;
+      for (const id of ids) total += pendingOf(id);
+      for (const id of ids) main += repoFacets.find((r) => r.id === id)?.main ?? 0;
+      // In the unread view, facet main + quiet matches the filter-scoped
+      // pending total even when type or age filters are active. The all view
+      // folds already-done rows into facet main, so only the unread view
+      // shares the total's scope.
+      const splitExact = isUnreadOnly(filters);
+      const quiet = splitExact ? Math.max(0, total - main) : 0;
+      if (total > BULK_CONFIRM_THRESHOLD) {
+        setConfirmDone({ repositoryIds: ids, total, main, quiet, scope });
+        return;
+      }
     }
     setNotice(null);
     setPendingRepos((prev) => new Set([...prev, ...ids]));

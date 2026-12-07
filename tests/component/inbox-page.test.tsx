@@ -2519,6 +2519,102 @@ describe("sidebar multi-select bulk fan-out", () => {
     expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
   });
 
+  test("confirmed repo done still executes its saved scope when live filters have zero pending items", async () => {
+    nav.params = new URLSearchParams("type=pull_request");
+    const prPayload = {
+      ...notificationsPayload,
+      facets: {
+        types: [
+          { value: "all", label: "All", count: 30 },
+          { value: "pull_request", label: "Pull requests", count: 30 },
+          { value: "mention", label: "Mention", count: 0 },
+        ],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 30,
+            quiet: 0,
+            pending: 30,
+            unread: 30,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    const emptyMentionPayload = {
+      ...notificationsPayload,
+      mainFlow: [],
+      facets: {
+        types: [
+          { value: "all", label: "All", count: 30 },
+          { value: "pull_request", label: "Pull requests", count: 30 },
+          { value: "mention", label: "Mention", count: 0 },
+        ],
+        repos: [
+          {
+            id: "acme--web",
+            fullName: "acme/web",
+            main: 0,
+            quiet: 0,
+            pending: 0,
+            unread: 0,
+            isSnoozed: false,
+          },
+        ],
+      },
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        return Response.json({ updated: 30, action: "done" });
+      }
+      if (url.includes("/api/notifications")) {
+        return url.includes("type=mention")
+          ? Response.json(emptyMentionPayload)
+          : Response.json(prPayload);
+      }
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    // Open the confirmation dialog under type=pull_request (30 items).
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (30)" }));
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+
+    // Switch filters while the dialog remains open to a view where acme/web
+    // has zero pending items, then confirm the saved dialog.
+    withLiveRoute(() => {
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Filter by Mention" }));
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("Fix flaky login redirect")).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Mark 30 done" }));
+
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+    const [, init] = callsTo(fetchMock, "/api/notifications/bulk")[0]!;
+    expect(JSON.parse(String(init?.body))).toEqual({
+      repositoryId: "acme--web",
+      action: "done",
+      states: ["unread"],
+      types: ["pull_request"],
+    });
+    expect(screen.queryByText("No pending items for acme/web.")).not.toBeInTheDocument();
+  });
+
   test("bulk done skips repos with nothing pending", async () => {
     nav.params = new URLSearchParams("repo=acme--api");
     const zeroPayload = {
