@@ -68,106 +68,159 @@ function menuHeight(sections: MenuSection[]): number {
   return rows * ITEM_HEIGHT + sections.length * SECTION_EXTRA + MENU_PADDING;
 }
 
-export function ItemMenu({
+/** The row a shared menu is open for, and where it opens. */
+export interface ItemMenuRequest {
+  itemId: string;
+  /**
+   * Cursor position from a right-click. Null, or (0, 0) from a keyboard
+   * context menu, anchors the menu to the row's trigger instead.
+   */
+  anchor: { x: number; y: number } | null;
+  /** The row's trigger, for positioning and for focus on close. */
+  triggerEl: HTMLElement | null;
+}
+
+/**
+ * The per-row button that opens the shared actions menu. Rows render only
+ * this; the menu itself is mounted once for the whole list.
+ */
+export const ItemMenuTrigger = React.memo(function ItemMenuTrigger({
   item,
-  syncing,
-  onAction,
-  isRepoSelected,
-  contextAnchor,
-  onContextClose,
+  open,
+  onToggle,
+  ref,
 }: {
   item: InboxItem;
+  open: boolean;
+  onToggle: (item: InboxItem, triggerEl: HTMLButtonElement) => void;
+  ref?: React.Ref<HTMLButtonElement>;
+}) {
+  return (
+    <HintTooltip label={`Actions for ${item.subject}`} shortcut="m">
+      <button
+        ref={ref}
+        type="button"
+        aria-label={`Actions for ${item.subject}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggle(item, e.currentTarget);
+        }}
+        className="cursor-pointer rounded-md p-2 transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <MoreHorizontal className="h-4 w-4" aria-hidden />
+      </button>
+    </HintTooltip>
+  );
+});
+
+function menuPosition(
+  sections: MenuSection[],
+  anchor: { x: number; y: number } | null,
+  triggerEl: HTMLElement | null
+): { top: number; left: number } {
+  const height = menuHeight(sections);
+  if (anchor && (anchor.x > 0 || anchor.y > 0)) {
+    // Right-click: open at the cursor, clamped into the viewport.
+    return {
+      top: Math.max(MENU_GAP, Math.min(anchor.y, window.innerHeight - height - MENU_GAP)),
+      left: Math.max(MENU_GAP, Math.min(anchor.x, window.innerWidth - MENU_WIDTH - MENU_GAP)),
+    };
+  }
+  // Keyboard-initiated (Shift+F10 / Menu key carries no cursor position)
+  // or "..." click: anchor to the whole action group (menu trigger + source
+  // link) so the dropdown clears both buttons instead of touching the
+  // external link.
+  const rect = (triggerEl?.parentElement ?? triggerEl)?.getBoundingClientRect();
+  if (!rect) return { top: 0, left: 0 };
+  const below = rect.bottom + MENU_GAP;
+  return {
+    top:
+      below + height + MENU_GAP > window.innerHeight
+        ? Math.max(MENU_GAP, rect.top - height - MENU_GAP)
+        : below,
+    left: Math.max(
+      MENU_GAP,
+      Math.min(rect.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - MENU_GAP)
+    ),
+  };
+}
+
+/**
+ * The actions menu for one row, mounted once per list and opened for
+ * whichever row asks. Each new request object (re)opens it and moves focus
+ * into it; `onClose` clears the request. `item` is the row's current data,
+ * so the entries follow it (Mark as read turns into Mark as unread) without
+ * reopening the menu.
+ */
+export function ItemMenu({
+  request,
+  item: liveItem,
+  syncing,
+  isRepoSelected,
+  onAction,
+  onClose,
+}: {
+  request: ItemMenuRequest | null;
+  item: InboxItem | null;
   syncing?: boolean;
-  onAction: (item: InboxItem, action: ItemMenuAction) => void;
   /** True when the list is already showing only this item's repository. */
   isRepoSelected?: boolean;
-  /**
-   * Cursor position from a row right-click. A new object opens the same menu
-   * at the cursor instead of at the trigger. Cleared via onContextClose.
-   */
-  contextAnchor?: { x: number; y: number } | null;
-  onContextClose?: () => void;
+  onAction: (item: InboxItem, action: ItemMenuAction) => void;
+  onClose: () => void;
 }) {
-  const [open, setOpen] = React.useState(false);
+  const item = request ? liveItem : null;
+  const open = item !== null;
   useOpenOverlay(open);
-  const [pos, setPos] = React.useState({ top: 0, left: 0 });
-  const triggerRef = React.useRef<HTMLButtonElement>(null);
   const menuRef = React.useRef<HTMLDivElement>(null);
 
   const sections = React.useMemo(
-    () => menuSections(item, isRepoSelected),
+    () => (item ? menuSections(item, isRepoSelected) : []),
     [item, isRepoSelected]
   );
 
-  // Parent callback without re-subscribing effects on every parent render.
-  const contextCloseRef = React.useRef(onContextClose);
-  contextCloseRef.current = onContextClose;
+  // The latest values for the effects below, without resubscribing them.
+  const latest = React.useRef({ request, sections, onClose });
+  latest.current = { request, sections, onClose };
 
-  /** Closes the menu and the context anchor, refocusing the trigger on request. */
-  function closeAll(focusTrigger = false) {
-    setOpen(false);
-    contextCloseRef.current?.();
-    if (focusTrigger) triggerRef.current?.focus();
-  }
+  // Positioned once per request, before paint, so the menu never flashes at
+  // the wrong place. A changed item (say, now read) keeps the position.
+  const [pos, setPos] = React.useState({ top: 0, left: 0 });
+  React.useLayoutEffect(() => {
+    if (!request) return;
+    setPos(menuPosition(latest.current.sections, request.anchor, request.triggerEl));
+  }, [request]);
 
-  const openMenu = React.useCallback(
-    (at?: { x: number; y: number } | null) => {
-    if (at && (at.x > 0 || at.y > 0)) {
-      // Right-click: open at the cursor, clamped into the viewport.
-      const height = menuHeight(sections);
-      setPos({
-        top: Math.max(MENU_GAP, Math.min(at.y, window.innerHeight - height - MENU_GAP)),
-        left: Math.max(
-          MENU_GAP,
-          Math.min(at.x, window.innerWidth - MENU_WIDTH - MENU_GAP)
-        ),
-      });
-      setOpen(true);
-      return;
-    }
-    // Keyboard-initiated (Shift+F10 / Menu key carries no cursor position)
-    // or "..." click: anchor to the whole action group (menu trigger +
-    // source link) so the dropdown clears both buttons instead of touching
-    // the external link.
-    const anchor = triggerRef.current?.parentElement ?? triggerRef.current;
-    const rect = anchor?.getBoundingClientRect();
-    if (rect) {
-      const height = menuHeight(sections);
-      const below = rect.bottom + MENU_GAP;
-      const top =
-        below + height + MENU_GAP > window.innerHeight
-          ? Math.max(MENU_GAP, rect.top - height - MENU_GAP)
-          : below;
-      setPos({
-        top,
-        left: Math.max(MENU_GAP, Math.min(rect.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - MENU_GAP)),
-      });
-    }
-    setOpen(true);
-    },
-    [sections]
-  );
+  /** Closes the menu, refocusing the row's trigger on request. */
+  const close = React.useCallback((focusTrigger = false) => {
+    const trigger = latest.current.request?.triggerEl;
+    latest.current.onClose();
+    if (focusTrigger) trigger?.focus();
+  }, []);
+
+  React.useEffect(() => {
+    if (!request) return;
+    menuRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+  }, [request]);
 
   React.useEffect(() => {
     if (!open) return;
-    menuRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
     function onPointerDown(e: MouseEvent) {
       const target = e.target as Node | null;
       if (
         target &&
         !menuRef.current?.contains(target) &&
-        !triggerRef.current?.contains(target)
+        !latest.current.request?.triggerEl?.contains(target)
       ) {
-        closeAll();
+        close();
       }
     }
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        closeAll(true);
-      }
+      if (e.key === "Escape") close(true);
     }
     function onScroll() {
-      closeAll();
+      close();
     }
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKey);
@@ -179,16 +232,7 @@ export function ItemMenu({
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onScroll);
     };
-  }, [open ]);
-
-  // Right-click on the row opens the same menu at the cursor. Each
-  // right-click passes a new anchor object, so repeats reposition.
-  // Keyboard-initiated context menus (Shift+F10 / Menu key) arrive with a
-  // (0, 0) anchor; openMenu falls back to the trigger in that case.
-  React.useEffect(() => {
-    if (!contextAnchor) return;
-    openMenu(contextAnchor);
-  }, [contextAnchor, openMenu]);
+  }, [open, close]);
 
   function moveFocus(current: HTMLElement, delta: 1 | -1) {
     const buttons = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
@@ -197,99 +241,79 @@ export function ItemMenu({
     next?.focus();
   }
 
+  if (!item) return null;
+
   function choose(action: ItemMenuAction) {
-    closeAll(true);
+    if (!item) return;
+    close(true);
     onAction(item, action);
   }
 
-  return (
-    <>
-      <HintTooltip label={`Actions for ${item.subject}`} shortcut="m">
-        <button
-          ref={triggerRef}
-          type="button"
-          aria-label={`Actions for ${item.subject}`}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (open) closeAll();
-            else openMenu();
-          }}
-          className="cursor-pointer rounded-md p-2 transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <MoreHorizontal className="h-4 w-4" aria-hidden />
-        </button>
-      </HintTooltip>
-      {open
-        ? createPortal(
-            <div
-              ref={menuRef}
-              role="menu"
-              aria-label={`Actions for ${item.subject}`}
-              onKeyDown={(e) => {
-                const down = e.key === "ArrowDown" || e.key === "j";
-                const up = e.key === "ArrowUp" || e.key === "k";
-                if (down || up) {
-                  e.preventDefault();
-                  moveFocus(e.target as HTMLElement, down ? 1 : -1);
-                }
-              }}
-              className="fixed z-50 overflow-hidden rounded-lg border border-border bg-card py-1 shadow-md"
-              style={{ top: pos.top, left: pos.left, width: MENU_WIDTH }}
+  return createPortal(
+    <div
+      ref={menuRef}
+      role="menu"
+      aria-label={`Actions for ${item.subject}`}
+      onKeyDown={(e) => {
+        const down = e.key === "ArrowDown" || e.key === "j";
+        const up = e.key === "ArrowUp" || e.key === "k";
+        if (down || up) {
+          e.preventDefault();
+          moveFocus(e.target as HTMLElement, down ? 1 : -1);
+        }
+      }}
+      className="fixed z-50 overflow-hidden rounded-lg border border-border bg-card py-1 shadow-md"
+      style={{ top: pos.top, left: pos.left, width: MENU_WIDTH }}
+    >
+      {sections.map((section) => (
+        <React.Fragment key={section.heading}>
+          <div role="separator" aria-hidden="true" className="my-1 border-t border-border/40" />
+          <div role="group" aria-label={section.heading}>
+            <p
+              aria-hidden="true"
+              className="px-3 pt-1.5 pb-0.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase"
             >
-              {sections.map((section) => (
-                <React.Fragment key={section.heading}>
-                  <div role="separator" aria-hidden="true" className="my-1 border-t border-border/40" />
-                  <div role="group" aria-label={section.heading}>
-                    <p
-                      aria-hidden="true"
-                      className="px-3 pt-1.5 pb-0.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase"
-                    >
-                      {section.heading}
-                    </p>
-                    {section.items.map((entry) => (
-                <button
-                  key={entry.value}
-                  type="button"
-                  role="menuitem"
-                  onClick={() => choose(entry.value)}
-                  className={cn(
-                    "flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  )}
-                >
-                  {entry.value === "open" ? (
-                    <ExternalLink className="h-4 w-4 shrink-0" aria-hidden />
-                  ) : entry.value === "drawer" ? (
-                    <PanelRight className="h-4 w-4 shrink-0" aria-hidden />
-                  ) : entry.value === "copy" ? (
-                    <Link2 className="h-4 w-4 shrink-0" aria-hidden />
-                  ) : entry.value === "sync" ? (
-                    <SyncSpinner spinning={syncing} className="shrink-0" />
-                  ) : entry.value === "select-repo" ? (
-                    <MousePointerClick className="h-4 w-4 shrink-0" aria-hidden />
-                  ) : entry.value === "done" ? (
-                    <Check className="h-4 w-4 shrink-0" aria-hidden />
-                  ) : entry.value === "read" ? (
-                    <MailOpen className="h-4 w-4 shrink-0" aria-hidden />
-                  ) : entry.value === "unread" ? (
-                    <Mail className="h-4 w-4 shrink-0" aria-hidden />
-                  ) : (
-                    <BellOff className="h-4 w-4 shrink-0" aria-hidden />
-                  )}
-                  <span className="min-w-0 flex-1 truncate">
-                    {entry.value === "sync" && syncing ? "Syncing…" : entry.label}
-                  </span>
-                  {entry.hint ? <Kbd>{entry.hint}</Kbd> : null}
-                </button>
-                    ))}
-                  </div>
-                </React.Fragment>
-              ))}
-            </div>,
-            document.body
-          )
-        : null}
-    </>
+              {section.heading}
+            </p>
+            {section.items.map((entry) => (
+              <button
+                key={entry.value}
+                type="button"
+                role="menuitem"
+                onClick={() => choose(entry.value)}
+                className={cn(
+                  "flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                )}
+              >
+                {entry.value === "open" ? (
+                  <ExternalLink className="h-4 w-4 shrink-0" aria-hidden />
+                ) : entry.value === "drawer" ? (
+                  <PanelRight className="h-4 w-4 shrink-0" aria-hidden />
+                ) : entry.value === "copy" ? (
+                  <Link2 className="h-4 w-4 shrink-0" aria-hidden />
+                ) : entry.value === "sync" ? (
+                  <SyncSpinner spinning={syncing} className="shrink-0" />
+                ) : entry.value === "select-repo" ? (
+                  <MousePointerClick className="h-4 w-4 shrink-0" aria-hidden />
+                ) : entry.value === "done" ? (
+                  <Check className="h-4 w-4 shrink-0" aria-hidden />
+                ) : entry.value === "read" ? (
+                  <MailOpen className="h-4 w-4 shrink-0" aria-hidden />
+                ) : entry.value === "unread" ? (
+                  <Mail className="h-4 w-4 shrink-0" aria-hidden />
+                ) : (
+                  <BellOff className="h-4 w-4 shrink-0" aria-hidden />
+                )}
+                <span className="min-w-0 flex-1 truncate">
+                  {entry.value === "sync" && syncing ? "Syncing…" : entry.label}
+                </span>
+                {entry.hint ? <Kbd>{entry.hint}</Kbd> : null}
+              </button>
+            ))}
+          </div>
+        </React.Fragment>
+      ))}
+    </div>,
+    document.body
   );
 }

@@ -4,13 +4,13 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Bell, CircleHelp, ExternalLink, FolderGit2, Gauge, Github, ListOrdered, Search, Settings, Settings2 } from "lucide-react";
 import * as React from "react";
+import dynamic from "next/dynamic";
 import { ContributionsChip } from "@/components/contributions-chip";
 import { BrandMark } from "@/components/brand-mark";
 import { DemoBanner } from "@/components/demo-banner";
 import { EventQueueProgressbar } from "@/components/event-queue-progressbar";
 import { GlobalSyncStatus } from "@/components/sync-status";
 import { CommandPalette } from "@/components/search/command-palette";
-import { ShortcutsHelp } from "@/components/inbox/shortcuts-help";
 import { ThemeSwitcher } from "@/components/theme-switcher";
 import { VersionIndicator } from "@/components/version-indicator";
 import { Kbd } from "@/components/ui/kbd";
@@ -20,6 +20,12 @@ import { useEventQueueEnabled } from "@/lib/feature-flags";
 import { cn } from "@/lib/utils";
 import { isAltHintKey, isEditableTarget, isToggleSidebarEvent } from "@/lib/shortcuts";
 import { useUIStore } from "@/lib/ui-store";
+
+// The shortcut list loads the first time help opens.
+const ShortcutsHelp = dynamic(
+  () => import("@/components/inbox/shortcuts-help").then((m) => m.ShortcutsHelp),
+  { ssr: false }
+);
 
 const BASE_NAV = [
   { href: "/", label: "Inbox", icon: Bell },

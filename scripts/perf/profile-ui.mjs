@@ -465,8 +465,23 @@ async function profile(page, cdp, baseUrl, payloads, scale) {
   for (let i = 0; i < 10; i += 1) {
     await page.locator("body").click({ position: { x: 5, y: 5 } });
     await page.keyboard.press("j");
-    const focused = await page.evaluate(() => document.activeElement?.closest?.('li[id^="notification-"]')?.id ?? null);
-    if (!focused) break;
+    // The row takes focus on the next animation frame.
+    const focused = await page
+      .waitForFunction(
+        () => document.activeElement?.closest?.('li[id^="notification-"]')?.id ?? null,
+        null,
+        { timeout: 2_000 }
+      )
+      .then((handle) => handle.jsonValue())
+      .catch(() => null);
+    if (!focused) {
+      const where = await page.evaluate(() => {
+        const el = document.activeElement;
+        return el ? `${el.tagName.toLowerCase()} ${el.getAttribute("aria-label") ?? el.id ?? ""}`.trim() : "nothing";
+      });
+      console.warn(`mark done: no row took focus after j (focus on ${where})`);
+      break;
+    }
     const settled = page
       .waitForResponse((res) => res.url().includes("/api/notifications/bulk"), { timeout: 30_000 })
       .then(() => performance.now())

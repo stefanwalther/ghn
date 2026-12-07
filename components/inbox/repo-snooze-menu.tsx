@@ -10,6 +10,8 @@ import type { RepoSelectionSummary } from "@/lib/inbox-state";
 import { cn } from "@/lib/utils";
 import { useOpenOverlay } from "@/lib/open-overlays";
 
+const useIsoLayoutEffect = typeof window !== "undefined" ? React.useLayoutEffect : React.useEffect;
+
 const MENU_WIDTH = 220;
 const SUBMENU_WIDTH = 260;
 const MENU_GAP = 8;
@@ -39,83 +41,161 @@ function inboxPresets(now: number) {
 }
 
 /**
- * Row hover plus keyboard-focus tracking for the hover trigger. Mouse focus
- * (e.g. focus returning to the trigger after picking a preset by click)
- * does not keep the trigger visible, so it auto-hides once the pointer
- * leaves. Keyboard focus keeps it visible while tabbing.
+ * How a "..." trigger shows itself. "always" keeps it visible. "row" keeps
+ * it hidden until the enclosing `group/row` element is hovered or holds
+ * keyboard focus, in CSS alone, so moving the pointer across a long list
+ * never re-renders a row. The row element also carries `data-actions-row`.
+ * A trigger hidden after a pointer action carries `data-suppressed`, so the
+ * row can show what the trigger covered.
  */
-export function useRowVisibility() {
-  const [hovered, setHovered] = React.useState(false);
-  const [focused, setFocused] = React.useState(false);
-  // Clears hover and keyboard focus so the hover trigger hides after an
-  // action runs. Called before the menu closes: a keyboard close refocuses
-  // the trigger afterwards (restoring visibility via :focus-visible), while
-  // a pointer close leaves it hidden until the next hover.
-  const reset = React.useCallback(() => {
-    setHovered(false);
-    setFocused(false);
+export type TriggerReveal = "always" | "row";
+
+const ROW_REVEAL =
+  "opacity-0 pointer-events-none group-hover/row:opacity-100 group-hover/row:pointer-events-auto group-has-[:focus-visible]/row:opacity-100 group-has-[:focus-visible]/row:pointer-events-auto";
+
+/**
+ * Visibility for a "..." trigger. An open menu keeps it visible. After an
+ * action chosen with the pointer the trigger stays hidden until the pointer
+ * next enters or leaves the row, so it does not linger once the menu is
+ * gone. A keyboard close leaves it alone: focus returns to the trigger.
+ */
+function useTriggerReveal(
+  reveal: TriggerReveal,
+  open: boolean,
+  triggerRef: React.RefObject<HTMLButtonElement | null>
+) {
+  const [suppressed, setSuppressed] = React.useState(false);
+  React.useEffect(() => {
+    if (!suppressed) return;
+    const row = triggerRef.current?.closest<HTMLElement>("[data-actions-row]");
+    if (!row) {
+      setSuppressed(false);
+      return;
+    }
+    const clear = () => setSuppressed(false);
+    row.addEventListener("mouseenter", clear);
+    row.addEventListener("mouseleave", clear);
+    return () => {
+      row.removeEventListener("mouseenter", clear);
+      row.removeEventListener("mouseleave", clear);
+    };
+  }, [suppressed, triggerRef]);
+  const suppress = React.useCallback(() => {
+    if (reveal === "row") setSuppressed(true);
+  }, [reveal]);
+  const shown: React.CSSProperties = { opacity: 1, pointerEvents: "auto" };
+  const hidden: React.CSSProperties = { opacity: 0, pointerEvents: "none" };
+  if (open || reveal === "always") {
+    return { style: shown, className: undefined, suppressed: false, suppress };
+  }
+  if (suppressed) return { style: hidden, className: undefined, suppressed: true, suppress };
+  return { style: undefined, className: ROW_REVEAL, suppressed: false, suppress };
+}
+
+/** Where a menu opens: at the cursor for a right-click, else at its trigger. */
+interface MenuOpening {
+  anchor: { x: number; y: number } | null;
+}
+
+/** What a menu shell hands the panel it mounts while open. */
+interface PanelControl {
+  opening: MenuOpening;
+  triggerRef: React.RefObject<HTMLButtonElement | null>;
+  /** Closes the menu, refocusing the trigger on request. */
+  onClose: (focusTrigger: boolean) => void;
+  /** Hides the trigger after a pointer action. */
+  onSuppress: () => void;
+}
+
+/**
+ * Open state shared by the menu shells: a click on the trigger toggles it,
+ * and each new right-click anchor from the row opens it at the cursor.
+ */
+function useMenuShell(
+  contextAnchor: { x: number; y: number } | null | undefined,
+  onContextClose: (() => void) | undefined
+) {
+  const [opening, setOpening] = React.useState<MenuOpening | null>(null);
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
+  const contextCloseRef = React.useRef(onContextClose);
+  contextCloseRef.current = onContextClose;
+  React.useEffect(() => {
+    if (contextAnchor) setOpening({ anchor: contextAnchor });
+  }, [contextAnchor]);
+  const close = React.useCallback((focusTrigger: boolean) => {
+    setOpening(null);
+    contextCloseRef.current?.();
+    if (focusTrigger) triggerRef.current?.focus();
   }, []);
-  return {
-    visible: hovered || focused,
-    reset,
-    rowHandlers: {
-      onMouseEnter: () => setHovered(true),
-      onMouseLeave: () => setHovered(false),
-      onFocus: (e: React.FocusEvent) => {
-        try {
-          if (e.target instanceof HTMLElement && e.target.matches(":focus-visible")) {
-            setFocused(true);
-          }
-        } catch {
-          setFocused(true);
-        }
-      },
-      onBlur: (e: React.FocusEvent) => {
-        // Focus moving between the filter and the actions button keeps the
-        // row active; only leaving the row hides the trigger.
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-          setFocused(false);
-        }
-      },
-    },
-  };
+  const toggle = React.useCallback(() => {
+    setOpening((prev) => {
+      if (prev) {
+        contextCloseRef.current?.();
+        return null;
+      }
+      return { anchor: null };
+    });
+  }, []);
+  return { opening, triggerRef, close, toggle };
 }
 
 /** Hover actions for one repository row. More first-level entries plug in here later. */
 export type RepoRowAction = "snooze" | "mark-all-done";
 
 /**
- * "..." button revealed on row hover/focus. Opens a menu with Mark all as
- * done/read for the repository, a digest rhythm submenu, a Snooze submenu,
- * and repo link actions. Rhythm and snooze rows only appear when their
- * handler is provided.
+ * "..." button for one repository, revealed on row hover or keyboard focus.
+ * Opens a menu with Mark all as done/read for the repository, a digest
+ * rhythm submenu, a Snooze submenu, and repo link actions. Rhythm and snooze
+ * rows only appear when their handler is provided. The menu itself mounts
+ * only while open, so a long list of closed rows carries just the buttons.
  */
-export function RepoSnoozeMenu({
-  repoId,
-  fullName,
-  isSnoozed,
-  disabled,
-  onSnooze,
-  currentRhythm,
-  onRhythm,
-  rhythmDisabled,
-  onMarkAllDone,
-  markAllDoneDisabled,
-  markAllDoneCount,
-  markAllDoneMain,
-  markAllDoneQuiet,
-  onMarkAllRead,
-  markAllReadDisabled,
-  markAllReadCount,
-  repoUrl,
-  onCopied,
-  triggerClassName,
-  triggerStyle,
-  visible = true,
-  contextAnchor,
-  onContextClose,
-  onVisibilityReset,
-}: {
+export function RepoSnoozeMenu(props: RepoSnoozeMenuProps) {
+  const { fullName, disabled, triggerClassName, triggerStyle, reveal = "always" } = props;
+  const { opening, triggerRef, close, toggle } = useMenuShell(
+    props.contextAnchor,
+    props.onContextClose
+  );
+  const open = opening !== null;
+  const visibility = useTriggerReveal(reveal, open, triggerRef);
+  return (
+    <>
+      <HintTooltip label={`Actions for ${fullName}`}>
+        <button
+          ref={triggerRef}
+          type="button"
+          aria-label={`Actions for ${fullName}`}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          disabled={disabled}
+          data-suppressed={visibility.suppressed || undefined}
+          style={{ ...triggerStyle, ...visibility.style }}
+          onClick={(e) => {
+            e.stopPropagation();
+            toggle();
+          }}
+          className={cn(
+            "shrink-0 cursor-pointer rounded-md p-1.5 text-muted-foreground transition-opacity duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+            visibility.className,
+            triggerClassName
+          )}
+        >
+          <MoreHorizontal className="h-4 w-4" aria-hidden />
+        </button>
+      </HintTooltip>
+      {opening ? (
+        <RepoSnoozePanel
+          {...props}
+          opening={opening}
+          triggerRef={triggerRef}
+          onClose={close}
+          onSuppress={visibility.suppress}
+        />
+      ) : null}
+    </>
+  );
+}
+
+type RepoSnoozeMenuProps = {
   repoId: string;
   fullName: string;
   isSnoozed: boolean;
@@ -154,55 +234,63 @@ export function RepoSnoozeMenu({
   triggerClassName?: string;
   /** Inline style for the trigger, e.g. absolute overlay positioning. */
   triggerStyle?: React.CSSProperties;
-  /**
-   * Whether the row is hovered or focused. Drives trigger visibility through
-   * inline styles so it never depends on CSS group-hover variants.
-   * Defaults to true (always interactive).
-   */
-  visible?: boolean;
+  /** How the trigger shows itself. Defaults to "always". */
+  reveal?: TriggerReveal;
   /**
    * Cursor position from a row right-click. A new object opens the same menu
    * at the cursor instead of at the trigger. Cleared via onContextClose.
    */
   contextAnchor?: { x: number; y: number } | null;
   onContextClose?: () => void;
-  /**
-   * Clears the parent row hover/focus so the "..." trigger hides after an
-   * action runs. Called before the menu closes: keyboard closes refocus the
-   * trigger afterwards and become visible again via :focus-visible, pointer
-   * closes stay hidden until the next hover.
-   */
-  onVisibilityReset?: () => void;
-}) {
-  const [open, setOpen] = React.useState(false);
-  useOpenOverlay(open);
+};
+
+/** The open single-repository menu and its submenus. */
+function RepoSnoozePanel({
+  repoId,
+  fullName,
+  isSnoozed,
+  onSnooze,
+  currentRhythm,
+  onRhythm,
+  rhythmDisabled,
+  onMarkAllDone,
+  markAllDoneDisabled,
+  markAllDoneCount,
+  markAllDoneMain,
+  markAllDoneQuiet,
+  onMarkAllRead,
+  markAllReadDisabled,
+  markAllReadCount,
+  repoUrl,
+  onCopied,
+  opening,
+  triggerRef,
+  onClose,
+  onSuppress,
+}: RepoSnoozeMenuProps & PanelControl) {
+  useOpenOverlay(true);
   const [snoozeOpen, setSnoozeOpen] = React.useState(false);
   const [rhythmOpen, setRhythmOpen] = React.useState(false);
   const [pos, setPos] = React.useState({ top: 0, left: 0 });
   const [subPos, setSubPos] = React.useState({ top: 0, left: 0 });
   const [rhythmPos, setRhythmPos] = React.useState({ top: 0, left: 0 });
-  const triggerRef = React.useRef<HTMLButtonElement>(null);
   const menuRef = React.useRef<HTMLDivElement>(null);
   const snoozeRowRef = React.useRef<HTMLButtonElement>(null);
   const subRef = React.useRef<HTMLDivElement>(null);
   const rhythmRowRef = React.useRef<HTMLButtonElement>(null);
   const rhythmSubRef = React.useRef<HTMLDivElement>(null);
 
-  // Computed when the menu opens, never on mount: a sidebar with 200 closed
-  // rows would otherwise format 1,200 dates up front. Fresh timestamps at
+  // Computed when the menu opens: closed menus mount no panel at all, so a
+  // sidebar with 200 rows formats no dates up front. Fresh timestamps at
   // open time also keep "1 hr" from going stale on a long-lived page.
-  const [presets, setPresets] = React.useState<ReturnType<typeof inboxPresets>>([]);
+  const [presets, setPresets] = React.useState(() => inboxPresets(Date.now()));
   // Unique hint ids per menu instance for aria-describedby below.
   const hintIdBase = React.useId();
   const markAllDoneHintId = `${hintIdBase}-done-hint`;
   const markAllReadHintId = `${hintIdBase}-read-hint`;
 
-  // Parent callback without re-subscribing effects on every parent render.
-  const contextCloseRef = React.useRef(onContextClose);
-  contextCloseRef.current = onContextClose;
-
-  // Row count for the cursor-anchored height without re-subscribing the
-  // effect on every parent render.
+  // Row count for the menu height without re-subscribing the effect on
+  // every parent render.
   const onMarkAllDoneRef = React.useRef(onMarkAllDone);
   onMarkAllDoneRef.current = onMarkAllDone;
   const onMarkAllReadRef = React.useRef(onMarkAllRead);
@@ -213,59 +301,24 @@ export function RepoSnoozeMenu({
   onRhythmRef.current = onRhythm;
   const onCopiedRef = React.useRef(onCopied);
   onCopiedRef.current = onCopied;
-  const onVisibilityResetRef = React.useRef(onVisibilityReset);
-  onVisibilityResetRef.current = onVisibilityReset;
 
-  /** Hides the parent "..." trigger before the menu closes. */
-  function resetVisibility() {
-    onVisibilityResetRef.current?.();
-  }
-
-  /** Opens the menu below the trigger, flipping above when space is short. */
-  function openMenu() {
-    const fresh = inboxPresets(Date.now());
-    setPresets(fresh);
-    const rect = triggerRef.current?.getBoundingClientRect();
-    if (rect) {
-      const rows =
-        2 +
-        (onSnooze ? 1 : 0) +
-        (onRhythm ? 1 : 0) +
-        (onMarkAllDone ? 1 : 0) +
-        (onMarkAllRead ? 1 : 0);
-      const height = rows * MENU_ITEM_HEIGHT + MENU_LIST_PADDING;
-      const below = rect.bottom + MENU_GAP;
-      const top =
-        below + height + MENU_GAP > window.innerHeight
-          ? Math.max(MENU_GAP, rect.top - height - MENU_GAP)
-          : below;
-      setPos({
-        top,
-        left: Math.max(
-          MENU_GAP,
-          Math.min(rect.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - MENU_GAP)
-        ),
-      });
-    }
-    setSnoozeOpen(false);
-    setRhythmOpen(false);
-    setOpen(true);
-  }
-
-  /** Closes menus and the context anchor, refocusing the trigger on request. */
+  /** Closes the menu, refocusing the trigger on request. */
   function closeAll(focusTrigger = false) {
-    setSnoozeOpen(false);
-    setRhythmOpen(false);
-    setOpen(false);
-    contextCloseRef.current?.();
-    if (focusTrigger) triggerRef.current?.focus();
+    onClose(focusTrigger);
   }
 
-  // Right-click on the row opens the same menu at the cursor. Each
-  // right-click passes a new anchor object, so repeats reposition.
-  React.useEffect(() => {
-    if (!contextAnchor) return;
-    setPresets(inboxPresets(Date.now()));
+  /** Hides the "..." trigger after a pointer action; keyboard keeps it. */
+  function finish(keyboard: boolean) {
+    if (!keyboard) onSuppress();
+    closeAll(keyboard);
+  }
+
+  // Opens below the trigger (flipping above when space is short) or at the
+  // cursor for a right-click. Each right-click passes a new anchor, so
+  // repeats reposition and start from fresh presets.
+  const firstOpening = React.useRef(opening);
+  useIsoLayoutEffect(() => {
+    if (opening !== firstOpening.current) setPresets(inboxPresets(Date.now()));
     const rows =
       2 +
       (onSnoozeRef.current ? 1 : 0) +
@@ -273,17 +326,30 @@ export function RepoSnoozeMenu({
       (onMarkAllDoneRef.current ? 1 : 0) +
       (onMarkAllReadRef.current ? 1 : 0);
     const height = rows * MENU_ITEM_HEIGHT + MENU_LIST_PADDING;
-    setPos({
-      top: Math.max(MENU_GAP, Math.min(contextAnchor.y, window.innerHeight - height - MENU_GAP)),
-      left: Math.max(
-        MENU_GAP,
-        Math.min(contextAnchor.x, window.innerWidth - MENU_WIDTH - MENU_GAP)
-      ),
-    });
     setSnoozeOpen(false);
     setRhythmOpen(false);
-    setOpen(true);
-  }, [contextAnchor]);
+    const at = opening.anchor;
+    if (at) {
+      setPos({
+        top: Math.max(MENU_GAP, Math.min(at.y, window.innerHeight - height - MENU_GAP)),
+        left: Math.max(MENU_GAP, Math.min(at.x, window.innerWidth - MENU_WIDTH - MENU_GAP)),
+      });
+      return;
+    }
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const below = rect.bottom + MENU_GAP;
+    setPos({
+      top:
+        below + height + MENU_GAP > window.innerHeight
+          ? Math.max(MENU_GAP, rect.top - height - MENU_GAP)
+          : below,
+      left: Math.max(
+        MENU_GAP,
+        Math.min(rect.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - MENU_GAP)
+      ),
+    });
+  }, [opening, triggerRef]);
 
   /** Opens the snooze presets next to the Snooze row, flipping sides as needed. */
   function openSubmenu(focusFirst: boolean) {
@@ -320,8 +386,7 @@ export function RepoSnoozeMenu({
 
   /** Applies one snooze preset choice and closes the menu. */
   function choose(at: number | null, e: React.SyntheticEvent) {
-    resetVisibility();
-    closeAll(refocusForClick(e));
+    finish(refocusForClick(e));
     onSnooze?.(repoId, at);
   }
 
@@ -357,16 +422,14 @@ export function RepoSnoozeMenu({
   /** Reports the repo-wide done action unless the entry is disabled. */
   function chooseMarkAllDone(e: React.SyntheticEvent) {
     if (markAllDoneDisabled) return;
-    resetVisibility();
-    closeAll(refocusForClick(e));
+    finish(refocusForClick(e));
     onMarkAllDone?.(repoId);
   }
 
   /** Reports the repo-wide read action unless the entry is disabled. */
   function chooseMarkAllRead(e: React.SyntheticEvent) {
     if (markAllReadDisabled) return;
-    resetVisibility();
-    closeAll(refocusForClick(e));
+    finish(refocusForClick(e));
     onMarkAllRead?.(repoId);
   }
 
@@ -400,30 +463,27 @@ export function RepoSnoozeMenu({
 
   /** Opens the repository root in a new window and closes the menu. */
   function openRepo(e: React.SyntheticEvent) {
-    resetVisibility();
-    closeAll(refocusForClick(e));
+    finish(refocusForClick(e));
     window.open(rootUrl, "_blank", "noopener");
   }
 
   /** Copies the repository link and reports the clipboard result. */
   async function copyRepoLink(e: React.SyntheticEvent) {
     const keyboard = refocusForClick(e);
-    resetVisibility();
+    if (!keyboard) onSuppress();
     const ok = await copyText(rootUrl);
     closeAll(keyboard);
     onCopiedRef.current?.(repoId, ok);
   }
 
   React.useEffect(() => {
-    if (!open) return;
-    // Initial focus only: depending on snoozeOpen here re-ran this on
-    // every submenu open/close and yanked focus back to the first row.
+    // Initial focus, once per opening: depending on snoozeOpen here re-ran
+    // this on every submenu open/close and yanked focus back to the first row.
     const buttons = menuRef.current?.querySelectorAll("button") ?? [];
     [...buttons].find((b) => !b.disabled)?.focus();
-  }, [open ]);
+  }, [opening]);
 
   React.useEffect(() => {
-    if (!open) return;
     function onPointerDown(e: MouseEvent) {
       const target = e.target as Node | null;
       if (
@@ -433,10 +493,7 @@ export function RepoSnoozeMenu({
         !rhythmSubRef.current?.contains(target) &&
         !triggerRef.current?.contains(target)
       ) {
-        setSnoozeOpen(false);
-        setRhythmOpen(false);
-        setOpen(false);
-        contextCloseRef.current?.();
+        closeAll();
       }
     }
     function onKey(e: KeyboardEvent) {
@@ -453,9 +510,7 @@ export function RepoSnoozeMenu({
       }
     }
     function onScroll() {
-      setSnoozeOpen(false);
-      setRhythmOpen(false);
-      setOpen(false);
+      closeAll();
     }
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKey);
@@ -467,7 +522,8 @@ export function RepoSnoozeMenu({
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onScroll);
     };
-  }, [open, snoozeOpen, rhythmOpen]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- closeAll only forwards to onClose
+  }, [snoozeOpen, rhythmOpen, triggerRef]);
 
   /** Moves keyboard focus between enabled menu entries, wrapping at the ends. */
   function moveFocus(container: React.RefObject<HTMLDivElement | null>, target: HTMLElement, delta: 1 | -1) {
@@ -481,39 +537,11 @@ export function RepoSnoozeMenu({
     next?.focus();
   }
 
-  const shown = open || visible;
   const currentRhythmLabel = rhythmLabel(currentRhythm);
 
   return (
     <>
-      <HintTooltip label={`Actions for ${fullName}`}>
-        <button
-          ref={triggerRef}
-          type="button"
-          aria-label={`Actions for ${fullName}`}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          disabled={disabled}
-          style={{
-            ...triggerStyle,
-            opacity: shown ? 1 : 0,
-            pointerEvents: shown ? "auto" : "none",
-          }}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (open) closeAll();
-            else openMenu();
-          }}
-          className={cn(
-            "shrink-0 cursor-pointer rounded-md p-1.5 text-muted-foreground transition-opacity duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
-            triggerClassName
-          )}
-        >
-          <MoreHorizontal className="h-4 w-4" aria-hidden />
-        </button>
-      </HintTooltip>
-      {open
-        ? createPortal(
+      {createPortal(
             <div
               ref={menuRef}
               role="menu"
@@ -673,9 +701,8 @@ export function RepoSnoozeMenu({
               </button>
             </div>,
             document.body
-          )
-        : null}
-      {open && snoozeOpen
+          )}
+      {snoozeOpen
         ? createPortal(
             <div
               ref={subRef}
@@ -724,7 +751,7 @@ export function RepoSnoozeMenu({
             document.body
           )
         : null}
-      {open && rhythmOpen && onRhythm
+      {rhythmOpen && onRhythm
         ? createPortal(
             <div
               ref={rhythmSubRef}
@@ -789,29 +816,64 @@ export interface RepoBulkTarget {
  * stay one tap away on touch. Shares the positioning, focus, and dismiss
  * patterns of RepoSnoozeMenu; state-changing entries fan out to every id.
  */
-export function RepoBulkMenu({
-  targets,
-  targetIds,
-  summary,
-  anchorId,
-  disabled,
-  onSnooze,
-  onRhythm,
-  rhythmDisabled,
-  onMarkAllDone,
-  markAllDoneDisabled,
-  onMarkAllRead,
-  markAllReadDisabled,
-  onCopied,
-  bulkBusy,
-  triggerClassName,
-  triggerStyle,
-  visible = true,
-  contextAnchor,
-  onContextClose,
-  onVisibilityReset,
-  triggerText,
-}: {
+export function RepoBulkMenu(props: RepoBulkMenuProps) {
+  const { targets, disabled, triggerClassName, triggerStyle, triggerText, reveal = "always" } = props;
+  const count = targets.length;
+  const title = `${count} ${count === 1 ? "repository" : "repositories"}`;
+  const { opening, triggerRef, close, toggle } = useMenuShell(
+    props.contextAnchor,
+    props.onContextClose
+  );
+  const open = opening !== null;
+  const visibility = useTriggerReveal(reveal, open, triggerRef);
+  return (
+    <>
+      <HintTooltip label={`Actions for ${title}`}>
+        <button
+          ref={triggerRef}
+          type="button"
+          aria-label={`Actions for ${title}`}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          disabled={disabled}
+          data-suppressed={visibility.suppressed || undefined}
+          style={{ ...triggerStyle, ...visibility.style }}
+          onClick={(e) => {
+            e.stopPropagation();
+            toggle();
+          }}
+          className={cn(
+            triggerText
+              ? "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-input bg-card px-2 py-0.5 text-xs font-medium text-card-foreground transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              : "shrink-0 cursor-pointer rounded-md p-1.5 text-muted-foreground transition-opacity duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+            visibility.className,
+            triggerClassName
+          )}
+        >
+          {triggerText ? (
+            <>
+              <span>{triggerText}</span>
+              <ChevronDown className="h-3.5 w-3.5" aria-hidden />
+            </>
+          ) : (
+            <MoreHorizontal className="h-4 w-4" aria-hidden />
+          )}
+        </button>
+      </HintTooltip>
+      {opening ? (
+        <RepoBulkPanel
+          {...props}
+          opening={opening}
+          triggerRef={triggerRef}
+          onClose={close}
+          onSuppress={visibility.suppress}
+        />
+      ) : null}
+    </>
+  );
+}
+
+type RepoBulkMenuProps = {
   targets: RepoBulkTarget[];
   /**
    * The targets' ids in the same order. The caller builds this once and
@@ -834,31 +896,51 @@ export function RepoBulkMenu({
   bulkBusy?: boolean;
   triggerClassName?: string;
   triggerStyle?: React.CSSProperties;
-  visible?: boolean;
+  /** How the trigger shows itself. Defaults to "always". */
+  reveal?: TriggerReveal;
+  /**
+   * Cursor position from a row right-click. A new object opens the menu at
+   * the cursor instead of at the trigger. Cleared via onContextClose.
+   */
   contextAnchor?: { x: number; y: number } | null;
   onContextClose?: () => void;
-  onVisibilityReset?: () => void;
   /** Renders a labelled text button instead of the hover "..." icon. */
   triggerText?: string;
-}) {
+};
+
+/** The open combined menu for a multi-selection. */
+function RepoBulkPanel({
+  targets,
+  targetIds,
+  summary,
+  anchorId,
+  disabled,
+  onSnooze,
+  onRhythm,
+  rhythmDisabled,
+  onMarkAllDone,
+  markAllDoneDisabled,
+  onMarkAllRead,
+  markAllReadDisabled,
+  onCopied,
+  bulkBusy,
+  opening,
+  triggerRef,
+  onClose,
+  onSuppress,
+}: RepoBulkMenuProps & PanelControl) {
   const ids = targetIds;
   const count = targets.length;
   const title = `${count} ${count === 1 ? "repository" : "repositories"}`;
-  const [open, setOpen] = React.useState(false);
-  useOpenOverlay(open);
+  useOpenOverlay(true);
   const [pos, setPos] = React.useState({ top: 0, left: 0 });
-  const triggerRef = React.useRef<HTMLButtonElement>(null);
   const menuRef = React.useRef<HTMLDivElement>(null);
-  // Computed when the menu opens, never on mount (see RepoSnoozeMenu).
-  const [presets, setPresets] = React.useState<ReturnType<typeof inboxPresets>>([]);
+  // Computed when the menu opens (see RepoSnoozeMenu).
+  const [presets, setPresets] = React.useState(() => inboxPresets(Date.now()));
   // Unique hint ids per menu instance for aria-describedby below.
   const hintIdBase = React.useId();
   const markAllDoneHintId = `${hintIdBase}-done-hint`;
   const markAllReadHintId = `${hintIdBase}-read-hint`;
-  const contextCloseRef = React.useRef(onContextClose);
-  contextCloseRef.current = onContextClose;
-  const onVisibilityResetRef = React.useRef(onVisibilityReset);
-  onVisibilityResetRef.current = onVisibilityReset;
 
   const doneable = summary.pending;
   const readable = summary.readable;
@@ -869,35 +951,14 @@ export function RepoBulkMenu({
     count === 1 ? "Removes from inbox" : `Applies to ${count} repositories`;
   const markAllReadHint = count === 1 ? "Stays in list" : `Applies to ${count} repositories`;
 
-  function resetVisibility() {
-    onVisibilityResetRef.current?.();
-  }
-
-  function openMenu() {
-    setPresets(inboxPresets(Date.now()));
-    const rect = triggerRef.current?.getBoundingClientRect();
-    if (rect) {
-      const height = 9 * MENU_ITEM_HEIGHT + MENU_LIST_PADDING;
-      const below = rect.bottom + MENU_GAP;
-      const top =
-        below + height + MENU_GAP > window.innerHeight
-          ? Math.max(MENU_GAP, rect.top - height - MENU_GAP)
-          : below;
-      setPos({
-        top,
-        left: Math.max(
-          MENU_GAP,
-          Math.min(rect.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - MENU_GAP)
-        ),
-      });
-    }
-    setOpen(true);
-  }
-
   function closeAll(focusTrigger = false) {
-    setOpen(false);
-    contextCloseRef.current?.();
-    if (focusTrigger) triggerRef.current?.focus();
+    onClose(focusTrigger);
+  }
+
+  /** Hides the "..." trigger after a pointer action; keyboard keeps it. */
+  function finish(keyboard: boolean) {
+    if (!keyboard) onSuppress();
+    closeAll(keyboard);
   }
 
   function refocusForClick(e: React.SyntheticEvent): boolean {
@@ -905,29 +966,41 @@ export function RepoBulkMenu({
     return detail === 0;
   }
 
-  // Right-click on a selected row opens the combined menu at the cursor.
-  React.useEffect(() => {
-    if (!contextAnchor) return;
-    setPresets(inboxPresets(Date.now()));
+  // Opens below the trigger, flipping above when space is short, or at the
+  // cursor for a right-click on a selected row.
+  const firstOpening = React.useRef(opening);
+  useIsoLayoutEffect(() => {
+    if (opening !== firstOpening.current) setPresets(inboxPresets(Date.now()));
     const height = 9 * MENU_ITEM_HEIGHT + MENU_LIST_PADDING;
+    const at = opening.anchor;
+    if (at) {
+      setPos({
+        top: Math.max(MENU_GAP, Math.min(at.y, window.innerHeight - height - MENU_GAP)),
+        left: Math.max(MENU_GAP, Math.min(at.x, window.innerWidth - MENU_WIDTH - MENU_GAP)),
+      });
+      return;
+    }
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const below = rect.bottom + MENU_GAP;
     setPos({
-      top: Math.max(MENU_GAP, Math.min(contextAnchor.y, window.innerHeight - height - MENU_GAP)),
+      top:
+        below + height + MENU_GAP > window.innerHeight
+          ? Math.max(MENU_GAP, rect.top - height - MENU_GAP)
+          : below,
       left: Math.max(
         MENU_GAP,
-        Math.min(contextAnchor.x, window.innerWidth - MENU_WIDTH - MENU_GAP)
+        Math.min(rect.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - MENU_GAP)
       ),
     });
-    setOpen(true);
-  }, [contextAnchor]);
+  }, [opening, triggerRef]);
 
   React.useEffect(() => {
-    if (!open) return;
     const buttons = menuRef.current?.querySelectorAll("button") ?? [];
     [...buttons].find((b) => !b.disabled)?.focus();
-  }, [open ]);
+  }, [opening]);
 
   React.useEffect(() => {
-    if (!open) return;
     function onPointerDown(e: MouseEvent) {
       const target = e.target as Node | null;
       if (
@@ -935,8 +1008,7 @@ export function RepoBulkMenu({
         !menuRef.current?.contains(target) &&
         !triggerRef.current?.contains(target)
       ) {
-        setOpen(false);
-        contextCloseRef.current?.();
+        closeAll();
       }
     }
     function onKey(e: KeyboardEvent) {
@@ -949,7 +1021,7 @@ export function RepoBulkMenu({
       if (e.type === "scroll" && e.target instanceof Node && menuRef.current?.contains(e.target)) {
         return;
       }
-      setOpen(false);
+      closeAll();
     }
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKey);
@@ -961,7 +1033,8 @@ export function RepoBulkMenu({
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onScroll);
     };
-  }, [open ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- closeAll only forwards to onClose
+  }, [triggerRef]);
 
   function moveFocus(target: HTMLElement, delta: 1 | -1) {
     const buttons = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>("button") ?? [])].filter(
@@ -974,8 +1047,7 @@ export function RepoBulkMenu({
 
   function chooseSnooze(at: number | null, e: React.SyntheticEvent) {
     if (bulkBusy || disabled) return;
-    resetVisibility();
-    closeAll(refocusForClick(e));
+    finish(refocusForClick(e));
     onSnooze(ids, at);
   }
 
@@ -990,14 +1062,13 @@ export function RepoBulkMenu({
 
   function openAnchorRepo(e: React.SyntheticEvent) {
     if (!anchorUrl) return;
-    resetVisibility();
-    closeAll(refocusForClick(e));
+    finish(refocusForClick(e));
     window.open(anchorUrl, "_blank", "noopener");
   }
 
   async function copyAllLinks(e: React.SyntheticEvent) {
     const keyboard = refocusForClick(e);
-    resetVisibility();
+    if (!keyboard) onSuppress();
     const ok = await copyText(
       targets.map((t) => `https://github.com/${t.fullName}`).join("\n")
     );
@@ -1005,47 +1076,9 @@ export function RepoBulkMenu({
     onCopied?.(ids, ok);
   }
 
-  const shown = open || visible;
-
   return (
     <>
-      <HintTooltip label={`Actions for ${title}`}>
-        <button
-          ref={triggerRef}
-          type="button"
-          aria-label={`Actions for ${title}`}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          disabled={disabled}
-          style={{
-            ...triggerStyle,
-            opacity: shown ? 1 : 0,
-            pointerEvents: shown ? "auto" : "none",
-          }}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (open) closeAll();
-            else openMenu();
-          }}
-          className={cn(
-            triggerText
-              ? "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-input bg-card px-2 py-0.5 text-xs font-medium text-card-foreground transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-              : "shrink-0 cursor-pointer rounded-md p-1.5 text-muted-foreground transition-opacity duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
-            triggerClassName
-          )}
-        >
-          {triggerText ? (
-            <>
-              <span>{triggerText}</span>
-              <ChevronDown className="h-3.5 w-3.5" aria-hidden />
-            </>
-          ) : (
-            <MoreHorizontal className="h-4 w-4" aria-hidden />
-          )}
-        </button>
-      </HintTooltip>
-      {open
-        ? createPortal(
+      {createPortal(
             <div
               ref={menuRef}
               role="menu"
@@ -1071,8 +1104,7 @@ export function RepoBulkMenu({
                 aria-describedby={markAllDoneHintId}
                 disabled={markAllDoneDisabled || doneable === 0}
                 onClick={(e) => {
-                  resetVisibility();
-                  closeAll(refocusForClick(e));
+                  finish(refocusForClick(e));
                   onMarkAllDone(ids);
                 }}
                 className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
@@ -1090,8 +1122,7 @@ export function RepoBulkMenu({
                 aria-describedby={markAllReadHintId}
                 disabled={markAllReadDisabled || readable === 0}
                 onClick={(e) => {
-                  resetVisibility();
-                  closeAll(refocusForClick(e));
+                  finish(refocusForClick(e));
                   onMarkAllRead(ids);
                 }}
                 className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
@@ -1182,8 +1213,7 @@ export function RepoBulkMenu({
               </button>
             </div>,
             document.body
-          )
-        : null}
+          )}
     </>
   );
 }

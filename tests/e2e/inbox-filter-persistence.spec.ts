@@ -1,4 +1,5 @@
-import { expect, test } from "./fixtures";
+import type { Page } from "@playwright/test";
+import { expect, inboxRows, test } from "./fixtures";
 
 /**
  * Filter memory: the last explicit inbox filter set is remembered in
@@ -75,4 +76,81 @@ test.describe("inbox filter persistence", () => {
     await expect(page.getByRole("checkbox", { name: "Filter by state Done" })).not.toBeChecked();
     await expect(page.getByRole("heading", { name: "Notifications", level: 1 })).toBeVisible();
   });
+
+  test("filter clicks keep the list on screen with no loading placeholder", async ({ page }) => {
+    await countLoadingPlaceholders(page);
+    await page.goto("/");
+    await expect(inboxRows(page)).toHaveCount(30);
+    await page.evaluate(() => {
+      (window as unknown as { __loadingMounts: number }).__loadingMounts = 0;
+    });
+
+    const repos = page.locator('section[aria-label="Repository filters"]');
+    const types = page.locator('section[aria-label="Type filters"]');
+    await repos.getByRole("button", { name: "Filter by acme/web" }).click();
+    await expect(page).toHaveURL(/\?repo=acme--web$/);
+    await types.getByRole("button", { name: "Filter by Release" }).click();
+    await expect(page).toHaveURL(/type=release/);
+    await repos.getByRole("button", { name: "Show all repositories" }).click();
+    await expect(page).not.toHaveURL(/repo=/);
+    await expect(inboxRows(page).first()).toBeVisible();
+
+    const mounts = await page.evaluate(
+      () => (window as unknown as { __loadingMounts: number }).__loadingMounts
+    );
+    expect(mounts).toBe(0);
+  });
+
+  test("Back, Forward and reload show the filter in the URL", async ({ page }) => {
+    const repos = page.locator('section[aria-label="Repository filters"]');
+    const web = repos.getByRole("button", { name: "Filter by acme/web" });
+    const api = repos.getByRole("button", { name: "Filter by acme/api" });
+
+    await page.goto("/?repo=acme--web");
+    await expect(web).toHaveAttribute("aria-pressed", "true");
+    await page.goto("/?repo=acme--api");
+    await expect(api).toHaveAttribute("aria-pressed", "true");
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\?repo=acme--web$/);
+    await expect(web).toHaveAttribute("aria-pressed", "true");
+    await expect(api).toHaveAttribute("aria-pressed", "false");
+
+    await page.goForward();
+    await expect(page).toHaveURL(/\?repo=acme--api$/);
+    await expect(api).toHaveAttribute("aria-pressed", "true");
+    await expect(web).toHaveAttribute("aria-pressed", "false");
+
+    // A sidebar click rewrites the URL in place; a reload keeps that filter.
+    await web.click();
+    await expect(page).toHaveURL(/\?repo=acme--web$/);
+    await page.reload();
+    await expect(page).toHaveURL(/\?repo=acme--web$/);
+    await expect(web).toHaveAttribute("aria-pressed", "true");
+    await expect(api).toHaveAttribute("aria-pressed", "false");
+  });
 });
+
+/** Counts every mount of the inbox loading placeholder from page load on. */
+async function countLoadingPlaceholders(page: Page) {
+  await page.addInitScript(() => {
+    const state = window as unknown as { __loadingMounts: number };
+    state.__loadingMounts = 0;
+    const watch = () =>
+      new MutationObserver((records) => {
+        for (const record of records) {
+          for (const node of record.addedNodes) {
+            if (!(node instanceof Element)) continue;
+            if (
+              node.matches('[aria-label="Loading inbox"]') ||
+              node.querySelector('[aria-label="Loading inbox"]')
+            ) {
+              state.__loadingMounts += 1;
+            }
+          }
+        }
+      }).observe(document.documentElement, { childList: true, subtree: true });
+    if (document.documentElement) watch();
+    else document.addEventListener("DOMContentLoaded", watch);
+  });
+}

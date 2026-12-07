@@ -11,8 +11,14 @@ import { QUICK_SELECTS, isClosedItem, isMergedItem } from "@/lib/filters";
 import { useUIStore } from "@/lib/ui-store";
 import { cn } from "@/lib/utils";
 import { saveLastOpened } from "@/lib/view-state";
-import { ItemMenu, type ItemMenuAction } from "@/components/inbox/item-menu";
+import {
+  ItemMenu,
+  ItemMenuTrigger,
+  type ItemMenuAction,
+  type ItemMenuRequest,
+} from "@/components/inbox/item-menu";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
+import { useWindowRows } from "@/lib/use-window-rows";
 
 export interface InboxItem {
   id: string;
@@ -117,6 +123,24 @@ export function ListToolbar({
   );
 }
 
+/** A row with one line of badges and one subject line is about this tall. */
+const ROW_ESTIMATE = 68;
+
+export interface NotificationListHandle {
+  /**
+   * Brings the row at `index` into view, and focuses it when asked. Works
+   * for rows outside the rendered window: the list scrolls to them first and
+   * finishes once the row has rendered.
+   */
+  revealRow: (index: number, options?: { focus?: boolean }) => void;
+}
+
+type OpenMenu = (
+  item: InboxItem,
+  anchor: { x: number; y: number } | null,
+  triggerEl: HTMLElement | null
+) => void;
+
 export function NotificationList({
   items,
   selected,
@@ -131,6 +155,7 @@ export function NotificationList({
   onMenuAction,
   onOpen,
   hideToolbar,
+  ref,
 }: {
   items: InboxItem[];
   selected: Set<string>;
@@ -145,6 +170,7 @@ export function NotificationList({
   onMenuAction: (item: InboxItem, action: ItemMenuAction) => void;
   onOpen: (item: InboxItem) => void;
   hideToolbar?: boolean;
+  ref?: React.Ref<NotificationListHandle>;
 }) {
   const repoSet: Set<string> | null =
     activeRepos !== undefined
@@ -152,6 +178,103 @@ export function NotificationList({
       : activeRepo === undefined || activeRepo === "all"
         ? null
         : new Set(Array.isArray(activeRepo) ? activeRepo : [activeRepo]);
+
+  // One actions menu for the whole list. Rows render only its trigger.
+  const [menu, setMenu] = React.useState<ItemMenuRequest | null>(null);
+  const menuItem = menu ? (items.find((i) => i.id === menu.itemId) ?? null) : null;
+  React.useEffect(() => {
+    // The item left the list (done, filtered out): its menu goes with it.
+    if (menu && !menuItem) setMenu(null);
+  }, [menu, menuItem]);
+
+  const openMenu = React.useCallback<OpenMenu>((item, anchor, triggerEl) => {
+    setMenu({ itemId: item.id, anchor, triggerEl });
+  }, []);
+  const toggleMenu = React.useCallback((item: InboxItem, triggerEl: HTMLButtonElement) => {
+    setMenu((prev) =>
+      prev?.itemId === item.id ? null : { itemId: item.id, anchor: null, triggerEl }
+    );
+  }, []);
+  const closeMenu = React.useCallback(() => setMenu(null), []);
+
+  // Single-key menu opener ("m"): the list opens the menu on a new store
+  // request. The seen-ref starts at the current sequence so a request made
+  // before the list mounted never replays.
+  const menuReq = useUIStore((s) => s.menuRequest);
+  const seenMenu = React.useRef(menuReq?.n ?? 0);
+  React.useEffect(() => {
+    if (!menuReq || menuReq.n === seenMenu.current) return;
+    seenMenu.current = menuReq.n;
+    if (!items.some((i) => i.id === menuReq.id)) return;
+    const trigger =
+      document
+        .getElementById(`notification-${menuReq.id}`)
+        ?.querySelector<HTMLElement>('[aria-haspopup="menu"]') ?? null;
+    setMenu({ itemId: menuReq.id, anchor: null, triggerEl: trigger });
+  }, [menuReq, items]);
+
+  const getItemKey = React.useCallback(
+    (index: number) => items[index]?.id ?? String(index),
+    [items]
+  );
+  const { listRef, virtualizer, scrollMargin } = useWindowRows({
+    count: items.length,
+    estimateSize: ROW_ESTIMATE,
+    getItemKey,
+  });
+
+  // Keyboard stepping can target a row outside the rendered window. Remember
+  // it, scroll it in, and finish after the render that mounts it.
+  const pendingReveal = React.useRef<{ id: string; focus: boolean } | null>(null);
+  const latest = React.useRef({ items, virtualizer });
+  latest.current = { items, virtualizer };
+  const flushReveal = React.useCallback(() => {
+    const target = pendingReveal.current;
+    if (!target) return;
+    const el = document.getElementById(`notification-${target.id}`);
+    if (!el) return;
+    pendingReveal.current = null;
+    if (target.focus) el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: "nearest" });
+  }, []);
+  React.useEffect(() => {
+    flushReveal();
+  });
+  React.useImperativeHandle(
+    ref,
+    () => ({
+      revealRow(index, options) {
+        const { items: current, virtualizer: rows } = latest.current;
+        const item = current[index];
+        if (!item) return;
+        pendingReveal.current = { id: item.id, focus: options?.focus ?? false };
+        if (rows && !document.getElementById(`notification-${item.id}`)) {
+          rows.scrollToIndex(index, { align: "center" });
+        }
+        flushReveal();
+      },
+    }),
+    [flushReveal]
+  );
+
+  const row = (item: InboxItem, index: number, start?: number) => (
+    <NotificationRow
+      key={item.id}
+      item={item}
+      index={index}
+      start={start}
+      measureRef={start === undefined ? undefined : virtualizer?.measureElement}
+      checked={selected.has(item.id)}
+      focused={focusedId === item.id}
+      syncing={syncingIds?.has(item.id) ?? false}
+      menuOpen={menu?.itemId === item.id}
+      onToggle={onToggle}
+      onOpen={onOpen}
+      onOpenMenu={openMenu}
+      onToggleMenu={toggleMenu}
+    />
+  );
+
   return (
     <div className="overflow-hidden rounded-lg bg-card shadow-sm">
       {hideToolbar ? null : (
@@ -163,55 +286,64 @@ export function NotificationList({
           onQuickSelect={onQuickSelect}
         />
       )}
-      <ul className="divide-y divide-border/40">
-        {items.map((item) => (
-          <NotificationRow
-            key={item.id}
-            item={item}
-            checked={selected.has(item.id)}
-            focused={focusedId === item.id}
-            syncing={syncingIds?.has(item.id) ?? false}
-            isRepoSelected={repoSet !== null && repoSet.has(item.repositoryId)}
-            onToggle={onToggle}
-            onMenuAction={onMenuAction}
-            onOpen={onOpen}
-          />
-        ))}
-      </ul>
+      {virtualizer ? (
+        <ul
+          ref={listRef}
+          className="relative divide-y divide-border/40"
+          style={{ height: virtualizer.getTotalSize() }}
+        >
+          {virtualizer.getVirtualItems().map((v) => {
+            const item = items[v.index];
+            return item ? row(item, v.index, v.start - scrollMargin) : null;
+          })}
+        </ul>
+      ) : (
+        <ul ref={listRef} className="divide-y divide-border/40"
+        >
+          {items.map((item, index) => row(item, index))}
+        </ul>
+      )}
+      <ItemMenu
+        request={menu}
+        item={menuItem}
+        syncing={menuItem ? (syncingIds?.has(menuItem.id) ?? false) : false}
+        isRepoSelected={menuItem !== null && repoSet !== null && repoSet.has(menuItem.repositoryId)}
+        onAction={onMenuAction}
+        onClose={closeMenu}
+      />
     </div>
   );
 }
 
-function NotificationRow({
+const NotificationRow = React.memo(function NotificationRow({
   item,
+  index,
+  start,
+  measureRef,
   checked,
   focused,
   syncing,
-  isRepoSelected,
+  menuOpen,
   onToggle,
-  onMenuAction,
   onOpen,
+  onOpenMenu,
+  onToggleMenu,
 }: {
   item: InboxItem;
+  index: number;
+  /** Offset within a virtualized list; undefined renders the row in flow. */
+  start?: number;
+  measureRef?: (el: Element | null) => void;
   checked: boolean;
   focused: boolean;
   syncing: boolean;
-  isRepoSelected: boolean;
+  menuOpen: boolean;
   onToggle: (id: string) => void;
-  onMenuAction: (item: InboxItem, action: ItemMenuAction) => void;
   onOpen: (item: InboxItem) => void;
+  onOpenMenu: OpenMenu;
+  onToggleMenu: (item: InboxItem, triggerEl: HTMLButtonElement) => void;
 }) {
-  const [contextAnchor, setContextAnchor] = React.useState<{ x: number; y: number } | null>(null);
-  // Single-key menu opener ("m"): rows open on a matching store request.
-  // The seen-ref starts at the current sequence so a stale request never
-  // replays on mount; each request opens at most once per row.
-  const menuReq = useUIStore((s) => s.menuRequest);
-  const seenMenu = React.useRef(menuReq?.n ?? 0);
-  React.useEffect(() => {
-    if (!menuReq || menuReq.n === seenMenu.current) return;
-    seenMenu.current = menuReq.n;
-    if (menuReq.id === item.id) setContextAnchor({ x: 0, y: 0 });
-  }, [menuReq, item.id]);
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
   const merged = isMergedItem({ reason: item.reason, prMerged: item.prMerged ?? false });
   const closed = isClosedItem({
     reason: item.reason,
@@ -219,130 +351,133 @@ function NotificationRow({
     subjectState: item.subjectState ?? null,
   });
   const tone = merged ? "merged" : closed ? "secondary" : reasonTone(item.reason);
+  const virtual = start !== undefined;
   return (
-            <li
-              id={`notification-${item.id}`}
-              aria-busy={syncing || undefined}
-              className={cn(
-                "flex cursor-pointer scroll-mt-48 items-start gap-3 px-4 py-3 transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                item.isRead === 0 && "bg-accent/30",
-                focused && "ring-2 ring-inset ring-ring"
-              )}
-              onClick={() => onOpen(item)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                // Keyboard-initiated menus (Shift+F10 / Menu key) arrive
-                // with a (0, 0) anchor; the menu falls back to the trigger.
-                setContextAnchor({ x: e.clientX, y: e.clientY });
-              }}
-              onKeyDown={(e) => {
-                if ((e.target as HTMLElement).tagName === "INPUT") return;
-                if (e.key === "F10" && e.shiftKey) {
-                  // Standard keyboard alternative to right-click. Browsers
-                  // that synthesize a contextmenu event for it are covered
-                  // above; this covers the ones that don't.
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setContextAnchor({ x: 0, y: 0 });
-                  return;
-                }
-                // Row keys apply only when the row itself is focused so inner
-                // controls keep their native keys (Space activates buttons).
-                if (e.target !== e.currentTarget) return;
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  onOpen(item);
-                } else if (e.key === " ") {
-                  e.preventDefault();
-                  onToggle(item.id);
-                }
-              }}
-              tabIndex={0}
-            >
-              <span
-                onClick={(e) => {
-                  e.stopPropagation();
-                }}
-                className="flex items-start gap-3 self-stretch py-0.5 pr-3"
-              >
-                <Checkbox
-                  checked={checked}
-                  onChange={() => onToggle(item.id)}
-                  onClick={(e) => e.stopPropagation()}
-                  aria-label={`Select ${item.subject}`}
-                />
-                <span
-                  aria-hidden="true"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggle(item.id);
-                  }}
-                  className={cn(
-                    "mt-2 h-2 w-2 shrink-0 cursor-pointer rounded-full",
-                    item.isRead === 0 ? (merged ? "bg-merged" : reasonDot(item.reason)) : "bg-transparent"
-                  )}
-                />
+    <li
+      id={`notification-${item.id}`}
+      data-index={virtual ? index : undefined}
+      ref={measureRef}
+      aria-busy={syncing || undefined}
+      style={virtual ? { transform: `translateY(${start}px)` } : undefined}
+      className={cn(
+        "flex cursor-pointer scroll-mt-48 items-start gap-3 px-4 py-3 transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        virtual && "absolute left-0 top-0 w-full",
+        item.isRead === 0 && "bg-accent/30",
+        focused && "ring-2 ring-inset ring-ring"
+      )}
+      onClick={() => onOpen(item)}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        // Keyboard-initiated menus (Shift+F10 / Menu key) arrive
+        // with a (0, 0) anchor; the menu falls back to the trigger.
+        onOpenMenu(item, { x: e.clientX, y: e.clientY }, triggerRef.current);
+      }}
+      onKeyDown={(e) => {
+        if ((e.target as HTMLElement).tagName === "INPUT") return;
+        if (e.key === "F10" && e.shiftKey) {
+          // Standard keyboard alternative to right-click. Browsers
+          // that synthesize a contextmenu event for it are covered
+          // above; this covers the ones that don't.
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenMenu(item, null, triggerRef.current);
+          return;
+        }
+        // Row keys apply only when the row itself is focused so inner
+        // controls keep their native keys (Space activates buttons).
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          onOpen(item);
+        } else if (e.key === " ") {
+          e.preventDefault();
+          onToggle(item.id);
+        }
+      }}
+      tabIndex={0}
+    >
+      <span
+        onClick={(e) => {
+          e.stopPropagation();
+        }}
+        className="flex items-start gap-3 self-stretch py-0.5 pr-3"
+      >
+        <Checkbox
+          checked={checked}
+          onChange={() => onToggle(item.id)}
+          onClick={(e) => e.stopPropagation()}
+          aria-label={`Select ${item.subject}`}
+        />
+        <span
+          aria-hidden="true"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggle(item.id);
+          }}
+          className={cn(
+            "mt-2 h-2 w-2 shrink-0 cursor-pointer rounded-full",
+            item.isRead === 0 ? (merged ? "bg-merged" : reasonDot(item.reason)) : "bg-transparent"
+          )}
+        />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="sr-only">{item.isRead === 0 ? "unread" : "read"}</span>
+          <span className="text-xs text-muted-foreground">{item.repositoryName}</span>
+          {item.subjectType === "PullRequest" ? (
+            <Badge variant="outline">PR</Badge>
+          ) : null}
+          <Badge variant={tone}>
+            {merged ? "merged" : closed ? "closed" : item.reason.replace("_", " ")}
+          </Badge>
+          {item.dueLabel ? <Badge variant="accent">{item.dueLabel}</Badge> : null}
+          {item.localUnread ? (
+            <HintTooltip label="Unread is local only; GitHub has no mark-unread endpoint">
+              <span className="cursor-help text-xs text-muted-foreground underline decoration-dotted underline-offset-2">
+                local only
               </span>
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="sr-only">{item.isRead === 0 ? "unread" : "read"}</span>
-                  <span className="text-xs text-muted-foreground">{item.repositoryName}</span>
-                  {item.subjectType === "PullRequest" ? (
-                    <Badge variant="outline">PR</Badge>
-                  ) : null}
-                  <Badge variant={tone}>
-                    {merged ? "merged" : closed ? "closed" : item.reason.replace("_", " ")}
-                  </Badge>
-                  {item.dueLabel ? <Badge variant="accent">{item.dueLabel}</Badge> : null}
-                  {item.localUnread ? (
-                    <HintTooltip label="Unread is local only; GitHub has no mark-unread endpoint">
-                      <span className="cursor-help text-xs text-muted-foreground underline decoration-dotted underline-offset-2">
-                        local only
-                      </span>
-                    </HintTooltip>
-                  ) : null}
-                  <span className="font-mono text-xs text-muted-foreground">
-                    {ageLabel(item.createdAt)}
-                  </span>
-                </div>
-                <p className="mt-1 truncate text-sm font-medium">{item.subject}</p>
-              </div>
-              <div className="flex shrink-0 items-start" onClick={(e) => e.stopPropagation()}>
-                {syncing ? (
-                  <span
-                    role="status"
-                    aria-label={`Syncing ${item.subject}`}
-                    className="p-2 text-muted-foreground"
-                  >
-                    <SyncSpinner />
-                    <span className="sr-only">Syncing…</span>
-                  </span>
-                ) : null}
-                <ItemMenu
-                  item={item}
-                  syncing={syncing}
-                  onAction={onMenuAction}
-                  isRepoSelected={isRepoSelected}
-                  contextAnchor={contextAnchor}
-                  onContextClose={() => setContextAnchor(null)}
-                />
-                <HintTooltip label={`Open source for ${item.subject}`}>
-                  <a
-                    href={item.sourceUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    aria-label={`Open source for ${item.subject}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      saveLastOpened(item.id);
-                    }}
-                    className="cursor-pointer rounded-md p-2 transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    <ExternalLink className="h-4 w-4" aria-hidden />
-                  </a>
-                </HintTooltip>
-              </div>
-            </li>
+            </HintTooltip>
+          ) : null}
+          <span className="font-mono text-xs text-muted-foreground">
+            {ageLabel(item.createdAt)}
+          </span>
+        </div>
+        <p className="mt-1 truncate text-sm font-medium">{item.subject}</p>
+      </div>
+      <div className="flex shrink-0 items-start" onClick={(e) => e.stopPropagation()}>
+        {syncing ? (
+          <span
+            role="status"
+            aria-label={`Syncing ${item.subject}`}
+            className="p-2 text-muted-foreground"
+          >
+            <SyncSpinner />
+            <span className="sr-only">Syncing…</span>
+          </span>
+        ) : null}
+        <ItemMenuTrigger
+          ref={triggerRef}
+          item={item}
+          open={menuOpen}
+          onToggle={onToggleMenu}
+        />
+        <HintTooltip label={`Open source for ${item.subject}`}>
+          <a
+            href={item.sourceUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`Open source for ${item.subject}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              saveLastOpened(item.id);
+            }}
+            className="cursor-pointer rounded-md p-2 transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <ExternalLink className="h-4 w-4" aria-hidden />
+          </a>
+        </HintTooltip>
+      </div>
+    </li>
   );
-}
+});

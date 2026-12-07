@@ -6,13 +6,18 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { FilterSidebar } from "@/components/inbox/filter-sidebar";
 import { CommandPalette } from "@/components/search/command-palette";
 import { resetUIStore, useUIStore } from "@/lib/ui-store";
+import { setInboxUrlWriter } from "@/lib/url-sync";
 
+/** Router navigation, used to reach the inbox from another page. */
 const pushMock = vi.fn();
+/** History writes, used for filter changes on the inbox itself. */
+const historyMock = vi.fn();
+const route = vi.hoisted(() => ({ pathname: "/" }));
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace: vi.fn(), push: pushMock, back: vi.fn() }),
   useSearchParams: () => new URLSearchParams(""),
-  usePathname: () => "/",
+  usePathname: () => route.pathname,
 }));
 
 const repoFacets = [
@@ -102,11 +107,15 @@ beforeEach(() => {
   sessionStorage.clear();
   resetUIStore();
   pushMock.mockClear();
+  historyMock.mockClear();
+  route.pathname = "/";
+  setInboxUrlWriter(historyMock);
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  setInboxUrlWriter(null);
 });
 
 describe("FilterSidebar repository search", () => {
@@ -784,7 +793,24 @@ describe("CommandPalette repository filtering", () => {
     expect(screen.getByText("Open", { exact: false })).toBeInTheDocument();
     fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
 
+    expect(historyMock).toHaveBeenCalledWith("/?repo=acme--web", "push");
+    expect(pushMock).not.toHaveBeenCalled();
+  });
+
+  test("from another page, Shift+Enter navigates to the filtered inbox", async () => {
+    route.pathname = "/repos";
+    installFetch();
+    renderPalette();
+    act(() => {
+      useUIStore.getState().openPalette();
+    });
+    const input = await screen.findByRole("combobox");
+    fireEvent.change(input, { target: { value: "flaky" } });
+    await screen.findByRole("option", { name: /Fix flaky login redirect/ });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+
     expect(pushMock).toHaveBeenCalledWith("/?repo=acme--web");
+    expect(historyMock).not.toHaveBeenCalled();
   });
 
   test("typing the qualifier suggests it GitHub-style and Enter completes it", async () => {
@@ -859,7 +885,8 @@ describe("CommandPalette repository filtering", () => {
     fireEvent.change(input, { target: { value: "type:rel" } });
 
     fireEvent.click(await screen.findByRole("option", { name: /^Release/ }));
-    expect(pushMock).toHaveBeenCalledWith("/?type=release");
+    expect(historyMock).toHaveBeenCalledWith("/?type=release", "push");
+    expect(pushMock).not.toHaveBeenCalled();
   });
 
   test("state: and age: scopes filter the inbox too", async () => {
@@ -872,7 +899,8 @@ describe("CommandPalette repository filtering", () => {
 
     fireEvent.change(input, { target: { value: "state:don" } });
     fireEvent.click(await screen.findByRole("option", { name: /^Done/ }));
-    expect(pushMock).toHaveBeenCalledWith("/?state=done");
+    expect(historyMock).toHaveBeenCalledWith("/?state=done", "push");
+    expect(pushMock).not.toHaveBeenCalled();
 
     act(() => {
       useUIStore.getState().openPalette();
@@ -880,7 +908,8 @@ describe("CommandPalette repository filtering", () => {
     const reopened = await screen.findByRole("combobox");
     fireEvent.change(reopened, { target: { value: "age:7" } });
     fireEvent.click(await screen.findByRole("option", { name: /Last 7 days/ }));
-    expect(pushMock).toHaveBeenCalledWith("/?age=7d");
+    expect(historyMock).toHaveBeenCalledWith("/?age=7d", "push");
+    expect(pushMock).not.toHaveBeenCalled();
 
     // Picking a different age from the palette replaces the active one.
     window.history.replaceState({}, "", "/?age=7d");
@@ -890,7 +919,8 @@ describe("CommandPalette repository filtering", () => {
     const replaced = await screen.findByRole("combobox");
     fireEvent.change(replaced, { target: { value: "age:24" } });
     fireEvent.click(await screen.findByRole("option", { name: /Last 24 hours/ }));
-    expect(pushMock).toHaveBeenCalledWith("/?age=24h");
+    expect(historyMock).toHaveBeenCalledWith("/?age=24h", "push");
+    expect(pushMock).not.toHaveBeenCalled();
     window.history.replaceState({}, "", "/");
   });
 

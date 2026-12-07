@@ -3,7 +3,7 @@
 import * as React from "react";
 import { ErrorRepositories, LoadingRepositories } from "@/components/inbox/empty-states";
 import { Button } from "@/components/ui/button";
-import { RepoRow } from "@/components/repos/repo-row";
+import { RepoList } from "@/components/repos/repo-list";
 import { useRepositories, useUpdateRepository } from "@/lib/queries";
 import { snoozePresets } from "@/lib/snooze";
 import { useStableCallback } from "@/lib/use-stable-callback";
@@ -31,7 +31,7 @@ export default function ReposPage() {
   // optimistic move has not applied yet.
   const pendingFocusRef = React.useRef<{ fullName: string } | null>(null);
 
-  React.useEffect(() => {
+  const restorePinFocus = useStableCallback(() => {
     const target = pendingFocusRef.current;
     if (!target) return;
     const active = document.activeElement;
@@ -54,6 +54,10 @@ export default function ReposPage() {
       pendingFocusRef.current = null;
       button.focus({ preventScroll: true });
     }
+  });
+
+  React.useEffect(() => {
+    restorePinFocus();
   });
 
   const visible = React.useMemo(() => {
@@ -168,35 +172,33 @@ export default function ReposPage() {
       {status === "ready" && pinnedVisible.length > 0 ? (
         <section aria-label="Pinned repositories" className="flex flex-col gap-4">
           <h2 className="text-sm font-semibold">Pinned Repositories</h2>
-          {pinnedVisible.map((repo) => (
-            <RepoRow
-              key={repo.id}
-              repo={repo}
-              presets={presets}
-              onRhythm={onRhythm}
-              onSnooze={onSnooze}
-              onPin={onPin}
-              busy={busy}
-            />
-          ))}
+          <RepoList
+            repos={pinnedVisible}
+            presets={presets}
+            onRhythm={onRhythm}
+            onSnooze={onSnooze}
+            onPin={onPin}
+            busy={busy}
+            focusTarget={pendingFocusRef}
+            onRendered={restorePinFocus}
+          />
         </section>
       ) : null}
       {status === "ready" && pinnedVisible.length > 0 ? (
         <h2 className="text-sm font-semibold">Repositories</h2>
       ) : null}
-      {status === "ready"
-        ? unpinnedVisible.map((repo) => (
-      <RepoRow
-        key={repo.id}
-        repo={repo}
-        presets={presets}
-        onRhythm={onRhythm}
-        onSnooze={onSnooze}
-        onPin={onPin}
-        busy={busy}
-      />
-          ))
-        : null}
+      {status === "ready" && unpinnedVisible.length > 0 ? (
+        <RepoList
+          repos={unpinnedVisible}
+          presets={presets}
+          onRhythm={onRhythm}
+          onSnooze={onSnooze}
+          onPin={onPin}
+          busy={busy}
+          focusTarget={pendingFocusRef}
+          onRendered={restorePinFocus}
+        />
+      ) : null}
     </div>
   );
 }

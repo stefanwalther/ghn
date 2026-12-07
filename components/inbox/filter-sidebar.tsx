@@ -3,7 +3,7 @@
 import * as React from "react";
 import { Check, ChevronDown, Minus, Plus, Undo2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { RepoBulkMenu, RepoSnoozeMenu, useRowVisibility } from "@/components/inbox/repo-snooze-menu";
+import { RepoBulkMenu, RepoSnoozeMenu } from "@/components/inbox/repo-snooze-menu";
 import type { RepoBulkTarget } from "@/components/inbox/repo-snooze-menu";
 import type { DigestGroup } from "@/components/inbox/digest-section";
 import { rankSearch } from "@/lib/search";
@@ -21,6 +21,8 @@ import {
   type SelectionGesture,
 } from "@/lib/list-selection";
 import { cn } from "@/lib/utils";
+import { useOptionalStableCallback, useStableCallback } from "@/lib/use-stable-callback";
+import { useWindowRows } from "@/lib/use-window-rows";
 
 export interface TypeFacet {
   value: string;
@@ -333,6 +335,14 @@ function useListSelection(
   };
 }
 
+/** The focusable button of a rendered row, or null when it is not rendered. */
+function rowButton(list: string, id: string): HTMLElement | null {
+  const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id;
+  return document.querySelector<HTMLElement>(
+    `[data-filter-list="${list}"][data-filter-id="${escaped}"]`
+  );
+}
+
 /** Moves focus within one list; returns the newly focused row's id. */
 function focusSibling(
   list: string,
@@ -373,7 +383,6 @@ function SelectableRow({
   selected,
   onGesture,
   onContextMenu,
-  rowHandlers,
   children,
   trailing,
   menu,
@@ -395,7 +404,6 @@ function SelectableRow({
   keys?: ListKeys;
   /** Plain right-click; macOS Ctrl+click is turned into a toggle first. */
   onContextMenu?: (e: React.MouseEvent) => void;
-  rowHandlers?: React.HTMLAttributes<HTMLDivElement>;
   children: React.ReactNode;
   trailing?: React.ReactNode;
   menu?: React.ReactNode;
@@ -408,13 +416,14 @@ function SelectableRow({
   return (
     <div
       className={cn(
+        "group/row",
         ROW_BASE,
         selected ? ROW_SELECTED : ROW_IDLE,
         preview === "add" && ROW_PREVIEW_ADD,
         preview === "remove" && ROW_PREVIEW_REMOVE
       )}
+      data-actions-row
       data-preview={preview ?? undefined}
-      {...rowHandlers}
       onKeyDown={(e) => {
         // Row navigation lives on the wrapper so it also covers the actions
         // button. Keys typed inside an open menu (portaled, but still
@@ -426,7 +435,7 @@ function SelectableRow({
           e.stopPropagation();
           const delta =
             e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : e.key === "Home" ? "first" : "last";
-          const next = focusSibling(list, id, delta);
+          const next = keys?.move ? keys.move(id, delta) : focusSibling(list, id, delta);
           if (next && e.shiftKey) {
             if (keys) keys.extend(id, next);
             else onGesture(next, "range");
@@ -452,15 +461,9 @@ function SelectableRow({
           keys.clear();
         }
       }}
-      onMouseEnter={(e) => {
-        rowHandlers?.onMouseEnter?.(e);
-        pointer?.enter(id, e);
-      }}
+      onMouseEnter={(e) => pointer?.enter(id, e)}
       onMouseMove={(e) => pointer?.move(e)}
-      onMouseLeave={(e) => {
-        rowHandlers?.onMouseLeave?.(e);
-        pointer?.leave(id);
-      }}
+      onMouseLeave={() => pointer?.leave(id)}
       onContextMenu={(e) => {
         if ((e.target as HTMLElement | null)?.closest?.('[role="menu"]')) return;
         if (e.ctrlKey && e.button === 0) {
@@ -553,6 +556,11 @@ interface ListKeys {
   clear: () => void;
   /** Keyboard range from the focused row to another row. */
   extend: (origin: string, target: string) => void;
+  /**
+   * Moves focus by list order rather than by rendered rows, for a list that
+   * renders only a window of its rows. Returns the target row's id.
+   */
+  move?: (from: string, delta: 1 | -1 | "first" | "last") => string | null;
 }
 
 /** "All" row at the top of a list: checked when nothing narrows it. */
@@ -591,7 +599,11 @@ function AllRow({
                 e.preventDefault();
                 // The inbox list owns window-level arrow keys; keep these here.
                 e.stopPropagation();
-                if (e.key !== "ArrowUp") focusSibling(list, "", e.key === "End" ? "last" : "first");
+                if (e.key !== "ArrowUp") {
+                  const to = e.key === "End" ? "last" : "first";
+                  if (keys.move) keys.move("", to);
+                  else focusSibling(list, "", to);
+                }
                 return;
               }
               if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "a") {
@@ -814,8 +826,20 @@ function SectionHeader({
   );
 }
 
-/** One repository row: selectable, with hover actions and a right-click menu. */
-function RepoFilterRow({
+/**
+ * Hides a row's counts while its "..." trigger shows in their place: on
+ * hover, with keyboard focus in the row, or while the menu is open. A
+ * trigger hidden after a pointer action leaves the counts showing.
+ */
+const COUNTS_UNDER_TRIGGER =
+  "group-hover/row:opacity-0 group-has-[:focus-visible]/row:opacity-0 group-has-[[aria-expanded=true]]/row:opacity-0 group-has-[[data-suppressed]]/row:opacity-100!";
+
+/**
+ * One repository row: selectable, with hover actions and a right-click
+ * menu. Memoized; the sidebar hands it stable callbacks, so pointer
+ * movement and unrelated selection changes leave it alone.
+ */
+const RepoFilterRow = React.memo(function RepoFilterRow({
   repo: r,
   selected,
   bulk,
@@ -827,7 +851,7 @@ function RepoFilterRow({
   snoozedSection,
   onMarkAllDone,
   markAllDoneBusy,
-  busyRepoIds,
+  repoBusy,
   onMarkAllRead,
   markAllReadBusy,
   onCopied,
@@ -850,13 +874,12 @@ function RepoFilterRow({
   snoozedSection?: boolean;
   onMarkAllDone?: (id: string) => void;
   markAllDoneBusy?: boolean;
-  /** Per-repo pending set; when provided it replaces the global busy flag. */
-  busyRepoIds?: Set<string>;
+  /** True while this repository has an update in flight. */
+  repoBusy?: boolean;
   onMarkAllRead?: (id: string) => void;
   markAllReadBusy?: boolean;
   onCopied?: (id: string, ok: boolean) => void;
 }) {
-  const { visible, reset, rowHandlers } = useRowVisibility();
   const [contextAnchor, setContextAnchor] = React.useState<{ x: number; y: number } | null>(null);
   // Acting on a selected row acts on the whole selection, the way Finder and
   // every mail client behave. An unselected row only ever acts on itself
@@ -868,18 +891,14 @@ function RepoFilterRow({
   // to the visible total for payloads that omit them (tests, cached shapes).
   const doneable = r.pending ?? pendingTotal;
   const readable = r.unread ?? pendingTotal;
-  const repoBusy = busyRepoIds?.has(r.id) ?? false;
-  const doneBusy = repoBusy || (markAllDoneBusy ?? false);
-  const readBusy = repoBusy || (markAllReadBusy ?? false);
+  const doneBusy = (repoBusy ?? false) || (markAllDoneBusy ?? false);
+  const readBusy = (repoBusy ?? false) || (markAllReadBusy ?? false);
   const triggerStyle: React.CSSProperties = {
     position: "absolute",
     top: "50%",
     right: 4,
     transform: "translateY(-50%)",
   };
-  // The actions trigger sits where the counts are; hide the counts while it
-  // shows so the two never overlap on a tinted (selected) row.
-  const countsHidden = hasMenu && (visible || contextAnchor !== null);
 
   return (
     <SelectableRow
@@ -892,7 +911,6 @@ function RepoFilterRow({
       preview={preview}
       pointer={pointer}
       keys={keys}
-      rowHandlers={rowHandlers}
       onContextMenu={
         hasMenu
           ? (e) => {
@@ -906,7 +924,9 @@ function RepoFilterRow({
         <span
           className={cn(
             "flex items-center gap-1 transition-opacity duration-150",
-            countsHidden && "opacity-0"
+            // The actions trigger sits where the counts are; hide the counts
+            // while it shows so the two never overlap on a tinted row.
+            hasMenu && COUNTS_UNDER_TRIGGER
           )}
         >
           {r.quiet > 0 ? <span className="text-xs text-muted-foreground">+{r.quiet}</span> : null}
@@ -930,10 +950,9 @@ function RepoFilterRow({
             onMarkAllRead={bulk.onMarkAllRead}
             markAllReadDisabled={bulk.anyBusy || (markAllReadBusy ?? false)}
             onCopied={bulk.onCopied}
-            visible={visible}
+            reveal="row"
             contextAnchor={contextAnchor}
             onContextClose={() => setContextAnchor(null)}
-            onVisibilityReset={reset}
             triggerStyle={triggerStyle}
           />
         ) : onSnooze || onRhythm ? (
@@ -955,10 +974,9 @@ function RepoFilterRow({
             markAllReadDisabled={readBusy || readable === 0}
             markAllReadCount={readable}
             onCopied={onCopied}
-            visible={visible}
+            reveal="row"
             contextAnchor={contextAnchor}
             onContextClose={() => setContextAnchor(null)}
-            onVisibilityReset={reset}
             triggerStyle={triggerStyle}
           />
         ) : null
@@ -969,6 +987,97 @@ function RepoFilterRow({
         <span className="font-normal text-muted-foreground"> · snoozed</span>
       ) : null}
     </SelectableRow>
+  );
+});
+
+/** About the height of one repository row, and the `gap-0.5` between rows. */
+const REPO_ROW_ESTIMATE = 32;
+const REPO_ROW_GAP = 2;
+
+interface RepoRowsHandle {
+  /** Scrolls a row of this list in and focuses it; false when it is not here. */
+  reveal: (id: string) => boolean;
+}
+
+/**
+ * The repository rows. Past fifty rows only the rows near the visible part
+ * of the sidebar render, scrolling with the sidebar panel (or the page on
+ * narrow screens, where the sidebar does not scroll on its own).
+ */
+function RepoRows({
+  repos,
+  renderRow,
+  ref,
+}: {
+  repos: RepoFacet[];
+  renderRow: (repo: RepoFacet) => React.ReactNode;
+  ref?: React.Ref<RepoRowsHandle>;
+}) {
+  const getItemKey = React.useCallback((index: number) => repos[index]?.id ?? String(index), [repos]);
+  const { listRef, virtualizer, scrollMargin } = useWindowRows({
+    count: repos.length,
+    estimateSize: REPO_ROW_ESTIMATE,
+    gap: REPO_ROW_GAP,
+    getItemKey,
+    scrollParent: "nearest",
+  });
+
+  // A row scrolled in for the keyboard takes focus once it has rendered.
+  const pendingFocus = React.useRef<string | null>(null);
+  const flushFocus = React.useCallback(() => {
+    const id = pendingFocus.current;
+    if (!id) return;
+    const button = rowButton("repos", id);
+    if (!button) return;
+    pendingFocus.current = null;
+    button.focus();
+  }, []);
+  React.useEffect(() => {
+    flushFocus();
+  });
+  const latest = React.useRef({ repos, virtualizer });
+  latest.current = { repos, virtualizer };
+  React.useImperativeHandle(
+    ref,
+    () => ({
+      reveal(id) {
+        const { repos: list, virtualizer: rows } = latest.current;
+        const index = list.findIndex((r) => r.id === id);
+        if (index < 0 || !rows) return false;
+        pendingFocus.current = id;
+        rows.scrollToIndex(index, { align: "auto" });
+        flushFocus();
+        return true;
+      },
+    }),
+    [flushFocus]
+  );
+
+  if (!virtualizer) {
+    return (
+      <div ref={listRef} className="flex flex-col gap-0.5">
+        {repos.map(renderRow)}
+      </div>
+    );
+  }
+  return (
+    <div ref={listRef} className="relative" style={{ height: virtualizer.getTotalSize() }}>
+      {virtualizer.getVirtualItems().map((item) => {
+        const repo = repos[item.index];
+        if (!repo) return null;
+        return (
+          <div
+            key={item.key}
+            data-index={item.index}
+            ref={virtualizer.measureElement}
+            className="absolute left-0 top-0 w-full"
+            style={{ transform: `translateY(${item.start - scrollMargin}px)` }}
+          >
+            {renderRow(repo)}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -1136,8 +1245,8 @@ export function FilterSidebar({
       ],
     };
   }, [repos, activeRepoSet, trimmedQuery]);
-  const regularRepos = listedRepos.filter((r) => !r.isSnoozed);
-  const snoozedRepos = listedRepos.filter((r) => r.isSnoozed);
+  const regularRepos = React.useMemo(() => listedRepos.filter((r) => !r.isSnoozed), [listedRepos]);
+  const snoozedRepos = React.useMemo(() => listedRepos.filter((r) => r.isSnoozed), [listedRepos]);
   // Display order for ranges and arrow keys: rows currently rendered,
   // regulars first, then snoozed, exactly as they appear on screen.
   const repoOrder = [
@@ -1274,8 +1383,9 @@ export function FilterSidebar({
   React.useEffect(() => {
     setHover(previewGesture ? hoverRef.current : null);
   }, [previewGesture]);
-  function pointerFor(list: ListName): RowPointer {
-    return {
+  // Built once per list: the memoized repository rows keep their pointer.
+  const pointerFor = React.useCallback(
+    (list: ListName): RowPointer => ({
       enter: (id, e) => {
         hoverRef.current = { list, id };
         sync(e);
@@ -1287,8 +1397,9 @@ export function FilterSidebar({
         if (same(hoverRef.current)) hoverRef.current = null;
         setHover((prev) => (same(prev) ? null : prev));
       },
-    };
-  }
+    }),
+    [sync]
+  );
   previewingList.current = hover && previewGesture ? hover.list : null;
   function previewFor(list: ListName, selection: ReturnType<typeof useListSelection>) {
     if (!hover || hover.list !== list || !previewGesture) return null;
@@ -1306,20 +1417,52 @@ export function FilterSidebar({
     p: { added: Set<string>; removed: Set<string> } | null,
     id: string
   ): RowPreview => (p?.added.has(id) ? "add" : p?.removed.has(id) ? "remove" : null);
-  const typePointer = pointerFor("types");
-  const repoPointer = pointerFor("repos");
-  const typeKeys: ListKeys = {
-    hasSelection: () => typeSelection.selected().length > 0,
-    selectAll: typeSelection.selectAll,
-    clear: () => typeSelection.replace([]),
-    extend: typeSelection.extend,
-  };
-  const repoKeys: ListKeys = {
-    hasSelection: () => repoSelection.selected().length > 0,
-    selectAll: repoSelection.selectAll,
-    clear: () => repoSelection.replace([]),
-    extend: repoSelection.extend,
-  };
+  const typePointer = React.useMemo(() => pointerFor("types"), [pointerFor]);
+  const repoPointer = React.useMemo(() => pointerFor("repos"), [pointerFor]);
+  // List commands read the latest selection when a key is pressed, so the
+  // objects themselves never change and the memoized rows keep them.
+  const selections = React.useRef({ types: typeSelection, repos: repoSelection });
+  selections.current = { types: typeSelection, repos: repoSelection };
+  const keysFor = (list: ListName): ListKeys => ({
+    hasSelection: () => selections.current[list].selected().length > 0,
+    selectAll: () => selections.current[list].selectAll(),
+    clear: () => selections.current[list].replace([]),
+    extend: (origin, target) => selections.current[list].extend(origin, target),
+  });
+  const typeKeys = React.useMemo(() => keysFor("types"), []);
+  // The repository list renders only a window of a long list, so its arrow
+  // keys walk the list order and scroll a row in when it is not rendered.
+  const repoRows = React.useRef<RepoRowsHandle>(null);
+  const repoOrderRef = React.useRef(repoOrder);
+  repoOrderRef.current = repoOrder;
+  const repoKeys = React.useMemo<ListKeys>(
+    () => ({
+      ...keysFor("repos"),
+      move: (from, delta) => {
+        const order = repoOrderRef.current;
+        const idx = order.indexOf(from);
+        const target =
+          delta === "first"
+            ? order[0]
+            : delta === "last"
+              ? order[order.length - 1]
+              : idx === -1
+                ? undefined
+                : order[idx + delta];
+        if (!target || target === from) return null;
+        const button = rowButton("repos", target);
+        if (button) {
+          button.focus();
+          return target;
+        }
+        return repoRows.current?.reveal(target) ? target : null;
+      },
+    }),
+    []
+  );
+  const onRepoGesture = useStableCallback((id: string, gesture: SelectionGesture) =>
+    repoSelection.apply(id, gesture)
+  );
 
   // Group actions cover every selected repository the inbox still knows,
   // visible or not (hidden by search or a collapsed section), in display
@@ -1349,36 +1492,62 @@ export function FilterSidebar({
     () => summarizeRepoSelection(repos, sharedMemberIds),
     [sharedMemberIds, repos]
   );
-  const bulk: RepoBulkContext | null =
-    onBulkSnooze && onBulkRhythm && onBulkDone && onBulkRead && memberIds.length > 1
-      ? {
-          members: bulkMembers,
-          memberIds: sharedMemberIds,
-          summary: bulkSummary,
-          onSnooze: onBulkSnooze,
-          onRhythm: onBulkRhythm,
-          rhythmDisabled,
-          onMarkAllDone: onBulkDone,
-          onMarkAllRead: onBulkRead,
-          onCopied: onBulkCopied,
-          anyBusy: memberIds.some((id) => busyRepoIds?.has(id) ?? false),
-        }
-      : null;
+  // Stable handlers and a memoized group context, so the memoized rows only
+  // re-render when their own repository, selection or busy state changes.
+  const bulkSnooze = useOptionalStableCallback(onBulkSnooze);
+  const bulkRhythm = useOptionalStableCallback(onBulkRhythm);
+  const bulkDone = useOptionalStableCallback(onBulkDone);
+  const bulkRead = useOptionalStableCallback(onBulkRead);
+  const bulkCopied = useOptionalStableCallback(onBulkCopied);
+  const bulkAnyBusy = memberIds.some((id) => busyRepoIds?.has(id) ?? false);
+  const bulk = React.useMemo<RepoBulkContext | null>(
+    () =>
+      bulkSnooze && bulkRhythm && bulkDone && bulkRead && sharedMemberIds.length > 1
+        ? {
+            members: bulkMembers,
+            memberIds: sharedMemberIds,
+            summary: bulkSummary,
+            onSnooze: bulkSnooze,
+            onRhythm: bulkRhythm,
+            rhythmDisabled,
+            onMarkAllDone: bulkDone,
+            onMarkAllRead: bulkRead,
+            onCopied: bulkCopied,
+            anyBusy: bulkAnyBusy,
+          }
+        : null,
+    [
+      bulkSnooze,
+      bulkRhythm,
+      bulkDone,
+      bulkRead,
+      bulkCopied,
+      sharedMemberIds,
+      bulkMembers,
+      bulkSummary,
+      rhythmDisabled,
+      bulkAnyBusy,
+    ]
+  );
   const quietTotal = quietGroups.reduce((n, g) => n + g.pendingCount, 0);
 
+  const rowSnooze = useOptionalStableCallback(onSnooze);
+  const rowRhythm = useOptionalStableCallback(onRhythm);
+  const rowMarkAllDone = useOptionalStableCallback(onMarkAllDone);
+  const rowMarkAllRead = useOptionalStableCallback(onMarkAllRead);
+  const rowCopied = useOptionalStableCallback(onCopied);
   const repoRowProps = {
     bulk,
-    onGesture: repoSelection.apply,
-    onSnooze,
+    onGesture: onRepoGesture,
+    onSnooze: rowSnooze,
     snoozeDisabled,
-    onRhythm,
+    onRhythm: rowRhythm,
     rhythmDisabled,
-    onMarkAllDone,
+    onMarkAllDone: rowMarkAllDone,
     markAllDoneBusy,
-    busyRepoIds,
-    onMarkAllRead,
+    onMarkAllRead: rowMarkAllRead,
     markAllReadBusy,
-    onCopied,
+    onCopied: rowCopied,
     pointer: repoPointer,
     keys: repoKeys,
   };
@@ -1551,15 +1720,20 @@ export function FilterSidebar({
               list="repos"
               keys={repoKeys}
             />
-            {regularRepos.map((r) => (
-              <RepoFilterRow
-                key={r.id}
-                repo={r}
-                selected={activeRepoSet.has(r.id)}
-                preview={rowPreview(repoPreview, r.id)}
-                {...repoRowProps}
-              />
-            ))}
+            <RepoRows
+              ref={repoRows}
+              repos={regularRepos}
+              renderRow={(r) => (
+                <RepoFilterRow
+                  key={r.id}
+                  repo={r}
+                  selected={activeRepoSet.has(r.id)}
+                  preview={rowPreview(repoPreview, r.id)}
+                  repoBusy={busyRepoIds?.has(r.id) ?? false}
+                  {...repoRowProps}
+                />
+              )}
+            />
             {trimmedQuery && regularRepos.length === 0 && snoozedRepos.length === 0 ? (
               <button
                 type="button"
@@ -1593,6 +1767,7 @@ export function FilterSidebar({
                   repo={r}
                   selected={activeRepoSet.has(r.id)}
                   preview={rowPreview(repoPreview, r.id)}
+                  repoBusy={busyRepoIds?.has(r.id) ?? false}
                   snoozedSection
                   {...repoRowProps}
                 />

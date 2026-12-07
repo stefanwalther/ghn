@@ -3,7 +3,7 @@
 import * as React from "react";
 import { Badge } from "@/components/ui/badge";
 import { Collapsible } from "@/components/ui/collapsible";
-import { RepoSnoozeMenu, useRowVisibility } from "@/components/inbox/repo-snooze-menu";
+import { RepoSnoozeMenu } from "@/components/inbox/repo-snooze-menu";
 
 export interface DigestGroup {
   repositoryId: string;
@@ -98,15 +98,14 @@ function DigestRow({
   markAllReadBusy?: boolean;
   onCopied?: (id: string, ok: boolean) => void;
 }) {
-  const { visible, reset, rowHandlers } = useRowVisibility();
   const [contextAnchor, setContextAnchor] = React.useState<{ x: number; y: number } | null>(null);
   // Quiet rows are all not-done, so done targets the full pending count.
   // Read targets only the unread subset once the server reports it.
   const readable = g.unreadCount ?? g.pendingCount;
   return (
     <div
-      className="flex items-start gap-0.5"
-      {...rowHandlers}
+      data-actions-row
+      className="group/row flex items-start gap-0.5"
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -151,10 +150,9 @@ function DigestRow({
             markAllReadDisabled={((busyRepoIds?.has(g.repositoryId) ?? false) || (markAllReadBusy ?? false)) || readable === 0}
             markAllReadCount={readable}
             onCopied={onCopied}
-            visible={visible}
+            reveal="row"
             contextAnchor={contextAnchor}
             onContextClose={() => setContextAnchor(null)}
-            onVisibilityReset={reset}
           />
         </span>
       ) : null}
