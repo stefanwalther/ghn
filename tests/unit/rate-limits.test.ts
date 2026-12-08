@@ -179,4 +179,53 @@ describe("fetchRateLimits", () => {
       expect(result.error.error).toContain("timed out");
     }
   });
+
+  test("the three probes run at the same time", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const fetchFn = (async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      if (peak === 3) release();
+      await gate;
+      inFlight -= 1;
+      return new Response("{}", {
+        headers: {
+          "x-ratelimit-limit": "5000",
+          "x-ratelimit-used": "1",
+          "x-ratelimit-remaining": "4999",
+        },
+      });
+    }) as unknown as typeof fetch;
+    const result = await fetchRateLimits("token", { fetchFn, timeoutMs: 1_000 });
+    expect(peak).toBe(3);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(Object.keys(result.data.usage)).toEqual(["core", "graphql", "search"]);
+  });
+
+  test("a 401 answers at once and stops the other probes", async () => {
+    const aborted: string[] = [];
+    const fetchFn = ((url: string, init?: { signal?: AbortSignal }) => {
+      if (url.endsWith("/user")) return Promise.resolve(new Response("{}", { status: 401 }));
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          aborted.push(url);
+          reject(new DOMException("aborted", "AbortError"));
+        });
+      });
+    }) as unknown as typeof fetch;
+    const started = performance.now();
+    const result = await fetchRateLimits("bad", {
+      restBase: "https://api.example.com",
+      graphqlUrl: "https://api.example.com/graphql",
+      fetchFn,
+      timeoutMs: 5_000,
+    });
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.reason).toBe("auth");
+    expect(aborted).toHaveLength(2);
+  });
 });

@@ -1,5 +1,11 @@
 import { QueryClient } from "@tanstack/react-query";
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  queryOptions,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import * as React from "react";
 import type {
   CheckSummary,
@@ -174,25 +180,60 @@ export function useConnection(options?: { enabled?: boolean }) {
   });
 }
 
-export function useThreadDetails(id: string, options?: { enabled?: boolean }) {
-  return useQuery({
+/** How long the drawer waits on an item before it prefetches the neighbours. */
+export const THREAD_PREFETCH_DELAY_MS = 100;
+
+/**
+ * One thread preview, shared by the drawer and the neighbour prefetch so a
+ * prefetched preview is the one the drawer reads. A preview is fresh for
+ * the inbox's usual 30 seconds.
+ */
+function threadDetailsOptions(id: string) {
+  return queryOptions({
     queryKey: queryKeys.thread(id),
     queryFn: () =>
       fetchJson<ThreadDetailsResponse>(
         `/api/thread?id=${encodeURIComponent(id)}`,
         { cache: "no-store" }
       ),
+    staleTime: QUERY_STALE_TIME_MS,
+  });
+}
+
+export function useThreadDetails(id: string, options?: { enabled?: boolean }) {
+  return useQuery({
+    ...threadDetailsOptions(id),
     placeholderData: keepPreviousData,
     enabled: (options?.enabled ?? true) && id.length > 0,
   });
 }
 
+/**
+ * Prefetches the previews next to the open one once the drawer has rested
+ * on an item for 100 ms, so stepping with j and k lands on a preview that
+ * is already there. Stepping again or closing the drawer inside the delay
+ * cancels the prefetch, so holding j does not fetch every item it passes.
+ * A preview that is still fresh is not fetched again.
+ */
+export function usePrefetchThreads(ids: ReadonlyArray<string | null | undefined>) {
+  const client = useQueryClient();
+  // A string key, so a parent render with the same neighbours keeps the timer.
+  const key = ids.filter((id): id is string => Boolean(id)).join("\n");
+  React.useEffect(() => {
+    if (!key) return;
+    const timer = setTimeout(() => {
+      for (const id of key.split("\n")) void client.prefetchQuery(threadDetailsOptions(id));
+    }, THREAD_PREFETCH_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [client, key]);
+}
+
 export interface BulkMutationBody {
   updated?: number;
   queued?: number;
-  error?: string;
   remote?: string;
   repositoryId?: string;
+  repositoryIds?: string[];
 }
 
 /**
@@ -268,12 +309,12 @@ export function useBulkAction(filters: InboxFilters) {
     onError: (_error, _vars, context) => {
       if (context?.previous) client.setQueryData(key, context.previous);
     },
+    // The server commits before it answers, so the caller is free as soon
+    // as the request returns. The confirming refetch runs on its own and
+    // must not hold the bulk bar or keyboard triage.
     onSettled: () => {
-      const notificationsRefresh = client.invalidateQueries({
-        queryKey: ["notifications"],
-      });
-      client.invalidateQueries({ queryKey: queryKeys.repositories() });
-      return notificationsRefresh;
+      void client.invalidateQueries({ queryKey: ["notifications"] });
+      void client.invalidateQueries({ queryKey: queryKeys.repositories() });
     },
   });
 }
@@ -339,17 +380,17 @@ export function matchesRepoDoneScope(
 }
 
 function buildRepoBulkBody(
-  repositoryId: string,
+  repositoryIds: string[],
   action: "done" | "read",
   scope: RepoBulkFilterScope
 ) {
   const body: {
-    repositoryId: string;
+    repositoryIds: string[];
     action: "done" | "read";
     states?: StateFilter[];
     types?: string[];
     ages?: AgeFilter[];
-  } = { repositoryId, action };
+  } = { repositoryIds, action };
   const allStates = scope.states.includes("unread") && scope.states.includes("done");
   if (!allStates && scope.states.length > 0) body.states = scope.states;
   if (scope.types.length > 0) body.types = scope.types;
@@ -358,16 +399,17 @@ function buildRepoBulkBody(
 }
 
 /**
- * Repo-scoped done mutation: marks every pending notification of one
- * repository matching the active filters done, including quiet digests
- * matching those filters. The server resolves the ids.
+ * Repo-scoped done mutation: marks every pending notification of one or
+ * more repositories matching the active filters done in one request,
+ * including quiet digests matching those filters. The server resolves the
+ * ids; the client names the repositories and the scope.
  */
 export function useMarkRepoDone(filters: InboxFilters) {
   const client = useQueryClient();
   const key = queryKeys.notifications(filters);
   return useMutation({
     mutationFn: (vars: {
-      repositoryId: string;
+      repositoryIds: string[];
       scope?: RepoBulkFilterScope;
       confirmed?: boolean;
     }) =>
@@ -376,7 +418,9 @@ export function useMarkRepoDone(filters: InboxFilters) {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(buildRepoBulkBody(vars.repositoryId, "done", vars.scope ?? filters)),
+          body: JSON.stringify(
+            buildRepoBulkBody(vars.repositoryIds, "done", vars.scope ?? filters)
+          ),
           cache: "no-store",
         },
         BULK_TIMEOUT_MS
@@ -385,6 +429,7 @@ export function useMarkRepoDone(filters: InboxFilters) {
       await client.cancelQueries({ queryKey: key });
       const previous = client.getQueryData<NotificationsResponse>(key);
       if (!previous) return { previous };
+      const repos = new Set(vars.repositoryIds);
       const scope = vars.scope ?? filters;
       const scopeMatchesLive = sameRepoBulkScope(scope, filters);
       // Age cutoffs are evaluated against current server time on POST; defer
@@ -415,17 +460,16 @@ export function useMarkRepoDone(filters: InboxFilters) {
 
       if (scopeMatchesLive) {
         const removed = leavesView
-          ? previous.mainFlow.filter((item) => item.repositoryId === vars.repositoryId)
+          ? previous.mainFlow.filter((item) => repos.has(item.repositoryId))
           : [];
         const nextMainFlow = applyRepoAction(
           previous.mainFlow,
-          vars.repositoryId,
+          vars.repositoryIds,
           "done",
           filters.states
         );
-        const nextTypes = decrementTypes(removed);
         const nextRepos = previous.facets.repos.map((repo) =>
-          repo.id === vars.repositoryId
+          repos.has(repo.id)
             ? leavesView
               ? { ...repo, main: 0, quiet: 0, pending: 0, unread: 0 }
               : { ...repo, pending: 0 }
@@ -433,14 +477,14 @@ export function useMarkRepoDone(filters: InboxFilters) {
         );
         const nextCollapsed = leavesView
           ? (previous.collapsedSection ?? []).filter(
-              (group) => group.repositoryId !== vars.repositoryId
+              (group) => !repos.has(group.repositoryId)
             )
           : (previous.collapsedSection ?? []);
         const next: NotificationsResponse = {
           ...previous,
           mainFlow: nextMainFlow,
           collapsedSection: nextCollapsed,
-          facets: { types: nextTypes, repos: nextRepos },
+          facets: { types: decrementTypes(removed), repos: nextRepos },
         };
         client.setQueryData<NotificationsResponse>(key, next);
         return { previous };
@@ -451,26 +495,25 @@ export function useMarkRepoDone(filters: InboxFilters) {
       // those rows; quiet and collapsed groups refresh on settle.
       const now = previous.now ?? Date.now();
       const matched = previous.mainFlow.filter(
-        (item) =>
-          item.repositoryId === vars.repositoryId &&
-          matchesRepoDoneScope(item, scope, now)
+        (item) => repos.has(item.repositoryId) && matchesRepoDoneScope(item, scope, now)
       );
       const matchedIds = matched.map((item) => item.id);
       const removed = leavesView ? matched : [];
-      const removedUnread = removed.filter((item) => item.isRead === 0).length;
       const nextMainFlow = applyOptimisticList(
         previous.mainFlow,
         matchedIds,
         "done",
         filters.states
       );
-      const nextTypes = decrementTypes(removed);
       const nextRepos = previous.facets.repos.map((repo) => {
-        if (repo.id !== vars.repositoryId) return repo;
-        const nextMain = leavesView ? Math.max(0, repo.main - removed.length) : repo.main;
+        if (!repos.has(repo.id)) return repo;
+        const repoMatched = matched.filter((item) => item.repositoryId === repo.id);
+        const repoRemoved = removed.filter((item) => item.repositoryId === repo.id);
+        const removedUnread = repoRemoved.filter((item) => item.isRead === 0).length;
+        const nextMain = leavesView ? Math.max(0, repo.main - repoRemoved.length) : repo.main;
         const nextPending =
           repo.pending !== undefined
-            ? Math.max(0, repo.pending - matched.length)
+            ? Math.max(0, repo.pending - repoMatched.length)
             : undefined;
         const nextUnread =
           leavesView && repo.unread !== undefined
@@ -486,7 +529,7 @@ export function useMarkRepoDone(filters: InboxFilters) {
       const next: NotificationsResponse = {
         ...previous,
         mainFlow: nextMainFlow,
-        facets: { types: nextTypes, repos: nextRepos },
+        facets: { types: decrementTypes(removed), repos: nextRepos },
       };
       client.setQueryData<NotificationsResponse>(key, next);
       return { previous };
@@ -495,31 +538,30 @@ export function useMarkRepoDone(filters: InboxFilters) {
       if (context?.previous) client.setQueryData(key, context.previous);
     },
     onSettled: () => {
-      const notificationsRefresh = client.invalidateQueries({
-        queryKey: ["notifications"],
-      });
-      client.invalidateQueries({ queryKey: queryKeys.repositories() });
-      return notificationsRefresh;
+      void client.invalidateQueries({ queryKey: ["notifications"] });
+      void client.invalidateQueries({ queryKey: queryKeys.repositories() });
     },
   });
 }
 
 /**
- * Repo-scoped read mutation: marks every unread notification of one
- * repository matching the active filters read, including matching quiet
- * digests. Rows stay visible; only their read state changes.
+ * Repo-scoped read mutation: marks every unread notification of one or more
+ * repositories matching the active filters read in one request, including
+ * matching quiet digests. Rows stay visible; only their read state changes.
  */
 export function useMarkRepoRead(filters: InboxFilters) {
   const client = useQueryClient();
   const key = queryKeys.notifications(filters);
   return useMutation({
-    mutationFn: (vars: { repositoryId: string; scope?: RepoBulkFilterScope }) =>
+    mutationFn: (vars: { repositoryIds: string[]; scope?: RepoBulkFilterScope }) =>
       fetchJson<BulkMutationBody>(
         "/api/notifications/bulk",
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(buildRepoBulkBody(vars.repositoryId, "read", vars.scope ?? filters)),
+          body: JSON.stringify(
+            buildRepoBulkBody(vars.repositoryIds, "read", vars.scope ?? filters)
+          ),
           cache: "no-store",
         },
         BULK_TIMEOUT_MS
@@ -528,18 +570,17 @@ export function useMarkRepoRead(filters: InboxFilters) {
       await client.cancelQueries({ queryKey: key });
       const previous = client.getQueryData<NotificationsResponse>(key);
       if (!previous) return { previous };
+      const repos = new Set(vars.repositoryIds);
       const next: NotificationsResponse = {
         ...previous,
-        mainFlow: applyRepoAction(previous.mainFlow, vars.repositoryId, "read", filters.states),
+        mainFlow: applyRepoAction(previous.mainFlow, vars.repositoryIds, "read", filters.states),
         collapsedSection: (previous.collapsedSection ?? []).map((group) =>
-          group.repositoryId === vars.repositoryId
-            ? { ...group, unreadCount: 0 }
-            : group
+          repos.has(group.repositoryId) ? { ...group, unreadCount: 0 } : group
         ),
         facets: {
           ...previous.facets,
           repos: previous.facets.repos.map((repo) =>
-            repo.id === vars.repositoryId ? { ...repo, unread: 0 } : repo
+            repos.has(repo.id) ? { ...repo, unread: 0 } : repo
           ),
         },
       };
@@ -550,11 +591,8 @@ export function useMarkRepoRead(filters: InboxFilters) {
       if (context?.previous) client.setQueryData(key, context.previous);
     },
     onSettled: () => {
-      const notificationsRefresh = client.invalidateQueries({
-        queryKey: ["notifications"],
-      });
-      client.invalidateQueries({ queryKey: queryKeys.repositories() });
-      return notificationsRefresh;
+      void client.invalidateQueries({ queryKey: ["notifications"] });
+      void client.invalidateQueries({ queryKey: queryKeys.repositories() });
     },
   });
 }
@@ -585,8 +623,10 @@ export function useThreadSync(filters: InboxFilters) {
         },
         REQUEST_TIMEOUT_MS
       ),
-    onSettled: () => {
+    onSettled: (_data, _error, vars) => {
       client.invalidateQueries({ queryKey: key });
+      // The server dropped its cached preview; drop the client's copy too.
+      void client.invalidateQueries({ queryKey: queryKeys.thread(vars.id) });
     },
   });
 
@@ -783,7 +823,11 @@ export function useUpdateRepository() {
   const client = useQueryClient();
   const key = queryKeys.repositories();
   return useMutation({
-    mutationFn: (vars: { id: string; patch: RepositoryPatch }) =>
+    /**
+     * `deferRefresh` skips the confirming refetch so a caller updating many
+     * repositories at once can refresh a single time when all settle.
+     */
+    mutationFn: (vars: { id: string; patch: RepositoryPatch; deferRefresh?: boolean }) =>
       fetchJson<unknown>(
         `/api/repositories/${vars.id}`,
         {
@@ -797,6 +841,7 @@ export function useUpdateRepository() {
     onMutate: async (vars) => {
       await client.cancelQueries({ queryKey: key });
       const previous = client.getQueryData<RepositoriesResponse>(key);
+      const before = previous?.repositories.find((repo) => repo.id === vars.id);
       if (previous) {
         client.setQueryData<RepositoriesResponse>(key, {
           ...previous,
@@ -805,14 +850,26 @@ export function useUpdateRepository() {
           ),
         });
       }
-      return { previous };
+      return { before };
     },
-    onError: (_error, _vars, context) => {
-      if (context?.previous) client.setQueryData(key, context.previous);
+    onError: (_error, vars, context) => {
+      // Restore only this repository, so a failure cannot undo the
+      // optimistic change of a sibling updated at the same time.
+      const before = context?.before;
+      if (!before) return;
+      client.setQueryData<RepositoriesResponse>(key, (old) =>
+        old
+          ? {
+              ...old,
+              repositories: old.repositories.map((repo) => (repo.id === vars.id ? before : repo)),
+            }
+          : old
+      );
     },
-    onSettled: () => {
-      client.invalidateQueries({ queryKey: key });
-      client.invalidateQueries({ queryKey: ["notifications"] });
+    onSettled: (_data, _error, vars) => {
+      if (vars.deferRefresh) return;
+      void client.invalidateQueries({ queryKey: key });
+      void client.invalidateQueries({ queryKey: ["notifications"] });
     },
   });
 }

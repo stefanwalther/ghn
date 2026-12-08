@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   fetchDayCount,
+  fetchRangeCounts,
   getViewerLogin,
   resolveLogin,
   todayUTC,
 } from "@/lib/contributions";
+import { READ_TIMEOUT_MS } from "@/lib/github";
 
 const ENV_KEYS = ["GHN_TOKEN", "GHN_API_BASE", "GHN_NOW"] as const;
 
@@ -242,5 +244,53 @@ describe("fetchDayCount", () => {
       throw new Error("connection refused");
     });
     await expect(fetchDayCount("octo", "2026-01-15", "secret-token")).resolves.toBeNull();
+  });
+});
+
+describe("contribution reads that time out", () => {
+  // GitHub never answers; each read ends only when its timeout fires.
+  function hangUntilTimeout() {
+    const timers: Array<{ ms: number; controller: AbortController }> = [];
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      const controller = new AbortController();
+      timers.push({ ms, controller });
+      return controller.signal;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        (_input: unknown, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () =>
+              reject(new DOMException("The operation timed out.", "TimeoutError"))
+            );
+          })
+      )
+    );
+    return async () => {
+      await vi.waitFor(() => expect(timers).toHaveLength(1));
+      expect(timers[0]?.ms).toBe(READ_TIMEOUT_MS);
+      timers[0]?.controller.abort();
+    };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test("the viewer lookup gives up with no login", async () => {
+    process.env.GHN_API_BASE = "https://api.example.test";
+    const fire = hangUntilTimeout();
+    const pending = getViewerLogin("token");
+    await fire();
+    await expect(pending).resolves.toBeNull();
+  });
+
+  test("the range lookup gives up with no counts", async () => {
+    process.env.GHN_API_BASE = "https://api.example.test";
+    const fire = hangUntilTimeout();
+    const pending = fetchRangeCounts("octocat", "2026-01-01", "2026-01-14", "token");
+    await fire();
+    await expect(pending).resolves.toBeNull();
   });
 });

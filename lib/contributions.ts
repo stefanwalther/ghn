@@ -1,4 +1,4 @@
-import { apiBases, tokenDisabled } from "@/lib/github";
+import { READ_TIMEOUT_MS, apiBases, tokenDisabled } from "@/lib/github";
 import { nowMs } from "@/lib/clock";
 
 const QUERY = `query($login: String!, $from: DateTime!, $to: DateTime!) {
@@ -61,6 +61,7 @@ async function fetchViewerLogin(token: string): Promise<string | null> {
         Authorization: `Bearer ${token}`,
         "X-GitHub-Api-Version": "2022-11-28",
       },
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
     });
     if (!res.ok) return null;
     const payload = (await res.json()) as { login?: unknown };
@@ -134,6 +135,7 @@ export async function fetchRangeCounts(
           "X-GitHub-Api-Version": "2022-11-28",
         },
         body: JSON.stringify({ query: QUERY, variables: { login, from, to } }),
+        signal: AbortSignal.timeout(READ_TIMEOUT_MS),
       });
       if (!res.ok) return null;
       return pickRange(await res.json());

@@ -265,6 +265,80 @@ describe("GET /api/thread", () => {
   });
 });
 
+describe("GET /api/thread speed", () => {
+  const SUBJECT = "/repos/acme/web/pulls/1";
+  const COMMENTS = "/repos/acme/web/issues/1/comments";
+  const reads = (path: string) => standIn.requests.filter((r) => r.path === path);
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  test("the subject and its comments are read at the same time", async () => {
+    standIn.setDelay(SUBJECT, 150);
+    standIn.setDelay(COMMENTS, 150);
+    const payload = await openThread("n_001");
+    expect(payload.title).toBe("Fix flaky login redirect");
+    expect(payload.comments).toHaveLength(1);
+
+    const [subject] = reads(SUBJECT);
+    const [comments] = reads(COMMENTS);
+    expect(subject && comments).toBeTruthy();
+    // Each read started before the other one answered.
+    expect(comments!.startedAt).toBeLessThan(subject!.finishedAt);
+    expect(subject!.startedAt).toBeLessThan(comments!.finishedAt);
+    // The checks need the head commit, so they follow the subject.
+    const status = standIn.requests.find((r) => r.path.endsWith(`/commits/${SHA}/status`));
+    expect(status!.startedAt).toBeGreaterThanOrEqual(subject!.finishedAt);
+  });
+
+  test("a missing subject is a fetch failure even when the comments load", async () => {
+    standIn.setScenario(SUBJECT, { status: 404 });
+    const { GET } = await import("@/app/api/thread/route");
+    const res = await GET(new Request("http://localhost/api/thread?id=n_001"));
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: "fetch_failed" });
+  });
+
+  test("a second open within a minute is served from the cache", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.now();
+    await openThread("n_001");
+    const first = standIn.requests.length;
+    expect(first).toBeGreaterThan(0);
+
+    vi.setSystemTime(start + 59_999);
+    const again = await openThread("n_001");
+    expect(again.title).toBe("Fix flaky login redirect");
+    expect(standIn.requests).toHaveLength(first);
+
+    vi.setSystemTime(start + 60_000);
+    await openThread("n_001");
+    expect(standIn.requests.length).toBeGreaterThan(first);
+  });
+
+  test("a failed preview is not cached", async () => {
+    standIn.setScenario(SUBJECT, { status: 500 });
+    const { GET } = await import("@/app/api/thread/route");
+    const failed = await GET(new Request("http://localhost/api/thread?id=n_001"));
+    expect(failed.status).toBe(502);
+
+    standIn.setScenario(SUBJECT, null);
+    const payload = await openThread("n_001");
+    expect(payload.title).toBe("Fix flaky login redirect");
+  });
+
+  test("a read that times out is a fetch failure", async () => {
+    // Every read's timeout has already fired.
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(() => AbortSignal.abort());
+    const { GET } = await import("@/app/api/thread/route");
+    const res = await GET(new Request("http://localhost/api/thread?id=n_001"));
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: "fetch_failed" });
+  });
+});
+
 describe("GET /api/thread Dependabot URL repair", () => {
   test("repairs a legacy repository URL through the subject snapshot", async () => {
     const id = "alert_legacy";
@@ -451,6 +525,45 @@ describe("GET /api/thread for releases", () => {
     expect(blocked).toEqual([]);
   });
 
+  test("the tag read is reused when the live thread names the same release", async () => {
+    await insertReleaseRow("rel_006", "https://github.com/acme/web/releases/tag/v9.9.9");
+    standIn.setSubject("/repos/acme/web/releases/tags/v9.9.9", {
+      ...RELEASE_PAYLOAD,
+      url: `${standIn.url}/repos/acme/web/releases/555`,
+    });
+    standIn.setThreads([
+      {
+        id: "rel_006",
+        unread: true,
+        reason: "subscribed",
+        updated_at: new Date(NOW - 3600 * 1000).toISOString(),
+        subject: {
+          title: "Release v9.9.9",
+          type: "Release",
+          url: `${standIn.url}/repos/acme/web/releases/555`,
+        },
+        repository: {
+          full_name: "acme/web",
+          html_url: "https://github.com/acme/web",
+          owner: { login: "acme" },
+        },
+        url: `${standIn.url}/notifications/threads/rel_006`,
+      },
+    ]);
+    standIn.setDelay("/notifications/threads/rel_006", 150);
+    standIn.setDelay("/repos/acme/web/releases/tags/v9.9.9", 150);
+    const { GET } = await import("@/app/api/thread/route");
+    const res = await GET(new Request("http://localhost/api/thread?id=rel_006"));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { release: { tagName: string } };
+    expect(body.release.tagName).toBe("v9.9.9");
+    // The thread and the tag were read together; the by-id read was skipped.
+    const thread = standIn.requests.find((r) => r.path === "/notifications/threads/rel_006");
+    const byTag = standIn.requests.find((r) => r.path === "/repos/acme/web/releases/tags/v9.9.9");
+    expect(byTag!.startedAt).toBeLessThan(thread!.finishedAt);
+    expect(standIn.requests.some((r) => r.path === "/repos/acme/web/releases/555")).toBe(false);
+  });
+
   test("a release without any address is unavailable", async () => {
     await insertReleaseRow("rel_003", "https://github.com/acme/web/releases");
     const { GET } = await import("@/app/api/thread/route");
@@ -633,6 +746,21 @@ describe("POST /api/thread/sync", () => {
       .from(notifications)
       .where(eq(notifications.id, "n_001"));
     expect(rows[0]?.isDone).toBe(1);
+  });
+
+  test("a sync drops the cached preview so the next open reads GitHub", async () => {
+    await openThread("n_001");
+    const subjectReads = () =>
+      standIn.requests.filter((r) => r.path === "/repos/acme/web/pulls/1").length;
+    expect(subjectReads()).toBe(1);
+    await openThread("n_001");
+    expect(subjectReads()).toBe(1);
+
+    // The stand-in has no such thread, so the sync reports it gone; the
+    // cached preview goes with it.
+    await syncThread({ id: "n_001" });
+    await openThread("n_001");
+    expect(subjectReads()).toBe(2);
   });
 
   test("a thread that is still there updates the notification", async () => {

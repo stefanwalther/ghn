@@ -30,6 +30,7 @@ import { replaceInboxUrl } from "@/lib/url-sync";
 import { copyText } from "@/lib/clipboard";
 import {
   describeBulkResult,
+  describeRepoActionResult,
   describeRepoDoneResult,
   queuedBannerText,
   BULK_CONFIRM_THRESHOLD,
@@ -269,6 +270,25 @@ function InboxView() {
   // sidebar counts come from the shared cache, which applies the same
   // optimistic math.
   const viewKey = JSON.stringify(notifKey);
+  // Bumped when intents are released after their confirming refetch, so
+  // the list re-renders without them.
+  const [, setIntentRelease] = React.useState(0);
+  /**
+   * Stops folding triage intents over the snapshot once the inbox has been
+   * refetched after the commit. Releasing them as soon as the request
+   * returns would let the snapshot taken before the commit show the triaged
+   * rows again until that refetch lands. The caller is not held: the bulk
+   * bar and the keyboard are free as soon as the request returns.
+   */
+  const releaseIntentsAfterRefetch = (done: PendingIntent[]) => {
+    void client
+      .refetchQueries({ queryKey: notifKey, exact: true }, { cancelRefetch: false })
+      .catch(() => null)
+      .finally(() => {
+        pendingRef.current = pendingRef.current.filter((i) => !done.includes(i));
+        setIntentRelease((n) => n + 1);
+      });
+  };
   const [viewSnapshot, setViewSnapshot] = React.useState<{
     key: string;
     base: InboxItem[];
@@ -514,23 +534,19 @@ function InboxView() {
     setSelected(new Set());
     try {
       const body = await bulkMutation.mutateAsync({ action, ids: targets });
-      // A partial remote failure queues write-backs server-side; the rows
-      // stay hidden locally while the retry runs automatically. Say so
-      // explicitly: without this, triage looks like a silent no-op.
-      const queued = typeof body?.queued === "number" ? body.queued : 0;
-      const updated = typeof body?.updated === "number" ? body.updated : targets.length;
-      const remote = typeof body?.remote === "string" ? body.remote : null;
-      const queuedNotice = describeBulkResult(action, {
-        updated,
-        queued,
-        error: typeof body?.error === "string" ? body.error : null,
-        remote,
+      // The server committed locally and pushes to GitHub in the
+      // background. Routine triage stays quiet; a large batch is
+      // summarized, and a push that fails later shows the queued banner.
+      const notice = describeBulkResult(action, {
+        updated: typeof body?.updated === "number" ? body.updated : targets.length,
+        queued: typeof body?.queued === "number" ? body.queued : 0,
+        remote: typeof body?.remote === "string" ? body.remote : null,
       });
-      if (queuedNotice) say(queuedNotice, remote === "background" ? "info" : "error");
+      if (notice) say(notice, "info");
     } catch {
       say("Action failed. Restored previous state.");
     } finally {
-      pendingRef.current = pendingRef.current.filter((i) => i !== intent);
+      releaseIntentsAfterRefetch([intent]);
     }
   }
 
@@ -574,30 +590,37 @@ function InboxView() {
    * Bulk fan-out for the sidebar multi-selection: one existing
    * per-repository mutation per id, in parallel.
    */
+  /**
+   * Applies one patch to several repositories at the same time. Each
+   * failure rolls back only its own repository; the inbox and the
+   * repository list are refreshed once when every update has settled.
+   */
+  async function updateReposTogether(
+    ids: string[],
+    patch: { snoozedUntil?: number | null; rhythm?: string }
+  ): Promise<{ succeeded: string[]; failed: string[] }> {
+    const results = await Promise.allSettled(
+      ids.map((id) => updateRepo.mutateAsync({ id, patch, deferRefresh: true }))
+    );
+    const succeeded = ids.filter((_, i) => results[i]?.status === "fulfilled");
+    const failed = ids.filter((_, i) => results[i]?.status === "rejected");
+    void client.invalidateQueries({ queryKey: queryKeys.repositories() });
+    // Confirm the settled state from the server. A failed refresh leaves
+    // the settled optimistic values in place and surfaces through the
+    // shared refresh-failed notice.
+    if (succeeded.length > 0) await notifQuery.refetch().catch(() => null);
+    return { succeeded, failed };
+  }
+
   async function bulkSnooze(ids: string[], snoozedUntil: number | null) {
     const fresh = ids.filter((id) => !pendingRepos.has(id));
     if (fresh.length === 0) return;
     const verb = snoozedUntil === null ? "unsnoozed" : "snoozed";
     setNotice(null);
     setPendingRepos((prev) => new Set([...prev, ...fresh]));
-    // Sequential on purpose, like the done/read fan-out: each mutation
-    // snapshots settled predecessors only.
-    const succeeded: string[] = [];
-    const failed: string[] = [];
-    for (const id of fresh) {
-      try {
-        await updateRepo.mutateAsync({ id, patch: { snoozedUntil } });
-        succeeded.push(id);
-      } catch {
-        failed.push(id);
-      }
-    }
+    const { succeeded, failed } = await updateReposTogether(fresh, { snoozedUntil });
     try {
       if (succeeded.length > 0) {
-        // Confirm the settled state from the server. A failed refresh
-        // leaves the settled optimistic values in place and surfaces
-        // through the shared refresh-failed notice.
-        await notifQuery.refetch().catch(() => null);
         const okNotice =
           succeeded.length === 1
             ? `Repository ${verb}.`
@@ -627,24 +650,9 @@ function InboxView() {
     if (fresh.length === 0) return;
     setNotice(null);
     setPendingRepos((prev) => new Set([...prev, ...fresh]));
-    // Sequential on purpose, like the done/read fan-out: each mutation
-    // snapshots settled predecessors only.
-    const succeeded: string[] = [];
-    const failed: string[] = [];
-    for (const id of fresh) {
-      try {
-        await updateRepo.mutateAsync({ id, patch: { rhythm } });
-        succeeded.push(id);
-      } catch {
-        failed.push(id);
-      }
-    }
+    const { succeeded, failed } = await updateReposTogether(fresh, { rhythm });
     try {
       if (succeeded.length > 0) {
-        // Confirm the settled state from the server. A failed refresh
-        // leaves the settled optimistic values in place and surfaces
-        // through the shared refresh-failed notice.
-        await notifQuery.refetch().catch(() => null);
         const okNotice =
           succeeded.length === 1
             ? "Digest rhythm updated."
@@ -810,166 +818,45 @@ function InboxView() {
       for (const t of targets) next.delete(t.id);
       return next;
     });
-    // Every mutation settles before busy state drains, so a failure cannot
-    // release a still-pending sibling early. Only failed repos roll back;
-    // successes stand and are reported alongside the failures.
-    // Mutations run sequentially on purpose: each one snapshots the settled
-    // outcome of its predecessors, so a rollback can only ever restore
-    // settled state and never clobber a still-pending sibling, no matter
-    // when confirming refetches land.
-    const succeeded: string[] = [];
-    const failed: string[] = [];
-    const bodies: BulkMutationBody[] = [];
-    for (const id of ids) {
-      try {
-        bodies.push(
-          await markRepoDoneMutation.mutateAsync({
-            repositoryId: id,
-            scope,
-            confirmed: opts?.confirmed,
-          })
-        );
-        succeeded.push(id);
-      } catch {
-        failed.push(id);
-      }
-    }
-    const updated = bodies.reduce(
-      (n, b) => n + (typeof b?.updated === "number" ? b.updated : 0),
-      0
-    );
-    const queued = bodies.reduce(
-      (n, b) => n + (typeof b?.queued === "number" ? b.queued : 0),
-      0
-    );
-    const remote = bodies.some((b) => b?.remote === "background")
-      ? "background"
-      : typeof bodies[0]?.remote === "string"
-        ? (bodies[0]?.remote as string)
-        : null;
-    // First error from non-partial bodies only: partial reasons get their
-    // own per-repo line, so the generic notices must not repeat the first
-    // partial error.
-    const error =
-      succeeded
-        .map((_, i) => bodies[i])
-        .filter((b) => b?.remote !== "partial")
-        .map((b) => (typeof b?.error === "string" ? b.error : null)).find(Boolean) ?? null;
-    // Partial remote results arrive with HTTP 200, so they never land in
-    // `failed`. Track them separately or a background sibling would hide
-    // their queued counts and reasons.
-    // Responses stay paired with their repository through the succeeded
-    // list, since failed requests contribute no body and plain indexes
-    // would drift after a failure.
-    const partialPairs = succeeded
-      .map((id, i) => ({ id, body: bodies[i] }))
-      .filter((p) => p.body?.remote === "partial");
-    const partialUpdated = partialPairs.reduce(
-      (n, p) => n + (typeof p.body?.updated === "number" ? p.body.updated : 0),
-      0
-    );
-    const partialQueued = partialPairs.reduce(
-      (n, p) => n + (typeof p.body?.queued === "number" ? p.body.queued : 0),
-      0
-    );
-    const partialErrors = [
-      ...new Set(
-        partialPairs.flatMap((p) =>
-          typeof p.body?.error === "string" ? [p.body.error] : []
-        )
-      ),
-    ];
-    const partialNames = partialPairs
-      .map((p) => repoFacets.find((r) => r.id === p.id)?.fullName ?? p.id)
-      .join(", ");
-    const failedNames = failed
-      .map((id) => repoFacets.find((r) => r.id === id)?.fullName ?? id)
-      .join(", ");
-    // Background counts stay scoped to background results so a mixed set
-    // never reports partial rows as background-synced.
-    const bgIds = new Set(
-      succeeded.filter((_, i) => bodies[i]?.remote === "background")
-    );
-    const bgVisibleCount = targets.filter((t) => bgIds.has(t.repositoryId)).length;
-    const bgUpdated = bodies.reduce(
-      (n, b) => n + (b?.remote === "background" && typeof b?.updated === "number" ? b.updated : 0),
-      0
-    );
-    // Hidden counts describe only repos that fully settled: failed repos
-    // keep their quiet items, and a partial repo still has queued quiet
-    // items, so neither may appear as marked done here. Partial state is
-    // reported on the per-repo line instead.
-    const partialIds = new Set(partialPairs.map((p) => p.id));
-    const hiddenPending =
-      scopeMatchesLive && !deferOptimistic
-        ? collapsed
-            .filter(
-              (g) => succeeded.includes(g.repositoryId) && !partialIds.has(g.repositoryId)
-            )
-            .reduce((n, g) => n + g.pendingCount, 0)
-        : 0;
-    const hiddenRepoName =
-      succeeded.length === 1
-        ? (repoFacets.find((r) => r.id === succeeded[0])?.fullName ??
-          collapsed.find((g) => g.repositoryId === succeeded[0])?.repositoryName ??
-          succeeded[0])
-        : `${succeeded.length} repositories`;
+    // One request covers every repository and commits in one transaction,
+    // so the batch succeeds or fails as a whole.
+    let body: BulkMutationBody | null = null;
     try {
-      if (failed.length === ids.length) {
+      body = await markRepoDoneMutation.mutateAsync({
+        repositoryIds: ids,
+        scope,
+        confirmed: opts?.confirmed,
+      });
+    } catch {
+      body = null;
+    }
+    const succeeded = body ? ids : [];
+    const failed = body ? [] : ids;
+    try {
+      if (!body) {
         say("Mark all as done failed. Restored previous state.");
       } else {
-        const parts: string[] = [];
-        if (updated === 0 && queued === 0) {
-          parts.push(`No pending items for ${repoName}.`);
-        } else if (remote === "background") {
-          // Updated counts visible plus quiet; only the visible rows just left
-          // the screen, so spell out the split or the total looks wrong.
-          const quietDone = deferOptimistic ? 0 : Math.max(0, bgUpdated - bgVisibleCount);
-          parts.push(
-            quietDone > 0
-              ? `${bgUpdated} marked done (${bgVisibleCount} visible + ${quietDone} quiet), syncing to GitHub in background.`
-              : `${bgUpdated} marked done, syncing to GitHub in background.`
-          );
-          if (partialQueued > 0) {
-            parts.push(
-              `Partially applied for ${partialNames}: ${partialUpdated} marked done, ${partialQueued} queued for retry (${partialErrors.join("; ") || "unknown reason"}).`
-            );
-          }
+        const updated = typeof body.updated === "number" ? body.updated : 0;
+        if (updated === 0) {
+          say(`No pending items for ${repoName}.`, "info");
         } else {
-          // The hidden-item notice keeps its scope: partial counts and
-          // errors belong to the per-repo partial line below, not to the
-          // hidden summary.
-          const hiddenNotice =
-            hiddenPending > 0
-              ? describeRepoDoneResult(hiddenRepoName, {
-                  updated: updated - partialUpdated,
-                  queued: queued - partialQueued,
-                  error,
-                  hiddenPending,
-                })
-              : null;
-          // Partial results carry their own per-repo line (names plus every
-          // distinct error); keep them out of the generic notice so a batch
-          // without background results neither drops them nor truncates the
-          // reasons to the first error.
-          const restNotice = describeBulkResult("done", {
-            updated: updated - partialUpdated,
-            queued: queued - partialQueued,
-            error,
-            remote,
+          // A narrower saved scope or a deferred change leaves the quiet
+          // groups to the confirming refetch, so they are not counted here.
+          const hiddenPending =
+            scopeMatchesLive && !deferOptimistic
+              ? collapsed
+                  .filter((g) => ids.includes(g.repositoryId))
+                  .reduce((n, g) => n + g.pendingCount, 0)
+              : 0;
+          const notice = describeRepoDoneResult(repoName, {
+            updated,
+            // A deferred change hid no rows yet, so it has no visible and
+            // quiet split to report.
+            visible: deferOptimistic ? updated : targets.length,
+            hiddenPending,
           });
-          if (hiddenNotice) parts.push(hiddenNotice);
-          else if (restNotice) parts.push(restNotice);
-          if (partialQueued > 0) {
-            parts.push(
-              `Partially applied for ${partialNames}: ${partialUpdated} marked done, ${partialQueued} queued for retry (${partialErrors.join("; ") || "unknown reason"}).`
-            );
-          }
+          if (notice) say(notice, "info");
         }
-        if (failed.length > 0) {
-          parts.push(`Done failed for ${failedNames}; those repos were restored.`);
-        }
-        if (parts.length > 0) say(parts.join(" "), failed.length > 0 || partialQueued > 0 ? "error" : "info");
       }
       // The sidebar hides zero-item repos unless they are active
       // filters. When every active repo was just emptied, clear to all so
@@ -977,9 +864,8 @@ function InboxView() {
       // the next click; when only some were emptied, drop those from the
       // filter. Only the unread-only view hides the repo: the both-states
       // view keeps its done rows, and the done-only view disables this
-      // action. Runs on both the background and the foreground path.
-      // Navigation follows only succeeded repos, and never a filter the
-      // user changed while the batch ran. Every filter field counts.
+      // action. Navigation follows only a batch that succeeded, and never
+      // a filter the user changed while it ran. Every filter field counts.
       const liveFilters = filtersRef.current;
       const filtersUnchanged = filtersEqual(liveFilters, startFilters);
       if (isUnreadOnly(liveFilters) && filtersUnchanged && scopeMatchesLive && !deferOptimistic) {
@@ -1030,7 +916,7 @@ function InboxView() {
         for (const id of ids) next.delete(id);
         return next;
       });
-      pendingRef.current = pendingRef.current.filter((i) => !intents.includes(i));
+      releaseIntentsAfterRefetch(intents);
     }
   }
 
@@ -1083,131 +969,28 @@ function InboxView() {
       viewKey,
     }));
     pendingRef.current = [...pendingRef.current, ...intents];
-    // Every mutation settles before busy state drains; only failed repos
-    // roll back while successes stand.
-    // Mutations run sequentially on purpose: each one snapshots the settled
-    // outcome of its predecessors, so a rollback can only ever restore
-    // settled state and never clobber a still-pending sibling.
-    const scope = {
-      states: filters.states,
-      types: filters.types,
-      ages: filters.ages,
-    };
-    const succeeded: string[] = [];
-    const failed: string[] = [];
-    const bodies: BulkMutationBody[] = [];
-    for (const id of ids) {
-      try {
-        bodies.push(await markRepoReadMutation.mutateAsync({ repositoryId: id, scope }));
-        succeeded.push(id);
-      } catch {
-        failed.push(id);
-      }
-    }
-    const updated = bodies.reduce(
-      (n, b) => n + (typeof b?.updated === "number" ? b.updated : 0),
-      0
-    );
-    const queued = bodies.reduce(
-      (n, b) => n + (typeof b?.queued === "number" ? b.queued : 0),
-      0
-    );
-    const remote = bodies.some((b) => b?.remote === "background")
-      ? "background"
-      : typeof bodies[0]?.remote === "string"
-        ? (bodies[0]?.remote as string)
-        : null;
-    // First error from non-partial bodies only: partial reasons get their
-    // own per-repo line, so the generic notices must not repeat the first
-    // partial error.
-    const error =
-      succeeded
-        .map((_, i) => bodies[i])
-        .filter((b) => b?.remote !== "partial")
-        .map((b) => (typeof b?.error === "string" ? b.error : null)).find(Boolean) ?? null;
-    // Partial remote results arrive with HTTP 200, so they never land in
-    // `failed`. Track them separately or a background sibling would hide
-    // their queued counts and reasons.
-    // Responses stay paired with their repository through the succeeded
-    // list, since failed requests contribute no body and plain indexes
-    // would drift after a failure.
-    const partialPairs = succeeded
-      .map((id, i) => ({ id, body: bodies[i] }))
-      .filter((p) => p.body?.remote === "partial");
-    const partialUpdated = partialPairs.reduce(
-      (n, p) => n + (typeof p.body?.updated === "number" ? p.body.updated : 0),
-      0
-    );
-    const partialQueued = partialPairs.reduce(
-      (n, p) => n + (typeof p.body?.queued === "number" ? p.body.queued : 0),
-      0
-    );
-    const partialErrors = [
-      ...new Set(
-        partialPairs.flatMap((p) =>
-          typeof p.body?.error === "string" ? [p.body.error] : []
-        )
-      ),
-    ];
-    const partialNames = partialPairs
-      .map((p) => repoFacets.find((r) => r.id === p.id)?.fullName ?? p.id)
-      .join(", ");
-    const failedNames = failed
-      .map((id) => repoFacets.find((r) => r.id === id)?.fullName ?? id)
-      .join(", ");
-    // Background counts stay scoped to background results so a mixed set
-    // never reports partial rows as background-synced.
-    const bgIds = new Set(
-      succeeded.filter((_, i) => bodies[i]?.remote === "background")
-    );
-    const bgVisibleCount = targets.filter(
-      (t) => t.isRead === 0 && bgIds.has(t.repositoryId)
-    ).length;
-    const bgUpdated = bodies.reduce(
-      (n, b) => n + (b?.remote === "background" && typeof b?.updated === "number" ? b.updated : 0),
-      0
-    );
+    // One request covers every repository and commits in one transaction,
+    // so the batch succeeds or fails as a whole.
+    let body: BulkMutationBody | null = null;
     try {
-      if (failed.length === ids.length) {
+      body = await markRepoReadMutation.mutateAsync({ repositoryIds: ids });
+    } catch {
+      body = null;
+    }
+    try {
+      if (!body) {
         say("Mark all as read failed. Restored previous state.");
       } else {
-        const parts: string[] = [];
-        if (updated === 0 && queued === 0) {
-          parts.push(`All items for ${repoName} are already read.`);
-        } else if (remote === "background") {
-          const quiet = Math.max(0, bgUpdated - bgVisibleCount);
-          parts.push(
-            quiet > 0
-              ? `${bgUpdated} marked read (${bgVisibleCount} visible + ${quiet} quiet), syncing to GitHub in background.`
-              : `${bgUpdated} marked read, syncing to GitHub in background.`
-          );
-          if (partialQueued > 0) {
-            parts.push(
-              `Partially applied for ${partialNames}: ${partialUpdated} marked read, ${partialQueued} queued for retry (${partialErrors.join("; ") || "unknown reason"}).`
-            );
-          }
+        const updated = typeof body.updated === "number" ? body.updated : 0;
+        if (updated === 0) {
+          say(`All items for ${repoName} are already read.`, "info");
         } else {
-          // Partial results carry their own per-repo line (names plus every
-          // distinct error); keep them out of the generic notice so a batch
-          // without background results neither drops them nor truncates the
-          // reasons to the first error.
-          const restNotice = describeBulkResult("read", {
-            updated: updated - partialUpdated,
-            queued: queued - partialQueued,
-            error,
-            remote,
+          const notice = describeRepoActionResult("read", {
+            updated,
+            visible: targets.filter((t) => t.isRead === 0).length,
           });
-          if (restNotice) parts.push(restNotice);
-          if (partialQueued > 0) {
-            parts.push(
-              `Partially applied for ${partialNames}: ${partialUpdated} marked read, ${partialQueued} queued for retry (${partialErrors.join("; ") || "unknown reason"}).`
-            );
-          }
+          if (notice) say(notice, "info");
         }
-        if (failed.length > 0) {
-          parts.push(`Read failed for ${failedNames}; those repos were restored.`);
-        }
-        if (parts.length > 0) say(parts.join(" "), failed.length > 0 || partialQueued > 0 ? "error" : "info");
       }
     } finally {
       setPendingRepos((prev) => {
@@ -1215,7 +998,7 @@ function InboxView() {
         for (const id of ids) next.delete(id);
         return next;
       });
-      pendingRef.current = pendingRef.current.filter((i) => !intents.includes(i));
+      releaseIntentsAfterRefetch(intents);
     }
   }
 
@@ -1897,6 +1680,8 @@ function InboxView() {
           hasPrev={drawerIdx > 0}
           hasNext={drawerIdx >= 0 && drawerIdx < items.length - 1}
           positionLabel={drawerPositionLabel}
+          prevId={drawerIdx > 0 ? items[drawerIdx - 1]?.id : undefined}
+          nextId={drawerIdx >= 0 ? items[drawerIdx + 1]?.id : undefined}
         />
       ) : null}
     </div>

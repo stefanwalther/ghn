@@ -28,10 +28,25 @@ const DEAD_BASE = "http://127.0.0.1:1";
 let standIn: StandIn;
 let restoreEnv: (() => void) | null = null;
 
-async function connection(): Promise<{ status: number; body: Record<string, unknown> }> {
+async function connection(query = ""): Promise<{ status: number; body: Record<string, unknown> }> {
   const { GET } = await import("@/app/api/connection/route");
-  const res = await GET();
+  const res = await GET(new Request(`http://localhost/api/connection${query}`));
   return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+}
+
+async function sync(): Promise<Record<string, unknown>> {
+  const { POST } = await import("@/app/api/sync/route");
+  const res = await POST(
+    new Request("http://localhost/api/sync", {
+      method: "POST",
+      body: JSON.stringify({ full: true }),
+    })
+  );
+  return (await res.json()) as Record<string, unknown>;
+}
+
+function userChecks(): number {
+  return standIn.requests.filter((r) => r.path === "/user").length;
 }
 
 async function contributions(query = ""): Promise<{
@@ -134,6 +149,56 @@ describe("GET /api/connection", () => {
     });
     const { body } = await connection();
     expect(body).toMatchObject({ connected: false, reason: "network" });
+  });
+});
+
+describe("the cached connection check", () => {
+  test("a second check within a minute does not ask GitHub again", async () => {
+    await connection();
+    const { body } = await connection();
+    expect(body).toMatchObject({ connected: true, viewerLogin: "test-user" });
+    expect(userChecks()).toBe(1);
+  });
+
+  test("?fresh=1 asks GitHub again", async () => {
+    await connection();
+    standIn.setScenario("/user", { status: 401 });
+    const { body } = await connection("?fresh=1");
+    expect(body).toMatchObject({ connected: false, reason: "auth" });
+    expect(userChecks()).toBe(2);
+  });
+
+  test("a rejected credential is never served from the cache", async () => {
+    standIn.setScenario("/user", { status: 401 });
+    await connection();
+    standIn.setScenario("/user", null);
+    const { body } = await connection();
+    expect(body).toMatchObject({ connected: true });
+    expect(userChecks()).toBe(2);
+  });
+
+  test("a sync checks again and refreshes the cached answer", async () => {
+    await connection();
+    standIn.setScenario("/user", { status: 401 });
+    const result = await sync();
+    expect(result).toMatchObject({ fresh: false, reason: "auth" });
+    expect(userChecks()).toBe(2);
+
+    // The rejection replaced the cached success, so the next check asks.
+    standIn.setScenario("/user", null);
+    const { body } = await connection();
+    expect(body).toMatchObject({ connected: true });
+    expect(userChecks()).toBe(3);
+  });
+
+  test("a sync rejected while listing drops the cached check", async () => {
+    await connection();
+    standIn.setScenario("/notifications", { status: 401 });
+    const result = await sync();
+    expect(result).toMatchObject({ fresh: false, reason: "auth" });
+
+    await connection();
+    expect(userChecks()).toBe(3);
   });
 });
 
@@ -257,12 +322,9 @@ describe("GET /api/rate-limits", () => {
 
   test("every bucket is probed exactly once", async () => {
     await rateLimits();
-    const paths = standIn.requests.map((r) => `${r.method} ${r.path}`);
-    expect(paths).toEqual([
-      "GET /user",
-      "POST /graphql",
-      "GET /search/repositories",
-    ]);
+    // The probes run at the same time, so they may arrive in any order.
+    const paths = standIn.requests.map((r) => `${r.method} ${r.path}`).sort();
+    expect(paths).toEqual(["GET /search/repositories", "GET /user", "POST /graphql"]);
   });
 
   test("an exhausted bucket is reported as rate limited", async () => {

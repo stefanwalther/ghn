@@ -2,6 +2,7 @@ import {
   expect,
   inboxNotificationIds,
   inboxRows,
+  standInRequests,
   test,
 } from "./fixtures";
 import { APP_URL, E2E_NOW } from "../../playwright.config";
@@ -67,7 +68,7 @@ test.describe("inbox load", () => {
     await expect(page.getByRole("heading", { name: "Notifications", level: 1 })).toBeVisible();
     await expect(page.getByText("30 items", { exact: true })).toBeVisible();
     await expect(inboxRows(page)).toHaveCount(30);
-    expect(await inboxNotificationIds(page)).toEqual(VISIBLE_IDS);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(VISIBLE_IDS);
 
     // The first row is the most recent item, and it carries the badges the
     // dataset gives it: a pull request, merged, in an immediate repository.
@@ -247,7 +248,7 @@ test.describe("inbox load", () => {
     // threads the database was seeded with, and the seeded repositories keep
     // their rhythm, so the inbox still shows the same rows afterwards.
     await expect(inboxRows(page)).toHaveCount(30);
-    expect(await inboxNotificationIds(page)).toEqual(VISIBLE_IDS);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(VISIBLE_IDS);
   });
 });
 
@@ -263,7 +264,7 @@ test.describe("inbox filter", () => {
       await expect(page.getByRole("button", { name: `Age: ${age.label}` })).toBeVisible();
       await expect(page.getByRole("dialog", { name: "Age filters" })).toHaveCount(0);
       await expect(inboxRows(page)).toHaveCount(age.ids.length);
-      expect(await inboxNotificationIds(page)).toEqual(age.ids);
+      await expect.poll(() => inboxNotificationIds(page)).toEqual(age.ids);
     }
 
     await page.getByRole("button", { name: /^Age:/ }).click();
@@ -271,7 +272,7 @@ test.describe("inbox filter", () => {
     await expect(page).not.toHaveURL(/age=/);
     await expect(page.getByRole("button", { name: "Age: All time" })).toBeVisible();
     await expect(inboxRows(page)).toHaveCount(30);
-    expect(await inboxNotificationIds(page)).toEqual(VISIBLE_IDS);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(VISIBLE_IDS);
   });
 
   test("picking a new age replaces the previous age and closes the dropdown", async ({ page }) => {
@@ -301,7 +302,7 @@ test.describe("inbox filter", () => {
 
       await expect(page).toHaveURL(new RegExp(`\\?type=${type.value}`));
       await expect(inboxRows(page)).toHaveCount(type.ids.length);
-      expect(await inboxNotificationIds(page)).toEqual(type.ids);
+      await expect.poll(() => inboxNotificationIds(page)).toEqual(type.ids);
     }
 
     // Two types combine: click one, tick the other's checkbox.
@@ -339,7 +340,7 @@ test.describe("inbox filter", () => {
 
       await expect(page).toHaveURL(new RegExp(`\\?repo=${repo.id}`));
       await expect(inboxRows(page)).toHaveCount(repo.ids.length);
-      expect(await inboxNotificationIds(page)).toEqual(repo.ids);
+      await expect.poll(() => inboxNotificationIds(page)).toEqual(repo.ids);
     }
 
     // Two repos combine: twenty rows instead of ten.
@@ -517,14 +518,21 @@ test.describe("inbox triage", () => {
     );
     await page.getByRole("button", { name: "Mark as read", exact: true }).click();
 
-    // The application only marks the item as read when the stand-in accepted
-    // the write. A rejected write comes back as a partial update with a
-    // queued writeback, and the read marker would not move.
+    // The read commits locally at once; the write reaches the stand-in in
+    // the background.
     const response = await bulkResponse;
     expect(response.status()).toBe(200);
-    expect(await response.json()).toEqual({ updated: 1, action: "read" });
+    expect(await response.json()).toEqual({
+      updated: 1,
+      action: "read",
+      remote: "background",
+      queued: 1,
+    });
 
     await expect(row.getByText("read", { exact: true })).toHaveCount(1);
     await expect(row.getByText("unread", { exact: true })).toHaveCount(0);
+    await expect
+      .poll(async () => (await standInRequests()).filter((r) => r.method === "PATCH"))
+      .toEqual([{ method: "PATCH", path: "/notifications/threads/n_002" }]);
   });
 });

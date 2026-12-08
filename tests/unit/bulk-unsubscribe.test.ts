@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import * as schema from "@/db/schema";
 import { db } from "../support/db-client.node";
 import { enqueueWriteback } from "@/lib/queue";
+import { backgroundDrainsSettled } from "@/lib/background-drain";
 
 process.env.GH_TOKEN = "test-token";
 
@@ -99,7 +100,8 @@ describe("bulk local-first write-back", () => {
     });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await backgroundDrainsSettled();
     stopApi?.();
   });
 
@@ -114,15 +116,20 @@ describe("bulk local-first write-back", () => {
     expect(await res.json()).toMatchObject({
       updated: 1,
       action: "done",
-      remote: "partial",
+      remote: "background",
       queued: 1,
     });
+    await backgroundDrainsSettled();
     const rows = await db
       .select()
       .from(schema.notifications)
       .where(eq(schema.notifications.id, "9001"));
     expect(rows[0]?.isDone).toBe(1);
-    expect(await db.select().from(schema.writebackQueue)).toHaveLength(1);
+    // The refused push stays queued with its failure for the next retry.
+    const queued = await db.select().from(schema.writebackQueue);
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.attempts).toBeGreaterThan(0);
+    expect(queued[0]?.lastError).toBeTruthy();
   });
 
   test("read stays marked locally when the remote call fails", async () => {
@@ -136,9 +143,11 @@ describe("bulk local-first write-back", () => {
     expect(await res.json()).toMatchObject({
       updated: 1,
       action: "read",
-      remote: "partial",
+      remote: "background",
       queued: 1,
     });
+    await backgroundDrainsSettled();
+    expect(await db.select().from(schema.writebackQueue)).toHaveLength(1);
     const rows = await db
       .select()
       .from(schema.notifications)
@@ -170,7 +179,8 @@ describe("bulk unsubscribe with shared repository and subject", () => {
     await seedSameSubjectPair();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await backgroundDrainsSettled();
     stopApi?.();
   });
 
@@ -182,8 +192,15 @@ describe("bulk unsubscribe with shared repository and subject", () => {
       })
     );
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ updated: 2, action: "unsubscribe" });
+    expect(await res.json()).toEqual({
+      updated: 2,
+      action: "unsubscribe",
+      remote: "background",
+      queued: 2,
+    });
+    await backgroundDrainsSettled();
     expect([...ignoredThreads].sort()).toEqual(["1001", "1002"]);
+    expect(await db.select().from(schema.writebackQueue)).toHaveLength(0);
 
     const muted = await db.select().from(schema.mutedSubjects);
     expect(muted).toHaveLength(1);

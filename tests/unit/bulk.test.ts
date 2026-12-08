@@ -1,5 +1,9 @@
 import { describe, expect, test } from "vitest";
-import { validateBulkInput, validateBulkRepoInput } from "@/lib/bulk";
+import {
+  validateBulkInput,
+  validateBulkRepoInput,
+  validateBulkReposInput,
+} from "@/lib/bulk";
 import {
   hasRepoBulkAgeScope,
   matchesRepoDoneScope,
@@ -213,5 +217,69 @@ describe("repo bulk scope matching", () => {
     expect(hasRepoBulkAgeScope({ states: ["unread"], types: [], ages: ["all"] })).toBe(false);
     expect(hasRepoBulkAgeScope({ states: ["unread"], types: [], ages: ["24h"] })).toBe(true);
     expect(hasRepoBulkAgeScope({ states: ["unread"], types: [], ages: ["all", "7d"] })).toBe(true);
+  });
+});
+
+describe("multi-repository validation", () => {
+  test("dedupes the repositories and keeps their order", () => {
+    expect(validateBulkReposInput(["acme--web", "acme--api", "acme--web"], "done")).toEqual({
+      ok: true,
+      repositoryIds: ["acme--web", "acme--api"],
+      action: "done",
+    });
+    expect(validateBulkReposInput(["acme--web"], "read")).toEqual({
+      ok: true,
+      repositoryIds: ["acme--web"],
+      action: "read",
+    });
+  });
+
+  test("drops empty and non-string entries", () => {
+    expect(validateBulkReposInput(["", "acme--web", 7, null], "done")).toEqual({
+      ok: true,
+      repositoryIds: ["acme--web"],
+      action: "done",
+    });
+  });
+
+  test("refuses an empty list, a non-list and actions other than done and read", () => {
+    expect(validateBulkReposInput([], "done")).toEqual({ ok: false, status: 400 });
+    expect(validateBulkReposInput(["", 3], "done")).toEqual({ ok: false, status: 400 });
+    expect(validateBulkReposInput("acme--web", "done")).toEqual({ ok: false, status: 400 });
+    expect(validateBulkReposInput(["acme--web"], "unsubscribe")).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkReposInput(["acme--web"], "unread")).toEqual({ ok: false, status: 400 });
+  });
+
+  test("carries the same state, type and age scope as a single repository", () => {
+    expect(
+      validateBulkReposInput(["acme--web", "acme--api"], "done", {
+        states: ["unread"],
+        types: ["all", "pull_request"],
+        ages: ["7d"],
+      })
+    ).toEqual({
+      ok: true,
+      repositoryIds: ["acme--web", "acme--api"],
+      action: "done",
+      states: ["unread"],
+      types: ["pull_request"],
+      ages: ["7d"],
+    });
+    expect(validateBulkReposInput(["acme--web"], "read", { ages: ["all"] })).toEqual({
+      ok: true,
+      repositoryIds: ["acme--web"],
+      action: "read",
+    });
+    expect(validateBulkReposInput(["acme--web"], "done", { states: ["open"] })).toEqual({
+      ok: false,
+      status: 400,
+    });
+    expect(validateBulkReposInput(["acme--web"], "done", { types: "pull_request" })).toEqual({
+      ok: false,
+      status: 400,
+    });
   });
 });

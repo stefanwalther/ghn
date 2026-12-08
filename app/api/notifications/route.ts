@@ -7,7 +7,7 @@ import { isClosedItem, isMergedItem, matchAnyAge, matchesAnyTypeFilter, TYPE_FIL
 import { parseInboxFilters } from "@/lib/view-state";
 import { parsePaletteLimit } from "@/lib/view-state";
 import { readSyncStatus } from "@/lib/sync";
-import { queueDepth as writebackDepth } from "@/lib/queue";
+import { failedWritebackDepth } from "@/lib/queue";
 
 export const dynamic = "force-dynamic";
 
@@ -28,7 +28,9 @@ export async function GET(request: Request) {
   const repos = await db.select().from(repositories);
   const reposById = new Map(repos.map((r) => [r.id, r]));
   const { lastSyncAt, stale } = await readSyncStatus(db, now);
-  const pendingPushes = await writebackDepth(db);
+  // Only pushes that already failed are waiting on GitHub. Rows queued by a
+  // triage action a moment ago are still being delivered in the background.
+  const pendingPushes = await failedWritebackDepth(db);
 
   const rows = await db.select().from(notifications);
   const repoName = (id: string) => reposById.get(id)?.fullName ?? id;

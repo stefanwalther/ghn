@@ -203,6 +203,60 @@ describe("contributions heatmap overlay", () => {
     ).toBe(true);
   });
 
+  test("focus and a visible tab within two seconds refresh once", async () => {
+    const start = new Date(2026, 2, 10, 9, 0, 0).getTime();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    try {
+      mockFetch([]);
+      render(<ContributionsChip />);
+      expect(await screen.findByText("84 today")).toBeTruthy();
+
+      const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+      const todayFetches = () =>
+        fetchMock.mock.calls.filter(([url]) => String(url).includes("?date=")).length;
+      const before = todayFetches();
+
+      // Returning to the tab fires both events back to back.
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      fireEvent(window, new Event("focus"));
+      expect(todayFetches()).toBe(before + 1);
+
+      vi.setSystemTime(start + 1_999);
+      fireEvent(window, new Event("focus"));
+      expect(todayFetches()).toBe(before + 1);
+
+      vi.setSystemTime(start + 2_000);
+      fireEvent(window, new Event("focus"));
+      expect(todayFetches()).toBe(before + 2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a focus right after midnight refreshes even inside the guard window", async () => {
+    const beforeMidnight = new Date(2026, 2, 10, 23, 59, 59, 500).getTime();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(beforeMidnight);
+    try {
+      mockFetch([]);
+      render(<ContributionsChip />);
+      expect(await screen.findByText("84 today")).toBeTruthy();
+      const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+
+      fireEvent(window, new Event("focus"));
+      vi.setSystemTime(beforeMidnight + 1_000);
+      fireEvent(window, new Event("focus"));
+
+      expect(
+        fetchMock.mock.calls.some(([url]) => String(url).includes("date=2026-03-11"))
+      ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("midnight rollover refetches for the new day", async () => {
     const pad = (n: number) => String(n).padStart(2, "0");
     const fmt = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;

@@ -1,7 +1,28 @@
 import { NextResponse } from "next/server";
 import { eq } from "drizzle-orm";
 import { notifications } from "@/db/schema";
-import { fetchCheckSummary, fetchDependabotAlert, fetchRelease, fetchSubjectContent, fetchThread, fetchThreadComments, fetchWorkflowRuns, getStoredToken, isReleaseApiUrl, parseBranchFromTitle, parseDependabotAlertCoords, parsePullCoords, parseRepoCoords, releaseApiUrlFromHtml, resolveSubject, subjectApiUrlFromHtml, subjectCommentsUrlFromHtml } from "@/lib/github";
+import {
+  apiBases,
+  fetchCheckSummary,
+  fetchDependabotAlert,
+  fetchRelease,
+  fetchReleaseWithUrl,
+  fetchSubjectContent,
+  fetchThread,
+  fetchThreadComments,
+  fetchWorkflowRuns,
+  getStoredToken,
+  isReleaseApiUrl,
+  parseBranchFromTitle,
+  parseDependabotAlertCoords,
+  parsePullCoords,
+  parseRepoCoords,
+  releaseApiUrlFromHtml,
+  resolveSubject,
+  subjectApiUrlFromHtml,
+  subjectCommentsUrlFromHtml,
+} from "@/lib/github";
+import { readThreadPreview, rememberThreadPreview } from "@/lib/thread-preview-cache";
 
 export const dynamic = "force-dynamic";
 
@@ -17,6 +38,16 @@ function isDependabotRow(row: { subjectType?: string | null; reason: string; sou
   return parseDependabotAlertCoords(row.sourceUrl) !== null;
 }
 
+type Row = typeof notifications.$inferSelect;
+type Db = Awaited<typeof import("@/db/client")>["db"];
+
+/**
+ * The drawer preview of one notification.
+ *
+ * Independent GitHub reads run at the same time, so a pull request costs at
+ * most two round trips: the subject and its comments together, then the
+ * checks for its head commit. Successful previews are cached for a minute.
+ */
 export async function GET(request: Request) {
   const { db } = await import("@/db/client");
   const id = new URL(request.url).searchParams.get("id");
@@ -32,6 +63,21 @@ export async function GET(request: Request) {
   if (!token) {
     return NextResponse.json({ error: "auth" }, { status: 503 });
   }
+  const { restBase } = apiBases();
+  const cached = readThreadPreview(restBase, row.id);
+  if (cached !== undefined) return NextResponse.json(cached);
+  const preview = await buildPreview(db, token, row);
+  if (preview.status === 200) rememberThreadPreview(restBase, row.id, preview.body);
+  return NextResponse.json(preview.body, { status: preview.status });
+}
+
+type Preview = { status: number; body: unknown };
+
+const ok = (body: unknown): Preview => ({ status: 200, body });
+const unavailable: Preview = { status: 422, body: { error: "preview_unavailable" } };
+const fetchFailed: Preview = { status: 502, body: { error: "fetch_failed" } };
+
+async function buildPreview(db: Db, token: string, row: Row): Promise<Preview> {
   if (row.subjectType === "CheckSuite") {
     const coords = parseRepoCoords(row.sourceUrl);
     const runs = coords
@@ -40,7 +86,7 @@ export async function GET(request: Request) {
           branch: parseBranchFromTitle(row.subject),
         })
       : [];
-    return NextResponse.json({ content: null, comments: [], checks: null, runs });
+    return ok({ content: null, comments: [], checks: null, runs });
   }
   if (isDependabotRow(row)) {
     const fromHtml = subjectApiUrlFromHtml(row.sourceUrl);
@@ -67,56 +113,46 @@ export async function GET(request: Request) {
         }
       }
     }
-    if (!resolvedApi) {
-      return NextResponse.json({ error: "preview_unavailable" }, { status: 422 });
-    }
+    if (!resolvedApi) return unavailable;
     const alert = await fetchDependabotAlert(token, resolvedApi);
-    if (!alert) {
-      return NextResponse.json({ error: "fetch_failed" }, { status: 502 });
-    }
-    return NextResponse.json({ content: null, comments: [], checks: null, runs: [], alert });
+    if (!alert) return fetchFailed;
+    return ok({ content: null, comments: [], checks: null, runs: [], alert });
   }
   if (row.subjectType === "Release") {
     // The live thread carries the exact release API url (by id); the stored
     // source url carries the tag page, which maps to the get-by-tag
-    // endpoint. The live url wins, the tag is the fallback.
-    let releaseApi: string | null = null;
-    const fetched = await fetchThread(token, row.id);
-    if (fetched.ok && fetched.data?.subjectApiUrl) {
-      if (isReleaseApiUrl(fetched.data.subjectApiUrl)) {
-        releaseApi = fetched.data.subjectApiUrl;
-      }
-    }
-    releaseApi ??= releaseApiUrlFromHtml(row.sourceUrl);
-    if (!releaseApi) {
-      return NextResponse.json({ error: "preview_unavailable" }, { status: 422 });
-    }
-    const release = await fetchRelease(token, releaseApi);
-    if (!release) {
-      return NextResponse.json({ error: "fetch_failed" }, { status: 502 });
-    }
-    return NextResponse.json({
-      content: null,
-      comments: [],
-      checks: null,
-      runs: [],
-      release,
-    });
+    // endpoint. Both are read at the same time. The live url wins: when it
+    // names the release the tag read already returned, that answer is
+    // reused, otherwise the live release is read.
+    const tagApi = releaseApiUrlFromHtml(row.sourceUrl);
+    const [fetched, byTag] = await Promise.all([
+      fetchThread(token, row.id),
+      tagApi ? fetchReleaseWithUrl(token, tagApi) : Promise.resolve(null),
+    ]);
+    const liveApi =
+      fetched.ok && fetched.data?.subjectApiUrl && isReleaseApiUrl(fetched.data.subjectApiUrl)
+        ? fetched.data.subjectApiUrl
+        : null;
+    if (!liveApi && !tagApi) return unavailable;
+    const release =
+      liveApi && liveApi !== byTag?.apiUrl
+        ? await fetchRelease(token, liveApi)
+        : (byTag?.details ?? null);
+    if (!release) return fetchFailed;
+    return ok({ content: null, comments: [], checks: null, runs: [], release });
   }
   const apiUrl = subjectApiUrlFromHtml(row.sourceUrl);
-  if (!apiUrl) {
-    return NextResponse.json({ error: "preview_unavailable" }, { status: 422 });
-  }
-  const content = await fetchSubjectContent(token, apiUrl);
-  if (!content) {
-    return NextResponse.json({ error: "fetch_failed" }, { status: 502 });
-  }
+  if (!apiUrl) return unavailable;
   const commentsUrl = subjectCommentsUrlFromHtml(row.sourceUrl);
-  const comments = commentsUrl ? await fetchThreadComments(token, commentsUrl) : [];
+  const [content, comments] = await Promise.all([
+    fetchSubjectContent(token, apiUrl),
+    commentsUrl ? fetchThreadComments(token, commentsUrl) : Promise.resolve([]),
+  ]);
+  if (!content) return fetchFailed;
   const coords = parsePullCoords(apiUrl);
   const checks =
     coords && content.headSha
       ? await fetchCheckSummary(token, { ...coords, sha: content.headSha })
       : null;
-  return NextResponse.json({ ...content, comments, checks });
+  return ok({ ...content, comments, checks });
 }
