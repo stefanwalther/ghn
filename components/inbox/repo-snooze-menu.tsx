@@ -18,6 +18,15 @@ const MENU_GAP = 8;
 const MENU_ITEM_HEIGHT = 44;
 const MENU_LIST_PADDING = 8;
 
+/**
+ * The menu's laid-out height, or `estimate` before it has one. Section
+ * labels and separators make the row-count estimate come up short, which
+ * let a menu opened near the bottom edge run past it.
+ */
+function renderedHeight(menu: HTMLElement | null, estimate: number): number {
+  return menu && menu.offsetHeight > 0 ? menu.offsetHeight : estimate;
+}
+
 /** Digest rhythms in the same order as the Repositories page select. */
 const RHYTHM_OPTIONS = [
   { value: "immediate", label: "Immediate" },
@@ -325,7 +334,7 @@ function RepoSnoozePanel({
       (onRhythmRef.current ? 1 : 0) +
       (onMarkAllDoneRef.current ? 1 : 0) +
       (onMarkAllReadRef.current ? 1 : 0);
-    const height = rows * MENU_ITEM_HEIGHT + MENU_LIST_PADDING;
+    const height = renderedHeight(menuRef.current, rows * MENU_ITEM_HEIGHT + MENU_LIST_PADDING);
     setSnoozeOpen(false);
     setRhythmOpen(false);
     const at = opening.anchor;
@@ -971,7 +980,7 @@ function RepoBulkPanel({
   const firstOpening = React.useRef(opening);
   useIsoLayoutEffect(() => {
     if (opening !== firstOpening.current) setPresets(inboxPresets(Date.now()));
-    const height = 9 * MENU_ITEM_HEIGHT + MENU_LIST_PADDING;
+    const height = renderedHeight(menuRef.current, 9 * MENU_ITEM_HEIGHT + MENU_LIST_PADDING);
     const at = opening.anchor;
     if (at) {
       setPos({

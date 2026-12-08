@@ -63,7 +63,9 @@ function menuSections(item: InboxItem, isRepoSelected?: boolean): MenuSection[] 
   ];
 }
 
-function menuHeight(sections: MenuSection[]): number {
+/** The laid-out menu height, or an estimate from its rows before it has one. */
+function menuHeight(sections: MenuSection[], menu: HTMLElement | null): number {
+  if (menu && menu.offsetHeight > 0) return menu.offsetHeight;
   const rows = sections.reduce((n, s) => n + s.items.length, 0);
   return rows * ITEM_HEIGHT + sections.length * SECTION_EXTRA + MENU_PADDING;
 }
@@ -116,11 +118,10 @@ export const ItemMenuTrigger = React.memo(function ItemMenuTrigger({
 });
 
 function menuPosition(
-  sections: MenuSection[],
+  height: number,
   anchor: { x: number; y: number } | null,
   triggerEl: HTMLElement | null
 ): { top: number; left: number } {
-  const height = menuHeight(sections);
   if (anchor && (anchor.x > 0 || anchor.y > 0)) {
     // Right-click: open at the cursor, clamped into the viewport.
     return {
@@ -189,7 +190,8 @@ export function ItemMenu({
   const [pos, setPos] = React.useState({ top: 0, left: 0 });
   React.useLayoutEffect(() => {
     if (!request) return;
-    setPos(menuPosition(latest.current.sections, request.anchor, request.triggerEl));
+    const height = menuHeight(latest.current.sections, menuRef.current);
+    setPos(menuPosition(height, request.anchor, request.triggerEl));
   }, [request]);
 
   /** Closes the menu, refocusing the row's trigger on request. */
