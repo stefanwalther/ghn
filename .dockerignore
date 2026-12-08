@@ -42,8 +42,11 @@ docs/
 specs/
 context/
 
-# Tests: not needed for `bun run build` or `next start`
+# Tests and the offline benchmarks: not needed for `bun run build` or
+# `next start`. The benchmarks import the test stand-in, so they leave
+# with the tests; otherwise the build's type check cannot resolve them.
 tests/
+scripts/perf/
 
 # Generated migration output (recreated by db:push via ensure-schema)
 drizzle/
