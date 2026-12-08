@@ -12,9 +12,15 @@ import type { ItemMenuAction } from "@/components/inbox/item-menu";
 import { ListToolbar, NotificationList, type InboxItem } from "@/components/inbox/notification-list";
 import { Button } from "@/components/ui/button";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
-import { SyncSpinner } from "@/components/ui/sync-spinner";
+import {
+  PollWindowRetryButton,
+  SyncedAgo,
+  SyncStatusControls,
+} from "@/components/inbox/sync-status-controls";
 import { isAltHintKey, isEditableTarget } from "@/lib/shortcuts";
 import { useDialogFocus } from "@/lib/dialog-focus";
+import { hasOpenOverlay } from "@/lib/open-overlays";
+import { useStableCallback } from "@/lib/use-stable-callback";
 import { copyText } from "@/lib/clipboard";
 import {
   describeBulkResult,
@@ -69,7 +75,6 @@ import {
 } from "@/lib/view-state";
 import { useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/query-keys";
-import { formatRelativeTime } from "@/lib/format-relative";
 import { selectionKey } from "@/lib/list-selection";
 
 // Runs before paint on the client (no-op on the server) so the stored
@@ -90,7 +95,6 @@ function InboxView() {
   const [focusIdx, setFocusIdx] = React.useState<number | null>(null);
   const [drawerItem, setDrawerItem] = React.useState<InboxItem | null>(null);
   const [showHints, setShowHints] = React.useState(false);
-  const [shiftHeld, setShiftHeld] = React.useState(false);
   const [notice, setNotice] = React.useState<string | null>(null);
   // Notices are errors (red) by default; passing confirmations go muted.
   const [noticeKind, setNoticeKind] = React.useState<"error" | "info">("error");
@@ -207,9 +211,6 @@ function InboxView() {
     conn,
     syncing,
     pollSecs,
-    inPollWindow,
-    countdownSecs,
-    nowMs,
   } = sync;
 
   const notifQuery = useNotifications(filters);
@@ -304,14 +305,10 @@ function InboxView() {
     }
   }, [status]);
 
-  function formatSyncTime(ts: number): string {
-    return new Date(ts).toLocaleTimeString(undefined, {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  }
-
   const refresh = sync.refresh;
+  const onHeaderRefresh = useStableCallback((opts?: { full?: boolean }) => {
+    void refresh(opts);
+  });
 
   // Filter writes go through the router, so the URL (and `filters`) trails
   // them. Requests still on their way, oldest first, with the URL they were
@@ -1236,6 +1233,12 @@ function InboxView() {
     });
   }
 
+  // Stable handlers so the memoized drawer skips unrelated inbox renders.
+  const closeDrawer = useStableCallback(() => setDrawerItem(null));
+  const onDrawerAction = useStableCallback(drawerAction);
+  const drawerPrev = useStableCallback(() => stepDrawer(-1));
+  const drawerNext = useStableCallback(() => stepDrawer(1));
+
   const drawerIdx = drawerItem ? items.findIndex((i) => i.id === drawerItem.id) : -1;
   const drawerPositionLabel =
     drawerItem && drawerIdx >= 0 ? `${drawerIdx + 1} of ${items.length}` : undefined;
@@ -1296,20 +1299,19 @@ function InboxView() {
   }, [scrollTopReq]);
 
   React.useEffect(() => {
+    // Shift for the full-sync click is tracked by SyncStatusControls, so
+    // pressing it does not re-render the inbox.
     function onModifierDown(e: KeyboardEvent) {
       if (isAltHintKey(e)) {
         setShowHints(true);
         e.preventDefault();
       }
-      if (e.key === "Shift") setShiftHeld(true);
     }
     function onModifierUp(e: KeyboardEvent) {
       if (isAltHintKey(e) || !e.altKey) setShowHints(false);
-      if (e.key === "Shift" || !e.shiftKey) setShiftHeld(false);
     }
     function onBlur() {
       setShowHints(false);
-      setShiftHeld(false);
     }
     window.addEventListener("keydown", onModifierDown);
     window.addEventListener("keyup", onModifierUp);
@@ -1331,11 +1333,10 @@ function InboxView() {
       if (e.key === "Escape") {
         // The shortcuts dialog now lives in the global AppShell. When it is
         // open, leave selection and drawer alone so Escape only closes help.
-        if (document.querySelector('div[role="dialog"][aria-label="Keyboard shortcuts"]')) return;
-        // An open context menu or filter dropdown owns its own Escape to close;
-        // leave selection and drawer alone with it.
-        if (document.querySelector('div[role="menu"]')) return;
-        if (document.querySelector('[data-filter-popover="true"]')) return;
+        // An open context menu or filter dropdown owns its own Escape to
+        // close; leave selection and drawer alone with it. Both checks are
+        // O(1) flags, not DOM scans, because they run on every keystroke.
+        if (useUIStore.getState().helpOpen || hasOpenOverlay()) return;
         if (confirmUnsub) {
           setConfirmUnsub(null);
           return;
@@ -1353,12 +1354,10 @@ function InboxView() {
         return;
       }
       if (isEditableTarget(e.target)) return;
-      if (document.querySelector('div[role="dialog"][aria-label="Keyboard shortcuts"]')) return;
-      // A visible context menu or filter dropdown owns the keyboard: list
-      // shortcuts stay quiet while it is open so j/k and triage keys never
-      // act behind it.
-      if (document.querySelector('div[role="menu"]')) return;
-      if (document.querySelector('[data-filter-popover="true"]')) return;
+      // The shortcuts dialog, a context menu or a filter dropdown owns the
+      // keyboard: list shortcuts stay quiet while one is open so j/k and
+      // triage keys never act behind it.
+      if (useUIStore.getState().helpOpen || hasOpenOverlay()) return;
       if (confirmUnsub) return;
       if (confirmDone) return;
       if (confirmBulk) return;
@@ -1479,35 +1478,14 @@ function InboxView() {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <HintTooltip label="Refresh from GitHub (Shift+click for full sync)">
-            <Button
-              variant="ghost"
-              size="sm"
-              aria-label="Refresh inbox from GitHub"
-              onClick={(e) => {
-                const full = e.shiftKey || shiftHeld;
-                if (inPollWindow && !full) return;
-                void refresh(full ? { full: true } : undefined);
-              }}
-              disabled={syncing || refreshing || (inPollWindow && !shiftHeld)}
-            >
-              <SyncSpinner spinning={syncing || refreshing} />
-            </Button>
-          </HintTooltip>
-          {lastSyncAt !== null ? (
-            <HintTooltip label={`Last synced ${formatSyncTime(lastSyncAt)} · poll interval ${pollSecs}s`}>
-              <span className="inline-flex cursor-help items-baseline gap-1 text-xs tabular-nums text-muted-foreground">
-                {stale ? <span>Stale ·</span> : null}
-                <span>Synced {formatRelativeTime(lastSyncAt, nowMs)}</span>
-                <span
-                  aria-hidden="true"
-                  className="inline-block min-w-[5ch] text-left"
-                >
-                  {inPollWindow ? `· ${countdownSecs}s` : ""}
-                </span>
-              </span>
-            </HintTooltip>
-          ) : null}
+          <SyncStatusControls
+            lastSyncAt={lastSyncAt}
+            pollSecs={pollSecs}
+            stale={stale}
+            syncing={syncing}
+            refreshing={refreshing}
+            onRefresh={onHeaderRefresh}
+          />
         </div>
       </div>
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
@@ -1664,7 +1642,13 @@ function InboxView() {
                 <span className="font-medium">GitHub disconnected.</span>{" "}
                 <span className="text-muted-foreground">
                   Cached inbox below
-                  {lastSyncAt !== null ? ` · last synced ${formatRelativeTime(lastSyncAt, nowMs)}` : ""}.
+                  {lastSyncAt !== null ? (
+                    <>
+                      {" · last synced "}
+                      <SyncedAgo lastSyncAt={lastSyncAt} pollSecs={pollSecs} />
+                    </>
+                  ) : null}
+                  .
                   Set GH_TOKEN or run `gh auth login` on the server, then retry.
                 </span>
               </p>
@@ -1685,16 +1669,19 @@ function InboxView() {
             >
               <p className="flex-1 text-sm text-muted-foreground">
                 {syncError ?? "Data may be stale."}
-                {lastSyncAt !== null ? ` Last synced ${formatRelativeTime(lastSyncAt, nowMs)}.` : ""}
+                {lastSyncAt !== null ? (
+                  <>
+                    {" Last synced "}
+                    <SyncedAgo lastSyncAt={lastSyncAt} pollSecs={pollSecs} />.
+                  </>
+                ) : null}
               </p>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => void refresh()}
-                disabled={syncing || inPollWindow}
-              >
-                Retry
-              </Button>
+              <PollWindowRetryButton
+                lastSyncAt={lastSyncAt}
+                pollSecs={pollSecs}
+                syncing={syncing}
+                onRetry={() => void refresh()}
+              />
             </div>
           ) : null}
           {status === "loading" ? <LoadingInbox /> : null}
@@ -1879,10 +1866,10 @@ function InboxView() {
         <ItemDrawer
           item={drawerItem}
           syncing={syncingIds.has(drawerItem.id)}
-          onClose={() => setDrawerItem(null)}
-          onAction={drawerAction}
-          onPrev={() => stepDrawer(-1)}
-          onNext={() => stepDrawer(1)}
+          onClose={closeDrawer}
+          onAction={onDrawerAction}
+          onPrev={drawerPrev}
+          onNext={drawerNext}
           hasPrev={drawerIdx > 0}
           hasNext={drawerIdx >= 0 && drawerIdx < items.length - 1}
           positionLabel={drawerPositionLabel}

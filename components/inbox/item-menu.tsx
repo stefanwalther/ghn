@@ -9,6 +9,7 @@ import { SyncSpinner } from "@/components/ui/sync-spinner";
 import type { BulkAction } from "@/components/inbox/bulk-bar";
 import type { InboxItem } from "@/components/inbox/notification-list";
 import { cn } from "@/lib/utils";
+import { useOpenOverlay } from "@/lib/open-overlays";
 
 export type ItemMenuAction = "open" | "drawer" | "copy" | "sync" | "select-repo" | BulkAction;
 
@@ -88,6 +89,7 @@ export function ItemMenu({
   onContextClose?: () => void;
 }) {
   const [open, setOpen] = React.useState(false);
+  useOpenOverlay(open);
   const [pos, setPos] = React.useState({ top: 0, left: 0 });
   const triggerRef = React.useRef<HTMLButtonElement>(null);
   const menuRef = React.useRef<HTMLDivElement>(null);

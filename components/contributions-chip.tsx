@@ -1,10 +1,5 @@
 import * as React from "react";
 import { Badge } from "@/components/ui/badge";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 
 function localToday(): string {
   const d = new Date();
@@ -36,13 +31,29 @@ function levelClass(count: number, max: number): string {
   return GITHUB_LEVELS[4];
 }
 
+// Cached formatters: the graph labels 180 days on every open.
+let shortDateFormat: Intl.DateTimeFormat | null = null;
+let monthFormat: Intl.DateTimeFormat | null = null;
+
 function shortDate(date: string): string {
-  const d = new Date(`${date}T12:00:00Z`);
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  shortDateFormat ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+  return shortDateFormat.format(new Date(`${date}T12:00:00Z`));
 }
 
 function monthLabel(date: string): string {
-  return new Date(`${date}T12:00:00Z`).toLocaleDateString(undefined, { month: "short" });
+  monthFormat ??= new Intl.DateTimeFormat(undefined, { month: "short" });
+  return monthFormat.format(new Date(`${date}T12:00:00Z`));
+}
+
+function dayTip(date: string, count: number): string {
+  return `${shortDate(date)}: ${count} contribution${count === 1 ? "" : "s"}`;
+}
+
+/** The day under the pointer and where its tooltip sits in the overlay. */
+interface HoveredDay {
+  tip: string;
+  left: number;
+  top: number;
 }
 
 const WEEKDAY_LABELS = ["", "Mon", "", "Wed", "", "Fri", ""];
@@ -64,6 +75,10 @@ export function ContributionsChip() {
   // the same interaction (touch taps can produce the same sequence when
   // the browser emits a compatibility mouseenter before click).
   const hoverOpened = React.useRef(false);
+  // One tooltip for the whole graph, driven by delegated hover events on
+  // the grid, instead of one tooltip subtree per day cell.
+  const [hoveredDay, setHoveredDay] = React.useState<HoveredDay | null>(null);
+  if (!open && hoveredDay !== null) setHoveredDay(null);
 
   const fetchToday = React.useCallback((date: string, signal?: AbortSignal) => {
     fetch(`/api/contributions?date=${date}`, { cache: "no-store", signal })
@@ -257,6 +272,20 @@ export function ContributionsChip() {
     }
   };
 
+  function onGridHover(e: React.MouseEvent<HTMLDivElement>) {
+    const cell = (e.target as HTMLElement | null)?.closest?.<HTMLElement>("[data-day-cell]");
+    const date = cell?.dataset.dayCell;
+    if (!cell || !date) return;
+    const count = Number(cell.dataset.dayCount ?? 0);
+    const box = overlayRef.current?.getBoundingClientRect();
+    const rect = cell.getBoundingClientRect();
+    setHoveredDay({
+      tip: dayTip(date, count),
+      left: rect.left + rect.width / 2 - (box?.left ?? 0),
+      top: rect.top - (box?.top ?? 0),
+    });
+  }
+
   const overlay = open ? (
     <div
       ref={overlayRef}
@@ -299,24 +328,23 @@ export function ContributionsChip() {
                   </span>
                 ))}
               </div>
-              <div className="grid w-max grid-flow-col grid-rows-7 gap-[3px] [grid-auto-columns:11px]" aria-hidden="true">
+              <div
+                className="grid w-max grid-flow-col grid-rows-7 gap-[3px] [grid-auto-columns:11px]"
+                aria-hidden="true"
+                onMouseOver={onGridHover}
+                onMouseLeave={() => setHoveredDay(null)}
+              >
                 {Array.from({ length: padStart }).map((_, i) => (
                   <span key={`pad-${i}`} className="h-[11px] w-[11px]" />
                 ))}
-                {days.map((d) => {
-                  const tip = `${shortDate(d.date)}: ${d.count} contribution${d.count === 1 ? "" : "s"}`;
-                  return (
-                    <Tooltip key={d.date}>
-                      <TooltipTrigger asChild>
-                        <span
-                          data-day-cell={d.date}
-                          className={`h-[11px] w-[11px] rounded-[2px] ${cellRing} ${levelClass(d.count, max)}`}
-                        />
-                      </TooltipTrigger>
-                      <TooltipContent side="top">{tip}</TooltipContent>
-                    </Tooltip>
-                  );
-                })}
+                {days.map((d) => (
+                  <span
+                    key={d.date}
+                    data-day-cell={d.date}
+                    data-day-count={d.count}
+                    className={`h-[11px] w-[11px] rounded-[2px] ${cellRing} ${levelClass(d.count, max)}`}
+                  />
+                ))}
               </div>
             </div>
           </div>
@@ -348,6 +376,15 @@ export function ContributionsChip() {
           Contributions unavailable (offline or not signed in).
         </div>
       )}
+      {hoveredDay ? (
+        <div
+          role="tooltip"
+          className="pointer-events-none absolute z-50 w-max -translate-x-1/2 -translate-y-full rounded-md bg-primary px-2 py-1 text-xs text-primary-foreground"
+          style={{ left: hoveredDay.left, top: hoveredDay.top - 4 }}
+        >
+          {hoveredDay.tip}
+        </div>
+      ) : null}
       {login && (!days || days.length === 0) ? (
         <a
           href={`https://github.com/${login}`}

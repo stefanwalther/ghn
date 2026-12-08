@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { computeNextDueAt, formatDueDate, isDue } from "@/lib/digest";
 
 describe("the digest due date", () => {
@@ -80,5 +80,19 @@ describe("the due date label", () => {
     );
     expect(label).toContain("28");
     expect(label).not.toContain("2026");
+  });
+});
+
+describe("the due date label formatter", () => {
+  // The label renders for every digest row, so it reuses one cached
+  // formatter instead of allocating locale data per call.
+  test("formatting does not allocate a per-call locale formatter", () => {
+    const spy = vi.spyOn(Date.prototype, "toLocaleDateString");
+    try {
+      for (let i = 0; i < 20; i++) formatDueDate(new Date(2026, 1, 1 + i).getTime());
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

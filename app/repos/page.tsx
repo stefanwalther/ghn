@@ -5,6 +5,8 @@ import { ErrorRepositories, LoadingRepositories } from "@/components/inbox/empty
 import { Button } from "@/components/ui/button";
 import { RepoRow } from "@/components/repos/repo-row";
 import { useRepositories, useUpdateRepository } from "@/lib/queries";
+import { snoozePresets } from "@/lib/snooze";
+import { useStableCallback } from "@/lib/use-stable-callback";
 
 export default function ReposPage() {
   const reposQuery = useRepositories();
@@ -69,6 +71,13 @@ export default function ReposPage() {
     [visible]
   );
 
+  // One set of presets for every row, refreshed whenever the list reloads
+  // so the times stay current after each change.
+  const presets = React.useMemo(
+    () => (reposQuery.data ? snoozePresets(Date.now()) : []),
+    [reposQuery.data]
+  );
+
   async function setRhythm(id: string, rhythm: string) {
     setNotice(null);
     try {
@@ -97,6 +106,11 @@ export default function ReposPage() {
       setNotice("Pin change failed. Previous setting restored.");
     }
   }
+
+  // Stable handlers so the memoized rows skip unrelated page renders.
+  const onRhythm = useStableCallback(setRhythm);
+  const onSnooze = useStableCallback(setSnooze);
+  const onPin = useStableCallback(setPinned);
 
   return (
     <div className="flex w-full max-w-6xl flex-col gap-4">
@@ -158,9 +172,10 @@ export default function ReposPage() {
             <RepoRow
               key={repo.id}
               repo={repo}
-              onRhythm={setRhythm}
-              onSnooze={setSnooze}
-              onPin={setPinned}
+              presets={presets}
+              onRhythm={onRhythm}
+              onSnooze={onSnooze}
+              onPin={onPin}
               busy={busy}
             />
           ))}
@@ -174,9 +189,10 @@ export default function ReposPage() {
       <RepoRow
         key={repo.id}
         repo={repo}
-        onRhythm={setRhythm}
-        onSnooze={setSnooze}
-        onPin={setPinned}
+        presets={presets}
+        onRhythm={onRhythm}
+        onSnooze={onSnooze}
+        onPin={onPin}
         busy={busy}
       />
           ))

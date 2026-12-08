@@ -63,13 +63,16 @@ export function BrandMark() {
     : null;
 
   // Staleness flips on a cheap local 30s tick, and the connection entry is
-  // refreshed when the tab becomes visible again.
+  // refreshed when the tab becomes visible again. The effect depends on the
+  // stable refetch function only: the query result object is new on every
+  // render, and depending on it rebuilt the interval each time.
+  const refetchConnection = connectionQuery.refetch;
   React.useEffect(() => {
     const tickId = window.setInterval(() => setNowMs(Date.now()), 30000);
     const onVisible = () => {
       if (document.visibilityState === "visible") {
         setNowMs(Date.now());
-        void connectionQuery.refetch();
+        void refetchConnection();
       }
     };
     document.addEventListener("visibilitychange", onVisible);
@@ -77,7 +80,7 @@ export function BrandMark() {
       window.clearInterval(tickId);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [connectionQuery]);
+  }, [refetchConnection]);
 
   const stale =
     conn !== null &&

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { formatSnoozeUntil, isSnoozed, snoozePresets } from "@/lib/snooze";
 
 describe("snooze presets", () => {
@@ -41,5 +41,50 @@ describe("snooze presets", () => {
     expect(formatSnoozeUntil(new Date(2026, 5, 15, 18, 0, 0).getTime(), now)).toContain("Today");
     expect(formatSnoozeUntil(new Date(2026, 5, 16, 9, 0, 0).getTime(), now)).toContain("Tomorrow");
     expect(formatSnoozeUntil(new Date(2026, 5, 22, 9, 0, 0).getTime(), now)).toContain("Mon");
+  });
+});
+
+// The presets and the snooze label run for every repository row, so they
+// reuse cached formatters instead of building new locale data per call.
+describe("cached date formatting", () => {
+  const time = (ts: number) =>
+    new Date(ts).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  const weekday = (ts: number) =>
+    new Date(ts).toLocaleDateString(undefined, { weekday: "short" });
+  const monthDay = (ts: number) =>
+    new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test("preset labels match the locale formatting they replace", () => {
+    const now = new Date(2026, 5, 15, 10, 0, 0).getTime();
+    const presets = snoozePresets(now);
+    const byValue = Object.fromEntries(presets.map((p) => [p.value, p]));
+    expect(byValue["1h"]?.label).toBe(`In 1 hour (${time(now + 3600 * 1000)})`);
+    expect(byValue["evening"]?.label).toBe(`This evening (${time(byValue["evening"]!.at)})`);
+    const mon = byValue["nextWeek"]!.at;
+    expect(byValue["nextWeek"]?.label).toBe(`Next week (${weekday(mon)} ${time(mon)})`);
+    const month = byValue["nextMonth"]!.at;
+    expect(byValue["nextMonth"]?.label).toBe(`Next month (${monthDay(month)} ${time(month)})`);
+  });
+
+  test("the snooze label matches the locale formatting it replaces", () => {
+    const now = new Date(2026, 5, 15, 10, 0, 0).getTime();
+    const today = new Date(2026, 5, 15, 18, 0, 0).getTime();
+    const later = new Date(2026, 5, 22, 9, 0, 0).getTime();
+    expect(formatSnoozeUntil(today, now)).toBe(`Today ${time(today)}`);
+    expect(formatSnoozeUntil(later, now)).toBe(`${weekday(later)} ${time(later)}`);
+  });
+
+  test("formatting does not allocate per-call locale formatters", () => {
+    const timeSpy = vi.spyOn(Date.prototype, "toLocaleTimeString");
+    const dateSpy = vi.spyOn(Date.prototype, "toLocaleDateString");
+    const now = new Date(2026, 5, 15, 10, 0, 0).getTime();
+    for (let i = 0; i < 50; i++) snoozePresets(now + i * 60_000);
+    formatSnoozeUntil(new Date(2026, 5, 22, 9, 0, 0).getTime(), now);
+    expect(timeSpy).not.toHaveBeenCalled();
+    expect(dateSpy).not.toHaveBeenCalled();
   });
 });

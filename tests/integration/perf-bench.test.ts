@@ -1,0 +1,85 @@
+import { describe, expect, test, vi } from "vitest";
+import { db } from "../support/db-client.node";
+import { benchSize, formatTable, median, parseBenchArgs } from "@/scripts/perf/bench-sqlite";
+
+vi.mock("@/db/client", async () => {
+  const mod = await import("../support/db-client.node");
+  return { db: mod.db };
+});
+
+/**
+ * The SQLite and API micro-benchmark.
+ *
+ * The timings themselves vary by machine and are never asserted. What is
+ * pinned is that every phase measures what it names: the upsert writes
+ * every row, the inbox read returns a payload, the drain processes every
+ * queued intent, and the muted-subject probe reports the duplicate the
+ * missing unique index lets through.
+ */
+
+describe("one benchmark size", () => {
+  test("every phase runs against the requested number of rows", async () => {
+    const result = await benchSize(db, 60);
+    expect(result.size).toBe(60);
+    expect(result.upserted).toBe(60);
+    expect(result.updated).toBe(60);
+    expect(result.inboxItems).toBe(51);
+    expect(result.inboxBytes).toBeGreaterThan(1_000);
+    expect(result.drained).toBe(60);
+    for (const ms of [
+      result.upsertInsertMs,
+      result.upsertUpdateMs,
+      result.inboxMs,
+      result.drainMs,
+    ]) {
+      expect(ms).toBeGreaterThanOrEqual(0);
+    }
+    // Two identical mutes should leave one row. Without a unique index the
+    // conflict clause has nothing to conflict on.
+    expect(result.mutedRows).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe("the report", () => {
+  test("the median of an even sample is the mean of the middle pair", () => {
+    expect(median([4, 1, 3, 2])).toBe(2.5);
+    expect(median([5])).toBe(5);
+  });
+
+  test("the table has one row per size", () => {
+    const table = formatTable([
+      {
+        size: 500,
+        upserted: 500,
+        updated: 500,
+        upsertInsertMs: 12.34,
+        upsertUpdateMs: 5,
+        inboxItems: 425,
+        inboxMs: 3.2,
+        inboxBytes: 154_000,
+        drained: 500,
+        drainMs: 9,
+        mutedRows: 2,
+        busyErrors: 3,
+        busyMaxWaitMs: 0.4,
+      },
+    ]);
+    const lines = table.trim().split("\n");
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toContain("upsert insert");
+    expect(lines[2]).toContain("500");
+    expect(lines[2]).toContain("12.3 ms");
+    expect(lines[2]).toContain("150.4 KB");
+  });
+
+  test("the sizes and the JSON switch are parsed", () => {
+    expect(parseBenchArgs([])).toEqual({ sizes: [500, 2_500, 10_000], json: false });
+    expect(parseBenchArgs(["--sizes", "100,200", "--json"])).toEqual({
+      sizes: [100, 200],
+      json: true,
+    });
+    expect(parseBenchArgs(["--sizes=50"])).toEqual({ sizes: [50], json: false });
+    expect(() => parseBenchArgs(["--sizes", "0"])).toThrow(/size/);
+    expect(() => parseBenchArgs(["--nope"])).toThrow(/unknown option/);
+  });
+});

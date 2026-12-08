@@ -26,7 +26,9 @@
     "test:all": "vitest run && playwright test",
     "coverage:check": "bash scripts/coverage-ratchet.sh",
     "db:push": "bun run scripts/push.ts",
-    "db:seed": "bun run scripts/seed.ts"
+    "db:seed": "bun run scripts/seed.ts",
+    "perf:db": "bun run scripts/perf/bench-sqlite.ts",
+    "perf:ui": "node scripts/perf/profile-ui.mjs"
   },
   "dependencies": {
     "@radix-ui/react-tooltip": "^1.4.1",

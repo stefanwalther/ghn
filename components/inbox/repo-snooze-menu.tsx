@@ -8,6 +8,7 @@ import { HintTooltip } from "@/components/ui/hint-tooltip";
 import { snoozePresets } from "@/lib/snooze";
 import type { RepoSelectionSummary } from "@/lib/inbox-state";
 import { cn } from "@/lib/utils";
+import { useOpenOverlay } from "@/lib/open-overlays";
 
 const MENU_WIDTH = 220;
 const SUBMENU_WIDTH = 260;
@@ -174,6 +175,7 @@ export function RepoSnoozeMenu({
   onVisibilityReset?: () => void;
 }) {
   const [open, setOpen] = React.useState(false);
+  useOpenOverlay(open);
   const [snoozeOpen, setSnoozeOpen] = React.useState(false);
   const [rhythmOpen, setRhythmOpen] = React.useState(false);
   const [pos, setPos] = React.useState({ top: 0, left: 0 });
@@ -186,8 +188,10 @@ export function RepoSnoozeMenu({
   const rhythmRowRef = React.useRef<HTMLButtonElement>(null);
   const rhythmSubRef = React.useRef<HTMLDivElement>(null);
 
-  // Fresh timestamps at open time so "1 hr" never goes stale on a long-lived page.
-  const [presets, setPresets] = React.useState(() => inboxPresets(Date.now()));
+  // Computed when the menu opens, never on mount: a sidebar with 200 closed
+  // rows would otherwise format 1,200 dates up front. Fresh timestamps at
+  // open time also keep "1 hr" from going stale on a long-lived page.
+  const [presets, setPresets] = React.useState<ReturnType<typeof inboxPresets>>([]);
   // Unique hint ids per menu instance for aria-describedby below.
   const hintIdBase = React.useId();
   const markAllDoneHintId = `${hintIdBase}-done-hint`;
@@ -841,10 +845,12 @@ export function RepoBulkMenu({
   const count = targets.length;
   const title = `${count} ${count === 1 ? "repository" : "repositories"}`;
   const [open, setOpen] = React.useState(false);
+  useOpenOverlay(open);
   const [pos, setPos] = React.useState({ top: 0, left: 0 });
   const triggerRef = React.useRef<HTMLButtonElement>(null);
   const menuRef = React.useRef<HTMLDivElement>(null);
-  const [presets, setPresets] = React.useState(() => inboxPresets(Date.now()));
+  // Computed when the menu opens, never on mount (see RepoSnoozeMenu).
+  const [presets, setPresets] = React.useState<ReturnType<typeof inboxPresets>>([]);
   // Unique hint ids per menu instance for aria-describedby below.
   const hintIdBase = React.useId();
   const markAllDoneHintId = `${hintIdBase}-done-hint`;

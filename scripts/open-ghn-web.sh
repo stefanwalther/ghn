@@ -10,11 +10,18 @@
 # start, and open logic lives in scripts/ensure-web.sh. Point the Raycast
 # Script Commands extension at the scripts folder to pick it up.
 #
+# Serves the production build by default, like `make start`. Arguments
+# pass straight through, so `open-ghn-web.sh --dev` starts the
+# hot-reloading dev server instead.
+#
 # - App already running -> just opens it.
-# - App not running     -> installs deps when stale, starts the server in
-#                          the background, waits until it answers, then opens it.
-# - App running stale   -> restarts it (new commit, changed deps, or
-#                          dev/prod switch), then opens it.
+# - App not running     -> installs deps when stale, builds the production
+#                          bundle when it no longer matches the checkout,
+#                          starts the server in the background, waits until
+#                          it answers, then opens it.
+# - App running stale   -> rebuilds and restarts it (new commit, changed
+#                          deps, dev/prod switch, or uncommitted edits since
+#                          the last production build), then opens it.
 
 set -u
 

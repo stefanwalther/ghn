@@ -241,3 +241,37 @@ describe("contributions heatmap overlay", () => {
     }
   });
 });
+
+describe("the heatmap day tooltip", () => {
+  function days180() {
+    return Array.from({ length: 180 }, (_, i) => {
+      const base = Date.parse("2026-10-23T00:00:00Z") - (179 - i) * 86400000;
+      return { date: new Date(base).toISOString().slice(0, 10), count: i % 7 };
+    });
+  }
+
+  // One tooltip serves every day cell. Wrapping each of the 180 cells in
+  // its own tooltip mounted 180 trigger subtrees on every hover.
+  test("one shared tooltip follows the hovered day", async () => {
+    mockFetch(days180());
+    render(<ContributionsChip />);
+    fireEvent.mouseEnter(await screen.findByText("84 today"));
+    expect(await screen.findByText("Last 180 days")).toBeTruthy();
+
+    const cells = Array.from(document.querySelectorAll<HTMLElement>("span[data-day-cell]"));
+    expect(cells).toHaveLength(180);
+    // No cell is a tooltip trigger of its own.
+    expect(cells.filter((c) => c.hasAttribute("data-state"))).toHaveLength(0);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    fireEvent.mouseOver(cells[0]!);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Apr 27: 0 contributions");
+
+    fireEvent.mouseOver(cells[1]!);
+    expect(screen.getAllByRole("tooltip")).toHaveLength(1);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Apr 28: 1 contribution");
+
+    fireEvent.mouseLeave(cells[1]!.parentElement!);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+});

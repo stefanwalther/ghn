@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { QueryClientProvider } from "@tanstack/react-query";
 import { renderWithQuery } from "./support/render-with-query";
 import { resetUIStore, useUIStore } from "@/lib/ui-store";
 import { queryKeys } from "@/lib/query-keys";
@@ -917,7 +916,7 @@ describe("inbox screen", () => {
     });
     vi.stubGlobal("fetch", switchingFetch);
 
-    const { client, rerender } = renderWithQuery(<InboxPage />);
+    const { rerender } = renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
     fireEvent.click(screen.getByRole("checkbox", { name: "Select Fix flaky login redirect" }));
@@ -929,11 +928,7 @@ describe("inbox screen", () => {
 
     // Switch to the done view while the bulk action is still pending.
     nav.params = new URLSearchParams("state=done");
-    rerender(
-      <QueryClientProvider client={client}>
-        <InboxPage />
-      </QueryClientProvider>
-    );
+    rerender(<InboxPage />);
     await waitFor(() => expect(doneCalls).toBeGreaterThanOrEqual(1));
     expect(await screen.findByText("Nothing finished yet")).toBeInTheDocument();
     expect(screen.queryByText("Fix flaky login redirect")).not.toBeInTheDocument();
@@ -967,16 +962,12 @@ describe("inbox screen", () => {
     });
     vi.stubGlobal("fetch", switchingFetch);
 
-    const { client, rerender } = renderWithQuery(<InboxPage />);
+    const { rerender } = renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
     // Switch to the done view while its fetch is still gated.
     nav.params = new URLSearchParams("state=done");
-    rerender(
-      <QueryClientProvider client={client}>
-        <InboxPage />
-      </QueryClientProvider>
-    );
+    rerender(<InboxPage />);
     expect(
       await screen.findByRole("status", { name: "Loading inbox" })
     ).toBeInTheDocument();
@@ -1034,21 +1025,13 @@ describe("inbox screen", () => {
 
     // Seed the done cache with an immediate load.
     nav.params = new URLSearchParams("state=done");
-    rerender(
-      <QueryClientProvider client={client}>
-        <InboxPage />
-      </QueryClientProvider>
-    );
+    rerender(<InboxPage />);
     await screen.findByText("Old finished thing");
 
     // Step back to the unread view and age the done cache past its
     // stale window so the next visit refetches.
     nav.params = new URLSearchParams("");
-    rerender(
-      <QueryClientProvider client={client}>
-        <InboxPage />
-      </QueryClientProvider>
-    );
+    rerender(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
     client.invalidateQueries({
       queryKey: queryKeys.notifications({
@@ -1062,11 +1045,7 @@ describe("inbox screen", () => {
     // Revisit done while its refetch is gated: the cached rows must show
     // instead of the empty state.
     nav.params = new URLSearchParams("state=done");
-    rerender(
-      <QueryClientProvider client={client}>
-        <InboxPage />
-      </QueryClientProvider>
-    );
+    rerender(<InboxPage />);
     expect(await screen.findByText("Old finished thing")).toBeInTheDocument();
     expect(screen.queryByText("Nothing finished yet")).not.toBeInTheDocument();
 
@@ -3593,7 +3572,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const { client, rerender } = renderWithQuery(<InboxPage />);
+    const { rerender } = renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
     await selectWebAndApi();
@@ -3608,11 +3587,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     // A newer type choice lands while the batch is in flight: the mocked
     // router never applies clicks, so switch params and rerender directly.
     nav.params = new URLSearchParams("repo=acme--web&type=pull_request");
-    rerender(
-      <QueryClientProvider client={client}>
-        <InboxPage />
-      </QueryClientProvider>
-    );
+    rerender(<InboxPage />);
     const baseline = nav.replace.mock.calls.length;
     resolveWeb(Response.json({ updated: 1, action: "done" }));
 

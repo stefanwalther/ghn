@@ -11,6 +11,7 @@ import { ItemMenu } from "@/components/inbox/item-menu";
 import { NotificationList, type InboxItem } from "@/components/inbox/notification-list";
 import { ShortcutsHelp } from "@/components/inbox/shortcuts-help";
 import { RepoRow, type RepoRowData } from "@/components/repos/repo-row";
+import { snoozePresets } from "@/lib/snooze";
 import { RepoSnoozeMenu } from "@/components/inbox/repo-snooze-menu";
 import ReposPage from "@/app/repos/page";
 import RateLimitsPage from "@/app/rate-limits/page";
@@ -1889,6 +1890,7 @@ describe("RepoRow", () => {
   function renderRow(overrides: Partial<RepoRowData> = {}) {
     const props = {
       repo: { ...repo, ...overrides },
+      presets: snoozePresets(Date.now()),
       onRhythm: vi.fn(),
       onSnooze: vi.fn(),
       onPin: vi.fn(),

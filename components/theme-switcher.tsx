@@ -7,6 +7,7 @@ import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
 import { isCycleThemeEvent, isEditableTarget } from "@/lib/shortcuts";
+import { useOpenOverlay } from "@/lib/open-overlays";
 
 type ThemeMode = "light" | "dark" | "system";
 
@@ -32,6 +33,7 @@ export function ThemeSwitcher() {
   const { theme, setTheme } = useTheme();
   const [mounted, setMounted] = React.useState(false);
   const [open, setOpen] = React.useState(false);
+  useOpenOverlay(open);
   const [pos, setPos] = React.useState({ top: 0, left: 0, maxHeight: 320 });
   const triggerRef = React.useRef<HTMLButtonElement>(null);
   const menuRef = React.useRef<HTMLDivElement>(null);

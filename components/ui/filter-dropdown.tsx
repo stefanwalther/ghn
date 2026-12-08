@@ -3,6 +3,7 @@
 import * as React from "react";
 import { Check, ChevronDown } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useOpenOverlay } from "@/lib/open-overlays";
 
 export interface FilterDropdownOption {
   value: string;
@@ -61,6 +62,7 @@ export function FilterDropdown({
   panelClassName,
 }: FilterDropdownProps) {
   const [open, setOpen] = React.useState(false);
+  useOpenOverlay(open);
   const containerRef = React.useRef<HTMLDivElement>(null);
   const triggerRef = React.useRef<HTMLButtonElement>(null);
   const panelRef = React.useRef<HTMLDivElement>(null);
