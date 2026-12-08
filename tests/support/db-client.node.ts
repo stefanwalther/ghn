@@ -1,6 +1,8 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { drizzle } from "drizzle-orm/sqlite-proxy";
 import { rmSync } from "node:fs";
+import { createTableRelationsHelpers, extractTablesRelationalConfig } from "drizzle-orm";
+import { BetterSQLiteSession } from "drizzle-orm/better-sqlite3/session";
+import { BaseSQLiteDatabase, SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import * as schema from "@/db/schema";
 import { ensureSchema } from "@/db/ensure-schema";
 import type { Db } from "@/db/client";
@@ -11,65 +13,98 @@ export interface TestDb {
   close(): void;
 }
 
-/**
- * The column names of a statement, in order.
- *
- * `node:sqlite` returns result rows as objects, but the Drizzle proxy driver
- * expects positional rows, so every row has to be mapped back into column
- * order before it is handed over.
- */
-function columnNames(stmt: StatementSync, rows: unknown[]): string[] {
-  const withColumns = stmt as unknown as {
-    columns?: () => Array<{ name: string }>;
-  };
-  if (typeof withColumns.columns === "function") {
-    return withColumns.columns().map((column) => column.name);
-  }
-  const first = rows[0];
-  return first && typeof first === "object" ? Object.keys(first as object) : [];
+type Params = Parameters<StatementSync["run"]>;
+
+function isThenable(value: unknown): boolean {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
 }
 
-function toPositional(
-  stmt: StatementSync,
-  rows: Record<string, unknown>[]
-): unknown[][] {
-  const names = columnNames(stmt, rows);
-  return rows.map((row) => names.map((name) => row[name]));
+/**
+ * The part of the better-sqlite3 API that Drizzle's synchronous session
+ * uses, over `node:sqlite`.
+ *
+ * The production client is synchronous `bun:sqlite`, so the suite uses a
+ * synchronous driver too: statements run when they are called, and a
+ * transaction callback runs between BEGIN and COMMIT before the call
+ * returns. A callback that returns a promise is refused, as better-sqlite3
+ * does, because `bun:sqlite` would commit before the promise settled.
+ *
+ * `prepare` is looked up on the handle at call time, so a check can spy on
+ * the statements the application prepares.
+ */
+function syncClient(sqlite: DatabaseSync) {
+  return {
+    prepare(sqlText: string) {
+      const stmt = sqlite.prepare(sqlText);
+      return {
+        run: (...params: Params) => stmt.run(...params),
+        all: (...params: Params) => stmt.all(...params),
+        get: (...params: Params) => stmt.get(...params),
+        raw() {
+          stmt.setReturnArrays(true);
+          return {
+            all: (...params: Params) => stmt.all(...params),
+            get: (...params: Params) => stmt.get(...params),
+          };
+        },
+      };
+    },
+    transaction<A extends unknown[], R>(fn: (...args: A) => R) {
+      const begin =
+        (behavior: "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE") =>
+        (...args: A): R => {
+          sqlite.exec(`BEGIN ${behavior}`);
+          try {
+            const result = fn(...args);
+            if (isThenable(result)) {
+              throw new TypeError("Transaction function cannot return a promise");
+            }
+            sqlite.exec("COMMIT");
+            return result;
+          } catch (err) {
+            if (sqlite.isTransaction) sqlite.exec("ROLLBACK");
+            throw err;
+          }
+        };
+      return {
+        deferred: begin("DEFERRED"),
+        immediate: begin("IMMEDIATE"),
+        exclusive: begin("EXCLUSIVE"),
+      };
+    },
+  };
 }
 
 /**
  * A Drizzle client over `node:sqlite`, for the tests that need a real
  * database on the Node runtime.
  *
- * The production client uses `bun:sqlite`. This one speaks to `node:sqlite`
- * through the proxy driver so the same schema and the same query code run in
- * both places.
+ * The production client uses `bun:sqlite`. This one runs Drizzle's
+ * synchronous SQLite session over `node:sqlite`, so the same schema, the
+ * same query code and the same transaction semantics run in both places.
  */
 export function createDb(path: string): TestDb {
   const sqlite = new DatabaseSync(path);
-  sqlite.exec("PRAGMA journal_mode = WAL;");
   ensureSchema(sqlite);
 
-  const db = drizzle(
-    async (sql, params, method) => {
-      const stmt = sqlite.prepare(sql);
-      const args = params as never[];
-
-      if (method === "run") {
-        stmt.run(...args);
-        return { rows: [] };
-      }
-
-      if (method === "get") {
-        const row = stmt.get(...args) as Record<string, unknown> | undefined;
-        return { rows: row ? toPositional(stmt, [row])[0] : [] };
-      }
-
-      const rows = stmt.all(...args) as Record<string, unknown>[];
-      return { rows: toPositional(stmt, rows) };
-    },
-    { schema }
-  ) as unknown as Db;
+  const dialect = new SQLiteSyncDialect();
+  const tables = extractTablesRelationalConfig(schema, createTableRelationsHelpers);
+  const relational = {
+    fullSchema: schema,
+    schema: tables.tables,
+    tableNamesMap: tables.tableNamesMap,
+  };
+  const session = new BetterSQLiteSession(
+    syncClient(sqlite) as never,
+    dialect,
+    relational,
+    {}
+  );
+  const db = new BaseSQLiteDatabase("sync", dialect, session, relational) as unknown as Db;
 
   return {
     db,

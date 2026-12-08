@@ -152,6 +152,62 @@ test.describe("triage writes", () => {
     ).toHaveLength(2);
   });
 
+  test("a refused d waits in the banner, and unread from Done withdraws it for good", async ({
+    page,
+  }) => {
+    const deletes = async () =>
+      (await standInRequests()).filter(
+        (r) => r.method === "DELETE" && r.path === "/notifications/threads/n_001"
+      ).length;
+    await scriptStandIn("/notifications/threads/n_001", 500);
+    await page.goto("/");
+    await expect(inboxRows(page)).toHaveCount(30);
+
+    // d on the focused row: it leaves at once, while GitHub refuses the write.
+    await page.keyboard.press("j");
+    await expect(page.locator("#notification-n_001")).toBeFocused();
+    await page.keyboard.press("d");
+    await expect(page.locator("#notification-n_001")).toHaveCount(0);
+    const banner = page.getByText("1 change waiting for GitHub.", { exact: false });
+    await expect(async () => {
+      await page.reload();
+      await expect(banner).toBeVisible({ timeout: 1_000 });
+    }).toPass({ timeout: 15_000 });
+    expect(await deletes()).toBeGreaterThan(0);
+
+    // Unread from the Done view takes the queued write back.
+    await page.goto("/?state=done");
+    await expect(page.locator("#notification-n_001")).toHaveCount(1);
+    await page.getByRole("button", { name: "Actions for Fix flaky login redirect" }).first().click();
+    const unread = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/notifications/bulk") &&
+        response.request().method() === "POST"
+    );
+    await page.getByRole("menu").getByRole("menuitem", { name: /^Mark as unread/ }).click();
+    expect((await unread).status()).toBe(200);
+    await expect(page.locator("#notification-n_001")).toHaveCount(0);
+    await page.reload();
+    await expect(banner).toHaveCount(0);
+    const refused = await deletes();
+
+    // Back online, a sync drains the queue first. The withdrawn write is
+    // not in it, so GitHub never hears about it.
+    await scriptStandIn("/notifications/threads/n_001", null);
+    await page.goto("/?state=unread");
+    await expect(page.locator("#notification-n_001")).toHaveCount(1);
+    const synced = page.waitForResponse(
+      (response) => response.url().endsWith("/api/sync") && response.request().method() === "POST"
+    );
+    await page.getByRole("button", { name: "Refresh inbox from GitHub" }).click();
+    const sync = await synced;
+    expect(sync.status()).toBe(200);
+    expect(await sync.json()).toMatchObject({ queueDepth: 0 });
+    expect(await deletes()).toBe(refused);
+    await expect(page.locator("#notification-n_001")).toHaveCount(1);
+    await expect(banner).toHaveCount(0);
+  });
+
   test("marking a done item unread brings it back and it stays back", async ({ page }) => {
     const bulkPosted = () =>
       page.waitForResponse(

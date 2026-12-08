@@ -10,7 +10,6 @@ import {
   clampFilterWidth,
   loadDrawerWidth,
   loadFilterWidth,
-  parsePaletteLimit,
   previewFallbackKind,
   repoFilterHref,
   saveDrawerWidth,
@@ -73,18 +72,5 @@ describe("repoFilterHref", () => {
 
   test("builds repo-only href from empty search", () => {
     expect(repoFilterHref("", "r1")).toBe("/?repo=r1");
-  });
-});
-
-describe("parsePaletteLimit", () => {
-  test("returns null when absent so inbox stays unbounded", () => {
-    expect(parsePaletteLimit(null)).toBeNull();
-  });
-
-  test("clamps into 1 to 400 and falls back on garbage", () => {
-    expect(parsePaletteLimit("400")).toBe(400);
-    expect(parsePaletteLimit("9999")).toBe(400);
-    expect(parsePaletteLimit("0")).toBe(1);
-    expect(parsePaletteLimit("oops")).toBe(400);
   });
 });

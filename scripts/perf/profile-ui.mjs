@@ -323,6 +323,79 @@ async function traceGc(cdp, fn) {
     .map((e) => e.dur / 1000);
 }
 
+/**
+ * Selects the first repository, then holds Shift and moves the pointer down
+ * the other repository rows on screen, about one row every 50 ms. For each
+ * row entered it measures the time from the pointer event to the painted
+ * frame that shows the row's range preview. Clears the filter afterwards.
+ */
+async function shiftSweep(page) {
+  // The repository list sits below the type, state and age filters.
+  await page.evaluate((section) => document.querySelector(section)?.scrollIntoView({ block: "start" }), REPO_FILTERS);
+  await pause(200);
+  const anchor = page.locator(REPO_BUTTONS).first();
+  const anchorId = await anchor.getAttribute("data-filter-id");
+  await anchor.click();
+  await page.waitForFunction(
+    (id) => document.querySelector(`[data-repo-row="${CSS.escape(id)}"]`)?.getAttribute("aria-pressed") === "true",
+    anchorId
+  );
+  await pause(500);
+  await page.evaluate((section) => document.querySelector(section)?.scrollIntoView({ block: "start" }), REPO_FILTERS);
+  await pause(200);
+  const targets = await page.evaluate(
+    ({ buttons, anchorId }) =>
+      [...document.querySelectorAll(buttons)]
+        .filter((b) => b.getAttribute("data-filter-id") !== anchorId)
+        .map((b) => b.closest("[data-actions-row]").getBoundingClientRect())
+        .filter((r) => r.top >= 0 && r.bottom <= window.innerHeight)
+        .map((r) => ({ x: r.left + r.width / 2, y: r.top + r.height / 2 })),
+    { buttons: REPO_BUTTONS, anchorId }
+  );
+  const box = await anchor.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.evaluate(() => {
+    const perf = window.__perf;
+    perf.longTasks = [];
+    perf.hovers = [];
+    let last = null;
+    const onOver = (event) => {
+      const row = event.target.closest?.("[data-actions-row]");
+      if (!row || row === last) return;
+      last = row;
+      const start = event.timeStamp;
+      // Polled once per frame; the timeout scheduled from the frame that
+      // shows the preview runs after that frame paints.
+      const check = () => {
+        if (row.dataset.preview) setTimeout(() => perf.hovers.push(performance.now() - start), 0);
+        else if (performance.now() - start < 1_000) requestAnimationFrame(check);
+      };
+      requestAnimationFrame(check);
+    };
+    document.addEventListener("mouseover", onOver, true);
+    perf.stopSweep = () => document.removeEventListener("mouseover", onOver, true);
+  });
+  await page.keyboard.down("Shift");
+  for (const { x, y } of targets) {
+    await page.mouse.move(x, y, { steps: 3 });
+    await pause(50);
+  }
+  await pause(300);
+  await page.keyboard.up("Shift");
+  const result = await page.evaluate(() => {
+    window.__perf.stopSweep();
+    return { shown: window.__perf.hovers, longTasks: window.__perf.longTasks.length };
+  });
+  await page.mouse.move(5, 5);
+  await clickUntil(page, {
+    find: `() => document.querySelector('${REPO_FILTERS} button[aria-label="Show all repositories"]')`,
+    snapshot: ROWS_SIGNATURE,
+    ready: ROWS_CHANGED,
+  });
+  await pause(300);
+  return { rows: targets.length, ...result };
+}
+
 // ---------------------------------------------------------------------------
 // The profile
 
@@ -398,6 +471,20 @@ async function profile(page, cdp, baseUrl, payloads, scale) {
   record("SC-003", '"Show all repositories"', showAllMs, "< 100 ms", under(showAllMs, 100));
   const flashes = await page.evaluate(() => window.__perf.skeletonMounts);
   record("SC-003", "<LoadingInbox /> mounts while filtering", flashes, "0", flashes === 0, "count");
+  await pause(300);
+
+  // Shift held while the pointer sweeps down the repository list. Each row
+  // the pointer enters should show its range preview within a frame.
+  const sweep = await shiftSweep(page);
+  const sweepP95 = percentile(sweep.shown, 95);
+  record(
+    "SC-003",
+    `Shift sweep, row preview shown (p95, ${sweep.shown.length} of ${sweep.rows} rows)`,
+    sweepP95,
+    "< 32 ms",
+    under(sweepP95, 32) && sweep.shown.length === sweep.rows
+  );
+  record("SC-003", "Long Tasks during the Shift sweep", sweep.longTasks, "0", sweep.longTasks === 0, "count");
 
   // The preview drawer.
   await page.keyboard.press("Escape");
@@ -424,6 +511,56 @@ async function profile(page, cdp, baseUrl, payloads, scale) {
   }
   const stepP50 = percentile(steps, 50);
   record("SC-007", `drawer step to next item (p50, ${steps.length})`, stepP50, "< 50 ms on prefetch hit", under(stepP50, 50));
+  await page.keyboard.press("Escape");
+  await pause(300);
+
+  // The drawer left open on a pull request with a markdown body and a
+  // comment, then 10 s of reading. Nothing should run on a timer, so the
+  // SC-001 idle budget holds at the same rate: 0 Long Tasks, under 100 ms.
+  const prRow = await page.evaluate((row) => {
+    const li = [...document.querySelectorAll(row)].find((el) =>
+      [...el.querySelectorAll("span, div")].some((b) => b.children.length === 0 && b.textContent === "PR")
+    );
+    li?.focus();
+    return li?.id ?? null;
+  }, ROW);
+  let drawerIdle = null;
+  if (prRow) {
+    await page.keyboard.press("Enter");
+    await drawer.waitFor({ timeout: 10_000 });
+    drawerIdle = await page
+      .waitForFunction(
+        () => {
+          const panel = document.querySelector('[aria-label="Preview drawer"]');
+          return (
+            !!panel &&
+            !panel.querySelector('[aria-label="Loading thread"]') &&
+            [...panel.querySelectorAll("p")].some((p) => p.textContent === "1 comment") &&
+            !!panel.querySelector("li") &&
+            !!panel.querySelector("code")
+          );
+        },
+        null,
+        { timeout: 15_000 }
+      )
+      .then(() => true)
+      .catch(() => null);
+  }
+  if (drawerIdle) {
+    await pause(1_000);
+    await page.evaluate(() => {
+      window.__perf.longTasks = [];
+    });
+    const drawerStart = await taskDurationMs(cdp);
+    await pause(10_000);
+    const drawerTask = (await taskDurationMs(cdp)) - drawerStart;
+    const drawerLong = await page.evaluate(() => window.__perf.longTasks.length);
+    record("SC-001", "Long Tasks in 10 s idle, drawer open on a PR", drawerLong, "0", drawerLong === 0, "count");
+    record("SC-001", "TaskDuration in 10 s idle, drawer open on a PR", drawerTask, "< 100 ms", drawerTask < 100);
+  } else {
+    const why = prRow ? "the PR preview never showed its body and comment" : "no PR row on screen";
+    record("SC-001", `10 s idle with the drawer open (${why})`, null, "measured", false, "count");
+  }
   await page.keyboard.press("Escape");
   await pause(300);
 

@@ -10,13 +10,14 @@ import { E2E_DB_PATH, E2E_NOW, E2E_REPO_ROOT, STANDIN_URL } from "../../playwrig
  * holds an open handle to that file and unlinking it would leave the server
  * reading the old inode. The file itself is never deleted.
  */
-export function resetDatabase(): void {
+export function resetDatabase(options: { extraRows?: number } = {}): void {
   execFileSync("bun", ["run", "scripts/e2e-reset.ts"], {
     cwd: E2E_REPO_ROOT,
     env: {
       ...process.env,
       GHN_DB_PATH: E2E_DB_PATH,
       GHN_NOW: E2E_NOW,
+      GHN_E2E_EXTRA_ROWS: String(options.extraRows ?? 0),
       TZ: "UTC",
     },
     stdio: "pipe",

@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
-import { db } from "../support/db-client.node";
+import { db, sqlite } from "../support/db-client.node";
 import { seedTestDataset } from "../support/fixtures";
 import { startGitHubStandIn, type StandIn } from "../support/github-stand-in";
 import { withEnv } from "../support/test-env";
@@ -9,7 +9,7 @@ import { backgroundDrainsSettled } from "@/lib/background-drain";
 
 vi.mock("@/db/client", async () => {
   const mod = await import("../support/db-client.node");
-  return { db: mod.db };
+  return { db: mod.db, sqlite: mod.sqlite };
 });
 
 /**
@@ -202,6 +202,79 @@ describe("every remote-backed action answers before GitHub does", () => {
     await backgroundDrainsSettled();
     expect(standIn.requests.filter((r) => r.method === "DELETE")).toHaveLength(30);
     expect(await queueRows()).toHaveLength(0);
+  });
+});
+
+describe("the local commit is all or nothing", () => {
+  /** Makes the next statement that matches `pattern` fail. */
+  function failStatement(pattern: RegExp) {
+    const prepare = sqlite.prepare.bind(sqlite);
+    return vi.spyOn(sqlite, "prepare").mockImplementation((sqlText: string) => {
+      if (pattern.test(sqlText)) throw new Error("disk I/O error");
+      return prepare(sqlText);
+    });
+  }
+
+  test("a failed queue write leaves the rows untouched", async () => {
+    const spy = failStatement(/^insert into "writeback_queue"/i);
+    try {
+      const { POST } = await import("@/app/api/notifications/bulk/route");
+      await expect(
+        POST(
+          new Request("http://localhost/api/notifications/bulk", {
+            method: "POST",
+            body: JSON.stringify({ ids: ["n_001", "n_002"], action: "done" }),
+          })
+        )
+      ).rejects.toThrow(/disk I\/O error/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await row("n_001"))?.isDone).toBe(0);
+    expect((await row("n_002"))?.isDone).toBe(0);
+    expect(await queueRows()).toHaveLength(0);
+    expect(standIn.requests).toHaveLength(0);
+  });
+
+  test("a failed unsubscribe leaves no mute behind", async () => {
+    const spy = failStatement(/^insert into "writeback_queue"/i);
+    try {
+      const { POST } = await import("@/app/api/notifications/bulk/route");
+      await expect(
+        POST(
+          new Request("http://localhost/api/notifications/bulk", {
+            method: "POST",
+            body: JSON.stringify({ ids: ["n_001"], action: "unsubscribe" }),
+          })
+        )
+      ).rejects.toThrow();
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await row("n_001"))?.isDone).toBe(0);
+    expect(await db.select().from(mutedSubjects)).toHaveLength(0);
+  });
+
+  test("a failed unread keeps the queued retry with the row", async () => {
+    await bulk({ ids: ["n_001"], action: "done" });
+    await backgroundDrainsSettled();
+    standIn.setScenario("/notifications/threads/n_001", { status: 500 });
+    await bulk({ ids: ["n_002"], action: "done" });
+    const spy = failStatement(/^delete from "writeback_queue"/i);
+    try {
+      const { POST } = await import("@/app/api/notifications/bulk/route");
+      await expect(
+        POST(
+          new Request("http://localhost/api/notifications/bulk", {
+            method: "POST",
+            body: JSON.stringify({ ids: ["n_002"], action: "unread" }),
+          })
+        )
+      ).rejects.toThrow();
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await row("n_002"))?.isDone).toBe(1);
   });
 });
 

@@ -28,8 +28,9 @@ and settings reuse the same states but do not redefine them.
   in both cases.
 - Rhythm: per repo cadence in `lib/digest.ts`. Immediate, weekly, biweekly,
   monthly plus `snoozedUntil`, `nextDueAt`, `lastPromotedAt`. Controls
-  placement only, computed in `app/api/notifications/route.ts`. Never marks
-  anything done.
+  placement only, computed in `lib/notifications-query.ts`: in SQL for the
+  page rows, and once per repository with `isDue` and `isSnoozed` for the
+  facets. Never marks anything done.
 - Promote: set one repo to immediate in `app/page.tsx`. Quiet items surface
   now. Done state untouched.
 - Snooze: hide a repo until a timestamp without changing rhythm. This is
@@ -98,6 +99,13 @@ settled names which layer confirmed.
   quiet placement untouched on every filter.
 - G7: the all view keeps done rows visible. Optimistic done marks them in
   place and never removes them, matching the confirmed server state.
+- G8: paging never skips or repeats a row. The inbox loads the main flow
+  200 rows at a time, and the next page starts after the last row shown
+  (`createdAt`, then id), so rows marked done between pages leave no gap.
+  Every page carries the facets, quiet groups and total of the whole
+  inbox. Optimistic changes apply to every loaded page and to the
+  palette's single page through `lib/notifications-cache.ts`. Select all
+  and the quick selects act on the loaded rows.
 
 ## State transitions
 
@@ -129,8 +137,10 @@ These checks must exist and stay green:
 
 ## Files that own this
 
-- `app/page.tsx`, `lib/queries.ts`, `lib/inbox-state.ts`
-- `app/api/notifications/route.ts`, `app/api/notifications/bulk/route.ts`
+- `app/page.tsx`, `lib/queries.ts`, `lib/inbox-state.ts`,
+  `lib/notifications-cache.ts`
+- `app/api/notifications/route.ts`, `lib/notifications-query.ts`,
+  `app/api/notifications/bulk/route.ts`
 - `app/api/sync/route.ts`, `app/api/thread/sync/route.ts`
 - `lib/sync.ts`, `lib/queue.ts`, `lib/background-drain.ts`, `lib/digest.ts`
 - Pin owns only: `app/repos/page.tsx`, `components/repos/repo-row.tsx`,

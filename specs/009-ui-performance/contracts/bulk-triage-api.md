@@ -19,16 +19,18 @@ Three mutually exclusive target modes are supported:
 
 2. **Single-repository triage** *(existing, preserved for backwards compatibility)*:
    ```json
-   { "repositoryId": "org--repo-0", "action": "done" | "read" }
+   { "repositoryId": "org--repo-0", "action": "done" | "read", "states"?: [...], "types"?: [...], "ages"?: [...] }
    ```
    - Rejects empty `repositoryId` or actions other than `"done" | "read"` with `400`.
 
 3. **Multi-repository batched triage** *(new in PR 3)*:
    ```json
-   { "repositoryIds": ["org--repo-0", "org--repo-1"], "action": "done" | "read" }
+   { "repositoryIds": ["org--repo-0", "org--repo-1"], "action": "done" | "read", "states"?: [...], "types"?: [...], "ages"?: [...] }
    ```
    - Deduplicates non-empty string IDs; rejects empty array or actions other than `"done" | "read"` with `400`.
    - Resolves all actionable notification IDs across every listed repository in a single SQL query (`is_done = 0` for `"done"`, `is_read = 0` for `"read"`), including quiet and unloaded rows.
+
+Both repository forms take the same optional scope as `GET /api/notifications`: `states` (`unread`, `done`), `types` and `ages`. The scope narrows the actionable rows of every listed repository, so a sidebar menu count and its action always agree. A malformed scope field answers `400`; an omitted field, `"all"`, or both states leave that dimension unscoped. The client sends the inbox filters at the moment the user asked, and a confirmation dialog keeps the scope it showed.
 
 ## Response Semantics
 

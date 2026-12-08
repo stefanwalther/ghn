@@ -101,8 +101,10 @@ Where scales are:
 | Check | Spec Criterion | Pass Threshold |
 | --- | --- | --- |
 | 5.2 s idle on `/` | `SC-001` | 0 Long Tasks (>50 ms); total idle TaskDuration < 50 ms |
+| 10 s idle with the drawer open on a PR showing a markdown body and a comment | `SC-001` | 0 Long Tasks; total TaskDuration < 100 ms |
 | 20x paced `j` / `k` & `x` toggle | `SC-002` | p95 < 32 ms |
 | Sidebar filter click & "Show all repositories" | `SC-003` | < 100 ms; 0 `<LoadingInbox />` skeleton mounts |
+| `Shift` held while the pointer sweeps the on-screen repository rows | `SC-003` | Every row entered shows its range preview; p95 pointer event to painted preview < 32 ms; 0 Long Tasks |
 | Single & 10-item `d` mark done + multi-repo bulk done (with 300 ms stand-in latency) | `SC-004` | UI feedback < 50 ms; local settle < 100 ms; follow-up keystrokes unblocked |
 | Cold `/` load & `/settings` -> `/` -> `/repos` -> `/rate-limits` transitions | `SC-005` | Cold load < 500 ms; route transitions < 150 ms |
 | DOM node count & 200-action triage heap trace | `SC-006` | < 4,000 DOM elements; 1 `TooltipProvider`; 0 GC pauses > 100 ms |
@@ -114,6 +116,16 @@ Where scales are:
 ## 6. Manual Smoke Verification Checklist
 
 After PR 4 lands, run a short interactive check against a seeded local server (`make start`):
+
+Each item also has an automated check, so the list stays a quick confirmation by eye rather than the only evidence:
+
+| Item | Automated check |
+| --- | --- |
+| 1. Idle drawer | `perf:ui`, "10 s idle, drawer open on a PR" |
+| 2. `Shift` sweep | `perf:ui`, "Shift sweep, row preview shown" |
+| 3. Row menus | `tests/e2e/row-menus.spec.ts` |
+| 4. Multi-repo done and snooze | `tests/e2e/repo-multi-select.spec.ts` |
+| 5. Refused write withdrawn | `tests/e2e/triage.spec.ts`, "a refused d waits in the banner" |
 
 1. Leave `/` idle for 10 seconds with the preview drawer open on a PR containing markdown and comments; confirm DevTools Performance trace shows zero 1 Hz scripting spikes.
 2. Hold `Shift` and sweep across the sidebar repository list; confirm range preview highlights track the pointer smoothly.

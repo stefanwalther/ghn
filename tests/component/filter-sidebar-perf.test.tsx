@@ -53,8 +53,6 @@ function repoFacets(count: number) {
     quiet: 0,
     pending: 2,
     unread: 1,
-    readable: 1,
-    pendingAll: 2,
     isSnoozed: false,
     rhythm: "immediate",
   }));
@@ -141,6 +139,31 @@ describe("pointer movement over the repository list", () => {
     }
 
     expect(commits.count).toBe(0);
+  });
+
+  // React renders a mouseover update in a later task, which puts the
+  // preview one frame behind the pointer. The row it enters shows its
+  // preview before the event returns, so it paints in the same frame.
+  test("a Shift-held pointer entering a row shows its preview before the event returns", () => {
+    renderSidebar(40);
+    const sidebar = screen.getByRole("region", { name: "Repository filters" }).parentElement!;
+    const rows = [...document.querySelectorAll<HTMLElement>("[data-actions-row]")];
+    const row = rows.find((r) => r.querySelector('[data-filter-id="org--repo-3"]'))!;
+    const actEnvironment = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      // Dispatched directly, as the browser does: no act() to flush it.
+      // React raises the enter from the mouseout of the element left.
+      sidebar.dispatchEvent(
+        new MouseEvent("mouseout", { bubbles: true, shiftKey: true, relatedTarget: row })
+      );
+      row.dispatchEvent(
+        new MouseEvent("mouseover", { bubbles: true, shiftKey: true, relatedTarget: sidebar })
+      );
+      expect(row.dataset.preview).toBe("add");
+    } finally {
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = actEnvironment;
+    }
   });
 });
 

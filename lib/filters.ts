@@ -167,25 +167,35 @@ export function startOfYear(now: number): number {
   return new Date(d.getFullYear(), 0, 1).getTime();
 }
 
-export function matchAge(createdAt: number, now: number, age: AgeFilter): boolean {
+/**
+ * The creation times an age bucket covers: at or after `since` and before
+ * `before`, each bound only when set. The inbox query turns the same bounds
+ * into SQL, so the two can never disagree.
+ */
+export function ageBounds(age: AgeFilter, now: number): { since?: number; before?: number } {
   switch (age) {
     case "all":
-      return true;
+      return {};
     case "older":
-      return now - createdAt > 365 * DAY;
+      return { before: now - 365 * DAY };
     case "year":
-      return createdAt >= startOfYear(now);
+      return { since: startOfYear(now) };
     case "24h":
-      return createdAt >= now - DAY;
+      return { since: now - DAY };
     case "48h":
-      return createdAt >= now - 2 * DAY;
+      return { since: now - 2 * DAY };
     case "7d":
-      return createdAt >= now - 7 * DAY;
+      return { since: now - 7 * DAY };
     case "14d":
-      return createdAt >= now - 14 * DAY;
+      return { since: now - 14 * DAY };
     case "30d":
-      return createdAt >= now - 30 * DAY;
+      return { since: now - 30 * DAY };
   }
+}
+
+export function matchAge(createdAt: number, now: number, age: AgeFilter): boolean {
+  const { since, before } = ageBounds(age, now);
+  return (since === undefined || createdAt >= since) && (before === undefined || createdAt < before);
 }
 
 /**

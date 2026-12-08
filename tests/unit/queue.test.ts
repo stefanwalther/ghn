@@ -3,13 +3,12 @@ import { inArray } from "drizzle-orm";
 import { db } from "../support/db-client.node";
 import { serve } from "../support/http-stub";
 import { notifications, repositories, writebackQueue } from "@/db/schema";
+import { CHUNK_SIZE as QUEUE_CHUNK_SIZE, chunkIds } from "@/lib/batch";
 import {
-  chunkIds,
   drainWritebacks,
   enqueueWritebacks,
   getQueuedThreadIds,
   queueDepth,
-  QUEUE_CHUNK_SIZE,
 } from "@/lib/queue";
 
 const NOW = Date.parse("2026-01-15T12:00:00Z");

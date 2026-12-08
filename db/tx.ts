@@ -1,0 +1,42 @@
+import type { Db } from "@/db/client";
+
+/** The handle a write transaction hands its callback. */
+export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+function isThenable(value: unknown): boolean {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+/**
+ * Runs `work` in one write transaction and returns what it returns.
+ *
+ * The SQLite drivers are synchronous: `work` runs between BEGIN and COMMIT
+ * before this function returns, so it must not await. Build each statement
+ * on `tx` and run it with `.run()`, `.all()` or `.get()`. A thrown error
+ * rolls every statement back. A callback that returns a promise is refused,
+ * because the driver would commit before the promise settled.
+ *
+ * The transaction is IMMEDIATE: it takes the write lock when it starts, so
+ * a writer waits up to the connection's busy timeout for another process
+ * instead of failing when it upgrades a read to a write.
+ *
+ * Do the network calls and the reads a decision needs before the
+ * transaction, or read inside it with `.all()` / `.get()`; keep the
+ * transaction itself short, since it blocks every other writer.
+ */
+export function writeTransaction<T>(db: Db, work: (tx: Tx) => T): T {
+  return db.transaction(
+    (tx) => {
+      const result = work(tx);
+      if (isThenable(result)) {
+        throw new TypeError("writeTransaction callbacks must be synchronous");
+      }
+      return result;
+    },
+    { behavior: "immediate" }
+  );
+}

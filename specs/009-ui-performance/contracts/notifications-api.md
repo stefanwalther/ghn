@@ -73,8 +73,6 @@ All existing fields are preserved; pagination fields (`totalCount`, `nextCursor`
         "quiet": 0,
         "pending": 12,
         "unread": 8,
-        "readable": 8,
-        "pendingAll": 12,
         "isSnoozed": false,
         "rhythm": "immediate"
       }
@@ -85,7 +83,7 @@ All existing fields are preserved; pagination fields (`totalCount`, `nextCursor`
 
 ## Invariants
 
-1. **Full-Backlog Facets on Every Page**: `facets.types`, `facets.repos`, `collapsedSection`, and `totalCount` reflect the complete database matching the filters, never just the current 200-item page.
+1. **Full-Backlog Facets on Every Page**: `facets.types`, `facets.repos`, `collapsedSection`, and `totalCount` reflect the complete database matching the filters, never just the current 200-item page. A repository's `pending` and `unread` counts follow the state, type and age filters (not the repository filter), matching what the repo done and read actions change.
 2. **Deterministic Ordering**: `mainFlow` is ordered strictly by `created_at DESC, id DESC`. Passing `nextCursor` returns strictly subsequent items with zero duplicates and zero gaps even when earlier rows are marked done.
 3. **Exact Placement Parity**: SQL placement (`main` vs `quiet`) matches `isDue()` (`lib/digest.ts`) and `isSnoozed()` (`lib/snooze.ts`) identically:
    - Done rows (`is_done = 1`) always belong to `main` (never `collapsedSection`).

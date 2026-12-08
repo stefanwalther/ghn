@@ -14,10 +14,10 @@ import {
   resolveSubject,
   setSubscriptionIgnored,
 } from "@/lib/github";
+import { mapWithLimit } from "@/lib/batch";
 import {
   applyRemoteDone,
   backfillDueDates,
-  mapWithLimit,
   markRepoUnreachable,
   migrateSeedToLive,
   pruneEmptyRepositories,

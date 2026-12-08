@@ -8,7 +8,7 @@ import {
   hasRepoBulkAgeScope,
   matchesRepoDoneScope,
   sameRepoBulkScope,
-} from "@/lib/queries";
+} from "@/lib/repo-bulk-scope";
 import type { InboxItem } from "@/components/inbox/notification-list";
 
 describe("bulk validation", () => {

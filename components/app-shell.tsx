@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Bell, CircleHelp, ExternalLink, FolderGit2, Gauge, Github, ListOrdered, Search, Settings, Settings2 } from "lucide-react";
+import { Bell, CircleHelp, ExternalLink, FolderGit2, Gauge, Github, ListOrdered, Search, Settings } from "lucide-react";
 import * as React from "react";
 import dynamic from "next/dynamic";
 import { ContributionsChip } from "@/components/contributions-chip";

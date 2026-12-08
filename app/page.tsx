@@ -36,19 +36,22 @@ import {
   BULK_CONFIRM_THRESHOLD,
 } from "@/lib/bulk";
 import {
-  hasRepoBulkAgeScope,
-  matchesRepoDoneScope,
-  sameRepoBulkScope,
+  LOAD_MORE_WITHIN,
+  removeGoneThread,
   useBulkAction,
+  useInfiniteNotifications,
   useMarkRepoDone,
   useMarkRepoRead,
-  useNotifications,
   useSyncFlow,
   useThreadSync,
   useUpdateRepository,
   type BulkMutationBody,
-  type NotificationsResponse,
 } from "@/lib/queries";
+import {
+  hasRepoBulkAgeScope,
+  matchesRepoDoneScope,
+  sameRepoBulkScope,
+} from "@/lib/repo-bulk-scope";
 import { useUIStore } from "@/lib/ui-store";
 import { selectByQuickFilter } from "@/lib/filters";
 import {
@@ -207,9 +210,9 @@ function InboxView() {
       return current;
     });
   }
-  const bulkMutation = useBulkAction(filters);
-  const markRepoDoneMutation = useMarkRepoDone(filters);
-  const markRepoReadMutation = useMarkRepoRead(filters);
+  const bulkMutation = useBulkAction();
+  const markRepoDoneMutation = useMarkRepoDone();
+  const markRepoReadMutation = useMarkRepoRead();
   const {
     syncOne: syncThread,
     syncingIds,
@@ -228,7 +231,7 @@ function InboxView() {
     pollSecs,
   } = sync;
 
-  const notifQuery = useNotifications(filters);
+  const notifQuery = useInfiniteNotifications(filters);
   const serverList = React.useMemo(
     () => notifQuery.data?.mainFlow ?? [],
     [notifQuery.data]
@@ -328,6 +331,38 @@ function InboxView() {
       ? viewIntents
       : pendingRef.current.filter((i) => i.viewKey === shownKey);
   const items = applyPendingIntents(viewSnapshot?.base ?? [], shownIntents, shownKey);
+  // The inbox loads 200 rows at a time. The total covers the rows not
+  // loaded yet; `a` and the quick selects act on the loaded rows only.
+  const hasMore = notifQuery.data?.hasMore === true;
+  const totalCount = hasMore
+    ? Math.max(notifQuery.data?.totalCount ?? 0, items.length)
+    : items.length;
+
+  // The last row the list rendered or the keyboard reached, whichever
+  // reported last. Once it comes within 30 rows of the end, the next page
+  // loads. A ref, so scrolling never re-renders the inbox.
+  const reachedRow = React.useRef(-1);
+  // Measured against the loaded server rows, not the displayed ones: while
+  // triage intents freeze the displayed list, a landed page must not look
+  // like a list that is still short and pull in page after page.
+  const pager = {
+    canLoad:
+      notifQuery.hasNextPage && !notifQuery.isFetching && !notifQuery.isPlaceholderData,
+    length: serverList.length,
+    fetchNextPage: notifQuery.fetchNextPage,
+  };
+  const pagerRef = React.useRef(pager);
+  pagerRef.current = pager;
+  const loadMoreNear = useStableCallback((index?: number) => {
+    if (index !== undefined) reachedRow.current = index;
+    const { canLoad, length, fetchNextPage } = pagerRef.current;
+    if (canLoad && reachedRow.current >= length - LOAD_MORE_WITHIN) void fetchNextPage();
+  });
+  // A page that lands short, or a fetch that blocked the last check, gets
+  // another look once the list settles.
+  React.useEffect(() => {
+    loadMoreNear();
+  }, [loadMoreNear, serverList.length, pager.canLoad]);
 
   React.useEffect(() => {
     if (notifQuery.isError && notifQuery.data) {
@@ -493,11 +528,7 @@ function InboxView() {
         // the snapshot. The snapshot follows cache updates on the next
         // render, but a pending triage intent would freeze it with the gone
         // row still in it, so drop the row here too.
-        client.setQueryData<NotificationsResponse>(notifKey, (old) =>
-          old
-            ? { ...old, mainFlow: old.mainFlow.filter((row) => row.id !== id) }
-            : old
-        );
+        removeGoneThread(client, id);
         setViewSnapshot((prev) =>
           prev && prev.key === viewKey
             ? { key: prev.key, base: prev.base.filter((i) => i.id !== id) }
@@ -973,7 +1004,10 @@ function InboxView() {
     // so the batch succeeds or fails as a whole.
     let body: BulkMutationBody | null = null;
     try {
-      body = await markRepoReadMutation.mutateAsync({ repositoryIds: ids });
+      body = await markRepoReadMutation.mutateAsync({
+        repositoryIds: ids,
+        scope: { states: filters.states, types: filters.types, ages: filters.ages },
+      });
     } catch {
       body = null;
     }
@@ -1012,6 +1046,7 @@ function InboxView() {
   function moveFocus(delta: number) {
     const next = nextFocusIndex(items.length, focusIdx, delta);
     if (next === null) return;
+    loadMoreNear(next);
     setFocusIdx(next);
     requestAnimationFrame(() => listHandle.current?.revealRow(next, { focus: true }));
   }
@@ -1023,6 +1058,7 @@ function InboxView() {
       : (focusIdx ?? -1);
     const baseIdx = currentIdx >= 0 ? currentIdx : delta > 0 ? -1 : items.length;
     const next = Math.min(items.length - 1, Math.max(0, baseIdx + delta));
+    loadMoreNear(next);
     setFocusIdx(next);
     const nextItem = items[next];
     if (nextItem) {
@@ -1047,7 +1083,7 @@ function InboxView() {
 
   const drawerIdx = drawerItem ? items.findIndex((i) => i.id === drawerItem.id) : -1;
   const drawerPositionLabel =
-    drawerItem && drawerIdx >= 0 ? `${drawerIdx + 1} of ${items.length}` : undefined;
+    drawerItem && drawerIdx >= 0 ? `${drawerIdx + 1} of ${totalCount}` : undefined;
 
   React.useEffect(() => {
     if (!drawerItem) return;
@@ -1403,6 +1439,7 @@ function InboxView() {
               <div className="rounded-lg bg-card shadow-sm">
                 <ListToolbar
                   items={items}
+                  totalCount={totalCount}
                   selected={selected}
                   showHints={showHints}
                   onToggleAll={toggleAll}
@@ -1532,6 +1569,7 @@ function InboxView() {
           onQuickSelect={onQuickSelect}
           onMenuAction={onRowMenuAction}
           onOpen={onRowOpen}
+          onReachRow={loadMoreNear}
           hideToolbar
         />
           ) : null}

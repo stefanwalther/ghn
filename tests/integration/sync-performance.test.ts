@@ -9,6 +9,10 @@ import {
 } from "../support/github-stand-in";
 import { withEnv } from "../support/test-env";
 import { notifications, repositories, syncState, writebackQueue } from "@/db/schema";
+import type { GhThread } from "@/lib/github";
+import { drainQueue, enqueueWriteback } from "@/lib/queue";
+import { applyActiveSubjectUpdates } from "@/lib/subject-states";
+import { upsertThreads } from "@/lib/sync";
 
 const ghShell = vi.hoisted(() => ({
   calls: [] as string[],
@@ -382,5 +386,395 @@ describe("sync performance at realistic inbox scale", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+/**
+ * The sync's database write.
+ *
+ * A full sync of a large inbox used to read every notification row and
+ * write one statement at a time, so a 10,000-row sync held the database for
+ * most of a second in many small writes. The upsert now reads only the rows
+ * the listing names, finishes every GitHub call first, and commits all of
+ * its writes in one short transaction.
+ */
+describe("the sync's database write", () => {
+  const T = NOW - 60_000;
+
+  function ghThread(i: number, overrides: Partial<GhThread> = {}): GhThread {
+    const repo = i % 40;
+    return {
+      id: `w_${i}`,
+      unread: i % 3 !== 0,
+      reason: "subscribed",
+      updatedAt: T - i * 1000,
+      subjectTitle: `Change ${i}`,
+      subjectType: "PullRequest",
+      subjectApiUrl: `https://api.github.com/repos/org/w-${repo}/pulls/${i}`,
+      repoFullName: `org/w-${repo}`,
+      repoOwnerLogin: "org",
+      repoHtmlUrl: `https://github.com/org/w-${repo}`,
+      threadUrl: `https://api.github.com/notifications/threads/w_${i}`,
+      ...overrides,
+    };
+  }
+
+  const resolved = async (thread: GhThread) => ({
+    ok: true as const,
+    url: `https://github.com/${thread.repoFullName}/pull/${thread.id}`,
+    state: "open",
+    merged: false,
+  });
+
+  /** Records every statement and transaction boundary, in order. */
+  function trace() {
+    const events: Array<{ kind: "sql" | "begin" | "commit" | "rollback"; text: string; at: number }> = [];
+    const prepare = sqlite.prepare.bind(sqlite);
+    const exec = sqlite.exec.bind(sqlite);
+    const prepareSpy = vi.spyOn(sqlite, "prepare").mockImplementation((text: string) => {
+      events.push({ kind: "sql", text, at: performance.now() });
+      return prepare(text);
+    });
+    const execSpy = vi.spyOn(sqlite, "exec").mockImplementation((text: string) => {
+      const kind = /^BEGIN/i.test(text)
+        ? "begin"
+        : /^COMMIT/i.test(text)
+          ? "commit"
+          : /^ROLLBACK/i.test(text)
+            ? "rollback"
+            : "sql";
+      events.push({ kind, text, at: performance.now() });
+      return exec(text);
+    });
+    return {
+      events,
+      restore() {
+        prepareSpy.mockRestore();
+        execSpy.mockRestore();
+      },
+    };
+  }
+
+  const isWrite = (text: string) => /^\s*(insert|update|delete)\b/i.test(text);
+
+  test("only the listed rows are read, and every write commits in one transaction", async () => {
+    const threads = Array.from({ length: 450 }, (_, i) => ghThread(i));
+    await upsertThreads(db, threads.slice(0, 300), "org", NOW, resolved);
+
+    const t = trace();
+    try {
+      const summary = await upsertThreads(db, threads, "org", NOW, resolved);
+      expect(summary.upserted).toBe(450);
+    } finally {
+      t.restore();
+    }
+    const notificationReads = t.events.filter(
+      (e) => e.kind === "sql" && /^\s*select\b/i.test(e.text) && /from "notifications"/i.test(e.text)
+    );
+    expect(notificationReads.length).toBeGreaterThan(0);
+    for (const read of notificationReads) {
+      expect(read.text).toMatch(/where "notifications"\."id" in \(/i);
+    }
+    expect(t.events.filter((e) => e.kind === "begin")).toHaveLength(1);
+    expect(t.events.filter((e) => e.kind === "commit")).toHaveLength(1);
+    const begin = t.events.findIndex((e) => e.kind === "begin");
+    const commit = t.events.findIndex((e) => e.kind === "commit");
+    const writes = t.events
+      .map((e, index) => ({ ...e, index }))
+      .filter((e) => e.kind === "sql" && isWrite(e.text));
+    expect(writes.length).toBeGreaterThan(0);
+    for (const write of writes) {
+      expect(write.index).toBeGreaterThan(begin);
+      expect(write.index).toBeLessThan(commit);
+    }
+  });
+
+  test("GitHub is asked before the transaction starts", async () => {
+    let inTransaction = false;
+    const exec = sqlite.exec.bind(sqlite);
+    const spy = vi.spyOn(sqlite, "exec").mockImplementation((text: string) => {
+      if (/^BEGIN/i.test(text)) inTransaction = true;
+      if (/^(COMMIT|ROLLBACK)/i.test(text)) inTransaction = false;
+      return exec(text);
+    });
+    const askedDuringTransaction: string[] = [];
+    try {
+      await upsertThreads(
+        db,
+        Array.from({ length: 20 }, (_, i) => ghThread(i)),
+        "org",
+        NOW,
+        async (thread) => {
+          if (inTransaction) askedDuringTransaction.push(thread.id);
+          return resolved(thread);
+        }
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    expect(inTransaction).toBe(false);
+    expect(askedDuringTransaction).toEqual([]);
+  });
+
+  test("a failed write leaves the inbox as it was", async () => {
+    await upsertThreads(db, [ghThread(0)], "org", NOW, resolved);
+    const before = await db.select().from(notifications);
+    const reposBefore = await db.select().from(repositories);
+
+    const prepare = sqlite.prepare.bind(sqlite);
+    let updates = 0;
+    const spy = vi.spyOn(sqlite, "prepare").mockImplementation((text: string) => {
+      if (/^\s*update "notifications"/i.test(text) && ++updates >= 1) {
+        throw new Error("disk I/O error");
+      }
+      return prepare(text);
+    });
+    try {
+      await expect(
+        upsertThreads(
+          db,
+          [ghThread(0, { subjectTitle: "Renamed", updatedAt: T + 5_000 }), ghThread(1), ghThread(2)],
+          "org",
+          NOW,
+          resolved
+        )
+      ).rejects.toThrow(/disk I\/O error/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await db.select().from(notifications)).toEqual(before);
+    expect(await db.select().from(repositories)).toEqual(reposBefore);
+  });
+
+  test("a row marked done while GitHub answered stays done and untouched", async () => {
+    await upsertThreads(db, [ghThread(0)], "org", NOW, resolved);
+    await upsertThreads(
+      db,
+      [ghThread(0, { subjectTitle: "Renamed", updatedAt: T + 5_000 })],
+      "org",
+      NOW,
+      async (thread) => {
+        await db.update(notifications).set({ isDone: 1 }).where(eq(notifications.id, "w_0"));
+        return resolved(thread);
+      }
+    );
+    const [row] = await db.select().from(notifications).where(eq(notifications.id, "w_0"));
+    expect(row).toMatchObject({ isDone: 1, subject: "Change 0" });
+  });
+
+  test("a row marked unread while GitHub answered stays unread", async () => {
+    await upsertThreads(db, [ghThread(0, { unread: false })], "org", NOW, resolved);
+    await upsertThreads(
+      db,
+      [ghThread(0, { unread: false, updatedAt: T + 5_000 })],
+      "org",
+      NOW,
+      async (thread) => {
+        await db
+          .update(notifications)
+          .set({ isRead: 0, localUnread: 1 })
+          .where(eq(notifications.id, "w_0"));
+        return resolved(thread);
+      }
+    );
+    const [row] = await db.select().from(notifications).where(eq(notifications.id, "w_0"));
+    expect(row).toMatchObject({ isRead: 0, localUnread: 1 });
+  });
+
+  test("a failed lookup's retry is recorded in the same transaction", async () => {
+    const t = trace();
+    try {
+      await upsertThreads(db, [ghThread(0)], "org", NOW, async (thread) => ({
+        ok: false as const,
+        url: `https://github.com/${thread.repoFullName}/pull/0`,
+        state: null,
+        merged: null,
+      }));
+    } finally {
+      t.restore();
+    }
+    const [retry] = await db.select().from(syncState);
+    expect(retry?.key).toBe("subjectRetry:w_0");
+    const begin = t.events.findIndex((e) => e.kind === "begin");
+    const commit = t.events.findIndex((e) => e.kind === "commit");
+    const retryWrite = t.events.findIndex(
+      (e) => e.kind === "sql" && /^\s*insert into "sync_state"/i.test(e.text)
+    );
+    expect(retryWrite).toBeGreaterThan(begin);
+    expect(retryWrite).toBeLessThan(commit);
+  });
+
+  test("2,000 changed rows commit in under 100 ms", async () => {
+    const threads = Array.from({ length: 2_000 }, (_, i) => ghThread(i));
+    await upsertThreads(db, threads, "org", NOW, resolved);
+    const changed = threads.map((thread) => ({ ...thread, updatedAt: thread.updatedAt + 30_000 }));
+
+    const t = trace();
+    try {
+      await upsertThreads(db, changed, "org", NOW, resolved);
+    } finally {
+      t.restore();
+    }
+    const begin = t.events.find((e) => e.kind === "begin")!;
+    const commit = t.events.find((e) => e.kind === "commit")!;
+    expect(commit.at - begin.at).toBeLessThan(100);
+  });
+
+  test("a first sync of 2,000 new rows commits in under 100 ms with one insert statement", async () => {
+    const threads = Array.from({ length: 2_000 }, (_, i) => ghThread(i));
+    const t = trace();
+    try {
+      await upsertThreads(db, threads, "org", NOW, resolved);
+    } finally {
+      t.restore();
+    }
+    const begin = t.events.find((e) => e.kind === "begin")!;
+    const commit = t.events.find((e) => e.kind === "commit")!;
+    expect(commit.at - begin.at).toBeLessThan(100);
+    // One prepared statement runs per row; the SQL is not rebuilt per batch.
+    const inserts = t.events.filter(
+      (e) => e.kind === "sql" && /^\s*insert into "notifications"/i.test(e.text)
+    );
+    expect(inserts).toHaveLength(1);
+    expect(await db.$count(notifications)).toBe(2_000);
+  });
+});
+
+/**
+ * The other sync writes that used to commit statement by statement: the
+ * queue drain's results and the subject states. GitHub answers first; the
+ * writes then commit together.
+ */
+describe("the drain and subject refresh writes", () => {
+  /** Every write statement and transaction boundary, in order. */
+  function traceWrites() {
+    const events: string[] = [];
+    const prepare = sqlite.prepare.bind(sqlite);
+    const exec = sqlite.exec.bind(sqlite);
+    const prepareSpy = vi.spyOn(sqlite, "prepare").mockImplementation((text: string) => {
+      if (/^\s*(insert|update|delete)\b/i.test(text)) events.push(text);
+      return prepare(text);
+    });
+    const execSpy = vi.spyOn(sqlite, "exec").mockImplementation((text: string) => {
+      if (/^(BEGIN|COMMIT|ROLLBACK)/i.test(text)) events.push(text.split(" ")[0]!.toUpperCase());
+      return exec(text);
+    });
+    return {
+      events,
+      restore() {
+        prepareSpy.mockRestore();
+        execSpy.mockRestore();
+      },
+      /** Writes that ran outside any transaction. */
+      outside() {
+        let open = false;
+        const loose: string[] = [];
+        for (const event of events) {
+          if (event === "BEGIN") open = true;
+          else if (event === "COMMIT" || event === "ROLLBACK") open = false;
+          else if (!open) loose.push(event);
+        }
+        return loose;
+      },
+    };
+  }
+
+  async function seedPulls(count: number) {
+    await db.insert(repositories).values({
+      id: "acme--web",
+      fullName: "acme/web",
+      ownership: "owned",
+      rhythm: "immediate",
+      createdAt: NOW,
+    });
+    await db.insert(notifications).values(
+      Array.from({ length: count }, (_, i) => ({
+        id: `p_${i}`,
+        repositoryId: "acme--web",
+        subject: `PR ${i}`,
+        subjectType: "PullRequest",
+        subjectState: "open",
+        reason: "author",
+        createdAt: NOW - i,
+        githubUpdatedAt: NOW - i,
+        isRead: 0,
+        sourceUrl: `https://github.com/acme/web/pull/${i + 1}`,
+      }))
+    );
+  }
+
+  test("a drain commits its results in one transaction", async () => {
+    await seedPulls(6);
+    for (let i = 0; i < 6; i += 1) await enqueueWriteback(db, `p_${i}`, "done", null, NOW);
+    const t = traceWrites();
+    let result;
+    try {
+      result = await drainQueue(db, async (threadId) =>
+        Number(threadId.slice(2)) % 2 === 0
+          ? { ok: true as const, data: undefined }
+          : { ok: false as const, reason: "network", status: 500 }
+      );
+    } finally {
+      t.restore();
+    }
+    expect(result).toMatchObject({ processed: 6, succeeded: 3, failed: 3 });
+    expect(t.events.filter((e) => e === "BEGIN")).toHaveLength(1);
+    expect(t.outside()).toEqual([]);
+    const left = await db.select().from(writebackQueue);
+    expect(left.map((r) => r.threadId).sort()).toEqual(["p_1", "p_3", "p_5"]);
+    expect(left.every((r) => r.attempts === 1 && r.lastError === "network")).toBe(true);
+  });
+
+  test("a push withdrawn while GitHub answered is not reported as done", async () => {
+    await seedPulls(2);
+    await enqueueWriteback(db, "p_0", "done", null, NOW);
+    await enqueueWriteback(db, "p_1", "done", null, NOW);
+    const result = await drainQueue(db, async (threadId) => {
+      // Marking the item unread drops its queued push.
+      if (threadId === "p_1") await db.delete(writebackQueue).where(eq(writebackQueue.threadId, "p_1"));
+      return { ok: true as const, data: undefined };
+    });
+    expect(result.succeededItems).toEqual([{ threadId: "p_0", action: "done" }]);
+  });
+
+  test("subject state changes and thread checks commit in transactions", async () => {
+    await seedPulls(4);
+    const rowsById = new Map(
+      Array.from({ length: 4 }, (_, i) => [
+        `p_${i}`,
+        {
+          id: `p_${i}`,
+          subjectType: "PullRequest",
+          subjectState: "open",
+          prMerged: 0,
+          isRead: 0,
+          localUnread: 0,
+          sourceUrl: `https://github.com/acme/web/pull/${i + 1}`,
+        },
+      ])
+    );
+    const states = new Map(
+      [...rowsById.keys()].map((id) => [id, { state: "closed" as const, merged: true }])
+    );
+    const t = traceWrites();
+    let result;
+    try {
+      result = await applyActiveSubjectUpdates(
+        db,
+        TOKEN,
+        { rowsById, states, checked: 4 },
+        { now: NOW, maxThreadChecks: 2 }
+      );
+    } finally {
+      t.restore();
+    }
+    expect(result.updated).toBe(4);
+    expect(t.outside()).toEqual([]);
+    expect(t.events.filter((e) => e === "BEGIN").length).toBeLessThanOrEqual(2);
+    const rows = await db.select().from(notifications);
+    expect(rows.every((r) => r.prMerged === 1 && r.subjectState === "closed")).toBe(true);
+    // Two checks ran against the stand-in, two wait for the next sync.
+    const waiting = (await db.select().from(syncState)).filter((r) => r.key.startsWith("threadCheck:"));
+    expect(waiting.map((r) => r.key).sort()).toEqual(["threadCheck:p_2", "threadCheck:p_3"]);
   });
 });

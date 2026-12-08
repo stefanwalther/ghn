@@ -11,18 +11,68 @@ export interface SqliteLike {
   prepare?(sql: string): { all(...params: unknown[]): unknown[] };
 }
 
-function tableInfo(sqlite: SqliteLike, table: string): string[] {
-  const sql = `PRAGMA table_info(${table})`;
-  const rows = sqlite.query
-    ? sqlite.query(sql).all()
+function queryAll(sqlite: SqliteLike, sql: string, ...params: unknown[]): unknown[] {
+  return sqlite.query
+    ? sqlite.query(sql).all(...params)
     : sqlite.prepare
-      ? sqlite.prepare(sql).all()
+      ? sqlite.prepare(sql).all(...params)
       : [];
-  return rows.map((row) => (row as { name: string }).name);
+}
+
+function tableInfo(sqlite: SqliteLike, table: string): string[] {
+  return queryAll(sqlite, `PRAGMA table_info(${table})`).map(
+    (row) => (row as { name: string }).name
+  );
+}
+
+function indexExists(sqlite: SqliteLike, name: string): boolean {
+  return (
+    queryAll(sqlite, "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", name)
+      .length > 0
+  );
+}
+
+/**
+ * Per-connection settings, applied on every open.
+ *
+ * A connection waits up to five seconds for a lock held by another
+ * connection instead of failing with SQLITE_BUSY at once. WAL lets reads
+ * run while a write is in progress, and NORMAL sync is safe with WAL: a
+ * power cut can lose the last commits but never corrupts the file. The wait
+ * is set first so the switch to WAL waits for locks too.
+ */
+export function configureConnection(sqlite: SqliteLike): void {
+  sqlite.exec("PRAGMA busy_timeout = 5000;");
+  sqlite.exec("PRAGMA journal_mode = WAL;");
+  sqlite.exec("PRAGMA synchronous = NORMAL;");
+}
+
+/**
+ * A subject is muted at most once per repository. Databases from before the
+ * unique index can hold duplicates, so they are removed in the same
+ * transaction that creates the index; once the index exists this is a
+ * lookup.
+ */
+function ensureUniqueMutes(sqlite: SqliteLike): void {
+  if (indexExists(sqlite, "muted_subjects_repo_subject_uniq")) return;
+  sqlite.exec("BEGIN IMMEDIATE;");
+  try {
+    sqlite.exec(`
+DELETE FROM muted_subjects WHERE rowid NOT IN (
+  SELECT MIN(rowid) FROM muted_subjects GROUP BY repository_id, subject
+);
+CREATE UNIQUE INDEX IF NOT EXISTS muted_subjects_repo_subject_uniq
+  ON muted_subjects (repository_id, subject);
+`);
+    sqlite.exec("COMMIT;");
+  } catch (err) {
+    sqlite.exec("ROLLBACK;");
+    throw err;
+  }
 }
 
 export function ensureSchema(sqlite: SqliteLike): void {
-  sqlite.exec("PRAGMA journal_mode = WAL;");
+  configureConnection(sqlite);
   sqlite.exec(`
 CREATE TABLE IF NOT EXISTS repositories (
   id TEXT PRIMARY KEY,
@@ -44,8 +94,6 @@ CREATE TABLE IF NOT EXISTS notifications (
   is_done INTEGER NOT NULL DEFAULT 0,
   source_url TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS notifications_repo_idx ON notifications (repository_id);
-CREATE INDEX IF NOT EXISTS notifications_done_idx ON notifications (is_done);
 CREATE TABLE IF NOT EXISTS muted_subjects (
   repository_id TEXT NOT NULL,
   subject TEXT NOT NULL
@@ -104,4 +152,23 @@ CREATE INDEX IF NOT EXISTS writeback_queue_thread_action_idx
   if (!notifCols.includes("subject_state")) {
     sqlite.exec("ALTER TABLE notifications ADD COLUMN subject_state TEXT");
   }
+  // The inbox reads newest first: by state, by repository, and across both
+  // states. The two single-column indexes these replace are prefixes of
+  // them. The facets count from one covering index, so they never read the
+  // table rows.
+  sqlite.exec(`
+CREATE INDEX IF NOT EXISTS notifications_done_created_idx
+  ON notifications (is_done, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS notifications_repo_done_created_idx
+  ON notifications (repository_id, is_done, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS notifications_created_idx
+  ON notifications (created_at DESC, id DESC);
+DROP INDEX IF EXISTS notifications_repo_read_idx;
+CREATE INDEX IF NOT EXISTS notifications_facets_idx
+  ON notifications (is_done, repository_id, reason, is_read, created_at,
+    subject_type, subject_state, pr_merged, id);
+DROP INDEX IF EXISTS notifications_repo_idx;
+DROP INDEX IF EXISTS notifications_done_idx;
+`);
+  ensureUniqueMutes(sqlite);
 }

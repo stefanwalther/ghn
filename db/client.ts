@@ -33,8 +33,8 @@ if (globalThis.__ghnDb && globalThis.__ghnDbPath === url) {
 
 export const db = cache.get(url, () => {
   const sqlite = new Database(url, { create: true });
+  // Also applies the per-connection settings: WAL, busy timeout, sync mode.
   ensureSchema(sqlite);
-  sqlite.exec("PRAGMA journal_mode = WAL;");
   const created = drizzle(sqlite, { schema });
   globalThis.__ghnDb = created;
   globalThis.__ghnDbPath = url;

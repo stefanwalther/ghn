@@ -1,4 +1,5 @@
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const repositories = sqliteTable(
   "repositories",
@@ -39,8 +40,32 @@ export const notifications = sqliteTable(
     sourceUrl: text("source_url").notNull(),
   },
   (t) => ({
-    repoIdx: index("notifications_repo_idx").on(t.repositoryId),
-    doneIdx: index("notifications_done_idx").on(t.isDone),
+    doneCreatedIdx: index("notifications_done_created_idx").on(
+      t.isDone,
+      sql`${t.createdAt} desc`,
+      sql`${t.id} desc`
+    ),
+    repoDoneCreatedIdx: index("notifications_repo_done_created_idx").on(
+      t.repositoryId,
+      t.isDone,
+      sql`${t.createdAt} desc`,
+      sql`${t.id} desc`
+    ),
+    // The every-state view (and the palette) reads newest first across both.
+    createdIdx: index("notifications_created_idx").on(sql`${t.createdAt} desc`, sql`${t.id} desc`),
+    // Every column the inbox facets read, so counting the whole backlog
+    // never touches the table rows (see inboxFacetQuery).
+    facetsIdx: index("notifications_facets_idx").on(
+      t.isDone,
+      t.repositoryId,
+      t.reason,
+      t.isRead,
+      t.createdAt,
+      t.subjectType,
+      t.subjectState,
+      t.prMerged,
+      t.id
+    ),
   })
 );
 
@@ -74,10 +99,16 @@ export const writebackQueue = sqliteTable(
 export type WritebackItem = typeof writebackQueue.$inferSelect;
 export type NewWritebackItem = typeof writebackQueue.$inferInsert;
 
-export const mutedSubjects = sqliteTable("muted_subjects", {
-  repositoryId: text("repository_id").notNull(),
-  subject: text("subject").notNull(),
-});
+export const mutedSubjects = sqliteTable(
+  "muted_subjects",
+  {
+    repositoryId: text("repository_id").notNull(),
+    subject: text("subject").notNull(),
+  },
+  (t) => ({
+    repoSubjectUniq: uniqueIndex("muted_subjects_repo_subject_uniq").on(t.repositoryId, t.subject),
+  })
+);
 
 export const contributionDays = sqliteTable("contribution_days", {
   date: text("date").primaryKey(),

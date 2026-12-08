@@ -29,6 +29,8 @@ vi.mock("@/db/client", async () => {
  */
 
 interface InboxResponse {
+  totalCount: number;
+  hasMore: boolean;
   mainFlow: Array<{ id: string; isDone: number }>;
   collapsedSection: Array<{ pendingCount: number; isSnoozed: boolean; rhythm: string }>;
   facets: { repos: Array<{ id: string }> };
@@ -106,7 +108,10 @@ describe("a seeded synthetic database", () => {
       const spec = PERF_SCALES[scale];
       await seedSynthetic(db, buildSyntheticDataset(scale, PERF_NOW));
       const inbox = await readInbox();
-      expect(inbox.mainFlow).toHaveLength(spec.mainFlow);
+      // The first page holds 200 rows; the total counts every one of them.
+      expect(inbox.totalCount).toBe(spec.mainFlow);
+      expect(inbox.mainFlow).toHaveLength(Math.min(200, spec.mainFlow));
+      expect(inbox.hasMore).toBe(spec.mainFlow > 200);
       const collapsed = inbox.collapsedSection.reduce((sum, group) => sum + group.pendingCount, 0);
       expect(collapsed).toBe(spec.notifications - spec.mainFlow);
       expect(inbox.collapsedSection.some((group) => group.isSnoozed)).toBe(true);

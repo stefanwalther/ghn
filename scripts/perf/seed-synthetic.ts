@@ -294,6 +294,13 @@ export function syntheticSubjects(dataset: SyntheticDataset): Map<string, unknow
 /** Rows per insert statement, well below SQLite's bound-parameter limit. */
 const INSERT_CHUNK = 400;
 
+/** The repository row of a synthetic repo: `placement` describes the dataset, not a column. */
+function omitPlacement(repo: SyntheticRepo): NewRepository {
+  const row: Partial<SyntheticRepo> = { ...repo };
+  delete row.placement;
+  return row as NewRepository;
+}
+
 /**
  * Replaces the notifications and repositories with the dataset. The sync
  * bookkeeping marks the data as just synced and the one-shot prune as done,
@@ -303,9 +310,9 @@ export async function seedSynthetic(db: Db, dataset: SyntheticDataset): Promise<
   await db.delete(notifications);
   await db.delete(repositories);
   for (let start = 0; start < dataset.repos.length; start += INSERT_CHUNK) {
-    const rows = dataset.repos
+    const rows: NewRepository[] = dataset.repos
       .slice(start, start + INSERT_CHUNK)
-      .map(({ placement: _placement, ...repo }) => repo);
+      .map((repo) => omitPlacement(repo));
     await db.insert(repositories).values(rows);
   }
   for (let start = 0; start < dataset.items.length; start += INSERT_CHUNK) {
