@@ -9,31 +9,42 @@ import {
 
 describe("normalizeFeatureFlags", () => {
   test("defaults to off for missing and malformed payloads", () => {
-    expect(normalizeFeatureFlags(null)).toEqual({ eventQueue: false });
-    expect(normalizeFeatureFlags(undefined)).toEqual({ eventQueue: false });
-    expect(normalizeFeatureFlags("eventQueue")).toEqual({ eventQueue: false });
-    expect(normalizeFeatureFlags(42)).toEqual({ eventQueue: false });
-    expect(normalizeFeatureFlags({})).toEqual({ eventQueue: false });
-    expect(normalizeFeatureFlags({ eventQueue: "yes" })).toEqual({ eventQueue: false });
-    expect(normalizeFeatureFlags({ eventQueue: 1 })).toEqual({ eventQueue: false });
+    expect(normalizeFeatureFlags(null)).toEqual({ eventQueue: false, eventQueueProgressbar: false });
+    expect(normalizeFeatureFlags(undefined)).toEqual({ eventQueue: false, eventQueueProgressbar: false });
+    expect(normalizeFeatureFlags("eventQueue")).toEqual({ eventQueue: false, eventQueueProgressbar: false });
+    expect(normalizeFeatureFlags(42)).toEqual({ eventQueue: false, eventQueueProgressbar: false });
+    expect(normalizeFeatureFlags({})).toEqual({ eventQueue: false, eventQueueProgressbar: false });
+    expect(normalizeFeatureFlags({ eventQueue: "yes" })).toEqual({ eventQueue: false, eventQueueProgressbar: false });
+    expect(normalizeFeatureFlags({ eventQueue: 1 })).toEqual({ eventQueue: false, eventQueueProgressbar: false });
   });
 
   test("accepts an explicit true and drops unknown keys", () => {
-    expect(normalizeFeatureFlags({ eventQueue: true })).toEqual({ eventQueue: true });
+    expect(normalizeFeatureFlags({ eventQueue: true })).toEqual({ eventQueue: true, eventQueueProgressbar: false });
     expect(normalizeFeatureFlags({ eventQueue: true, other: true })).toEqual({
       eventQueue: true,
+      eventQueueProgressbar: false,
     });
+    expect(normalizeFeatureFlags({ eventQueueProgressbar: true })).toEqual({
+      eventQueue: false,
+      eventQueueProgressbar: true,
+    });
+    expect(normalizeFeatureFlags({ eventQueue: true, eventQueueProgressbar: true, other: true })).toEqual(
+      {
+        eventQueue: true,
+        eventQueueProgressbar: true,
+      }
+    );
   });
 
-  test("the default ships with the event queue off", () => {
-    expect(DEFAULT_FEATURE_FLAGS).toEqual({ eventQueue: false });
+  test("the default ships with both flags off", () => {
+    expect(DEFAULT_FEATURE_FLAGS).toEqual({ eventQueue: false, eventQueueProgressbar: false });
   });
 });
 
 describe("loadFeatureFlags without a DOM", () => {
   test("falls back to the default and never throws on save", () => {
-    expect(loadFeatureFlags()).toEqual({ eventQueue: false });
-    expect(() => saveFeatureFlags({ eventQueue: true })).not.toThrow();
+    expect(loadFeatureFlags()).toEqual({ eventQueue: false, eventQueueProgressbar: false });
+    expect(() => saveFeatureFlags({ eventQueue: true, eventQueueProgressbar: true })).not.toThrow();
   });
 });
 
@@ -70,23 +81,32 @@ describe("feature-flags persistence", () => {
     vi.unstubAllGlobals();
   });
 
-  test("round-trips the enabled flag through localStorage", () => {
+  test("round-trips both flags through localStorage", () => {
     installLocalStorage();
-    expect(loadFeatureFlags()).toEqual({ eventQueue: false });
-    saveFeatureFlags({ eventQueue: true });
-    expect(store.get(FEATURE_FLAGS_KEY)).toBe(JSON.stringify({ eventQueue: true }));
-    expect(loadFeatureFlags()).toEqual({ eventQueue: true });
+    expect(loadFeatureFlags()).toEqual({ eventQueue: false, eventQueueProgressbar: false });
+    saveFeatureFlags({ eventQueue: true, eventQueueProgressbar: true });
+    expect(store.get(FEATURE_FLAGS_KEY)).toBe(
+      JSON.stringify({ eventQueue: true, eventQueueProgressbar: true })
+    );
+    expect(loadFeatureFlags()).toEqual({ eventQueue: true, eventQueueProgressbar: true });
+  });
+
+  test("toggling one flag preserves the other", () => {
+    installLocalStorage();
+    saveFeatureFlags({ eventQueue: true, eventQueueProgressbar: false });
+    saveFeatureFlags({ ...loadFeatureFlags(), eventQueueProgressbar: true });
+    expect(loadFeatureFlags()).toEqual({ eventQueue: true, eventQueueProgressbar: true });
   });
 
   test("a corrupt payload reads as the default instead of throwing", () => {
     installLocalStorage();
     store.set(FEATURE_FLAGS_KEY, "{not json");
-    expect(loadFeatureFlags()).toEqual({ eventQueue: false });
+    expect(loadFeatureFlags()).toEqual({ eventQueue: false, eventQueueProgressbar: false });
   });
 
   test("a failed write reports false and keeps the stored value", () => {
     installLocalStorage();
-    saveFeatureFlags({ eventQueue: false });
+    saveFeatureFlags({ eventQueue: false, eventQueueProgressbar: false });
     const failing = {
       ...window.localStorage,
       setItem: () => {
@@ -97,7 +117,7 @@ describe("feature-flags persistence", () => {
       ...(window as unknown as Record<string, unknown>),
       localStorage: failing,
     });
-    expect(saveFeatureFlags({ eventQueue: true })).toBe(false);
-    expect(loadFeatureFlags()).toEqual({ eventQueue: false });
+    expect(saveFeatureFlags({ eventQueue: true, eventQueueProgressbar: true })).toBe(false);
+    expect(loadFeatureFlags()).toEqual({ eventQueue: false, eventQueueProgressbar: false });
   });
 });
