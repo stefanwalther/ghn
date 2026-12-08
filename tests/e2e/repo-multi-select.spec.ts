@@ -1,4 +1,31 @@
+import type { Page } from "@playwright/test";
 import { expect, inboxRows, test } from "./fixtures";
+
+/**
+ * Counts mounts of the full-list loading placeholder from here on. Call it
+ * once the list has loaded, so the first load does not count.
+ */
+async function countLoadingFlashes(page: Page): Promise<() => Promise<number>> {
+  await page.evaluate(() => {
+    const w = window as unknown as { __loadingFlashes: number };
+    w.__loadingFlashes = 0;
+    new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (
+            node instanceof Element &&
+            (node.matches('[aria-label="Loading inbox"]') ||
+              node.querySelector('[aria-label="Loading inbox"]'))
+          ) {
+            w.__loadingFlashes += 1;
+          }
+        }
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+  });
+  return () =>
+    page.evaluate(() => (window as unknown as { __loadingFlashes: number }).__loadingFlashes);
+}
 
 /**
  * The sidebar multi-select journey.
@@ -44,6 +71,8 @@ test.describe("sidebar multi-select", () => {
     const sidebar = page.locator('section[aria-label="Repository filters"]');
     await sidebar.getByRole("button", { name: "Filter by acme/web" }).click();
     await sidebar.getByRole("checkbox", { name: "Select acme/mobile" }).click();
+    await expect(inboxRows(page)).toHaveCount(20);
+    const flashes = await countLoadingFlashes(page);
 
     const patchResponses: string[] = [];
     page.on("response", (response) => {
@@ -64,6 +93,9 @@ test.describe("sidebar multi-select", () => {
 
     await expect(page.getByText("2 repositories snoozed.")).toBeVisible();
     expect(patchResponses).toHaveLength(2);
+    // Snoozed repositories leave the open list, without a loading flash.
+    await expect(inboxRows(page)).toHaveCount(0);
+    expect(await flashes()).toBe(0);
     await expect(page.getByRole("button", { name: /snoozed repositories/i })).toContainText(
       "Snoozed (2)"
     );
@@ -99,6 +131,59 @@ test.describe("sidebar multi-select", () => {
     await confirm.getByRole("button", { name: "Cancel" }).click();
 
     await expect(inboxRows(page)).toHaveCount(before);
+  });
+
+  test("combined done above the threshold, confirmed, clears the rows before the server answers", async ({
+    page,
+  }) => {
+    await page.goto("/");
+
+    const sidebar = page.locator('section[aria-label="Repository filters"]');
+    await sidebar.getByRole("button", { name: "Filter by acme/web" }).click();
+    await sidebar
+      .getByRole("button", { name: "Filter by acme/mobile" })
+      .click({ modifiers: ["Shift"] });
+    await expect(sidebar.getByRole("status").first()).toHaveText(/3 selected/);
+    await expect(inboxRows(page)).toHaveCount(30);
+    const flashes = await countLoadingFlashes(page);
+
+    // Hold the write back, so only a local update can clear the rows.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const bulkBodies: unknown[] = [];
+    await page.route("**/api/notifications/bulk", async (route) => {
+      bulkBodies.push(route.request().postDataJSON());
+      await held;
+      await route.continue();
+    });
+
+    await sidebar
+      .getByRole("button", { name: "Filter by acme/api" })
+      .click({ button: "right" });
+    const menu = page.getByRole("menu", { name: "Actions for 3 repositories" });
+    await menu.getByRole("menuitem", { name: /^Mark all as done/ }).click();
+    const confirm = page.getByRole("alertdialog", { name: "Mark 30 as done?" });
+    await expect(confirm).toBeVisible();
+    await confirm.getByRole("button", { name: "Mark 30 done" }).click();
+
+    await expect(inboxRows(page)).toHaveCount(0);
+    // One request for all three repositories, scoped to the open view.
+    await expect.poll(() => bulkBodies.length).toBe(1);
+    expect(bulkBodies[0]).toEqual({
+      repositoryIds: expect.arrayContaining(["acme--web", "acme--api", "acme--mobile"]),
+      action: "done",
+      states: ["unread"],
+    });
+
+    const answered = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/notifications/bulk") &&
+        response.request().method() === "POST"
+    );
+    release();
+    expect((await answered).status()).toBe(200);
+    await expect(inboxRows(page)).toHaveCount(0);
+    expect(await flashes()).toBe(0);
   });
 
   test("right-click on an unselected row acts on that row only", async ({ page }) => {
