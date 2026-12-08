@@ -1,7 +1,7 @@
 import { and, count, desc, eq, gte, inArray, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@/db/client";
-import { notifications, repositories } from "@/db/schema";
-import { formatDueDate } from "@/lib/digest";
+import { notifications, repositories, type Repository } from "@/db/schema";
+import { formatDueDate, isDue } from "@/lib/digest";
 import { ageBounds, TYPE_FILTERS, type AgeFilter } from "@/lib/filters";
 import { formatSnoozeUntil, isSnoozed } from "@/lib/snooze";
 import type { InboxFilters } from "@/lib/view-state";
@@ -16,7 +16,8 @@ import type { InboxFilters } from "@/lib/view-state";
  * Each predicate here mirrors a pure helper the client uses:
  * `matchesTypeFilter` and `ageBounds` in `lib/filters.ts`, `isDue` in
  * `lib/digest.ts` and `isSnoozed` in `lib/snooze.ts`. The unit tests check
- * the two against each other.
+ * the two against each other. The facets call `isDue` and `isSnoozed`
+ * themselves, once per repository.
  */
 
 /** Rows per page when the caller names no limit. */
@@ -197,6 +198,69 @@ function countWhere(condition: SQL | undefined): SQL<number> {
   return sql<number>`sum(case when ${condition ?? sql`1`} then 1 else 0 end)`.mapWith(Number);
 }
 
+/**
+ * Every stored row matching the state and age filters, counted per
+ * repository, reason and done state in one pass. The repository and type
+ * filters are applied afterwards, because the repository facets ignore the
+ * one and the type facets the other.
+ *
+ * Every column it reads is in `notifications_facets_idx`, and it never joins
+ * the repositories: a row's placement depends only on its done state and its
+ * repository, so `readInboxPage` places each group itself. Exported so the
+ * tests can read its plan.
+ */
+export function inboxFacetQuery(db: Db, { filters, now }: InboxQuery) {
+  const typed = typeCondition(filters.types);
+  return db
+    .select({
+      repositoryId: n.repositoryId,
+      reason: n.reason,
+      isDone: n.isDone,
+      total: count(),
+      pullRequests: countWhere(typePredicate("pull_request")),
+      merged: countWhere(typePredicate("merged")),
+      closed: countWhere(typePredicate("closed")),
+      typed: countWhere(typed),
+      typedUnread: countWhere(and(typed, eq(n.isRead, 0))),
+    })
+    .from(n)
+    .where(and(stateCondition(filters.states), ageCondition(filters.ages, now)))
+    .groupBy(n.repositoryId, n.reason, n.isDone);
+}
+
+/**
+ * The newest matching quiet row of each quiet repository, as a sortable
+ * key: the zero-padded creation time, then the id. The digest groups come
+ * in this order, which is where their first row would sit in the main
+ * flow. Only open rows can be quiet, so it reads just those repositories'
+ * open rows. Exported so the tests can read its plan.
+ */
+export function inboxQuietOrderQuery(db: Db, query: InboxQuery, quietRepositoryIds: string[]) {
+  return db
+    .select({
+      repositoryId: n.repositoryId,
+      newest: sql<string>`max(printf('%020d', ${n.createdAt}) || ${n.id})`,
+    })
+    .from(n)
+    .where(
+      and(
+        eq(n.isDone, 0),
+        inArray(n.repositoryId, quietRepositoryIds),
+        filterConditions(query, "repo")
+      )
+    )
+    .groupBy(n.repositoryId);
+}
+
+/**
+ * Whether a repository's open rows show in the main flow: not snoozed, and
+ * its digest is due. The same rule as `placementMain`, per repository.
+ */
+function showsOpenRows(repo: Repository | undefined, now: number): boolean {
+  if (!repo) return true;
+  return !isSnoozed(repo.snoozedUntil, now) && isDue(repo, now);
+}
+
 export interface InboxPageItem {
   id: string;
   repositoryId: string;
@@ -259,58 +323,50 @@ export async function readInboxPage(
   page: { limit: number; cursor: NotificationCursor | null }
 ): Promise<InboxPage> {
   const { filters, now } = query;
-  const main = placementMain(now);
-  const quiet = sql`NOT ${main}`;
-  const matching = filterConditions(query, "repo");
 
   const repos = await db.select().from(r);
   const reposById = new Map(repos.map((repo) => [repo.id, repo]));
+  const groups = await inboxFacetQuery(db, query);
 
-  // One pass over every row, grouped by repository. The repository facets
-  // ignore the repository filter. The pending and unread counts follow the
-  // other filters, as the repo done and read actions do, so a menu count
-  // always matches what its action changes.
-  const perRepo = await db
-    .select({
-      repositoryId: n.repositoryId,
-      main: countWhere(and(matching, main)),
-      quiet: countWhere(and(matching, quiet)),
-      pending: countWhere(and(matching, eq(n.isDone, 0))),
-      unread: countWhere(and(matching, eq(n.isRead, 0))),
-      quietUnread: countWhere(and(matching, quiet, eq(n.isRead, 0))),
-      // The repository's first quiet row in main flow order, as a sortable
-      // key: the zero-padded creation time, then the id.
-      firstQuiet: sql<
-        string | null
-      >`max(case when ${and(matching, quiet) ?? sql`1`} then printf('%020d', ${n.createdAt}) || ${n.id} end)`,
-    })
-    .from(n)
-    .leftJoin(r, eq(r.id, n.repositoryId))
-    .groupBy(n.repositoryId);
-  const repoStats = new Map(perRepo.map((row) => [row.repositoryId, row]));
+  // The repository facets ignore the repository filter and follow the
+  // others. Their pending and unread counts follow the filters too, as the
+  // repo done and read actions do, so a menu count always matches what its
+  // action changes. The type facets ignore the type filter, follow the
+  // repository filter and count main flow rows only.
+  const repoFilter = filters.repos.length === 0 ? null : new Set(filters.repos);
+  const perRepo = new Map<
+    string,
+    { main: number; quiet: number; pending: number; unread: number; quietUnread: number }
+  >();
+  const reasonCounts = new Map<string, number>();
+  const typeCount: Record<string, number> = { all: 0, pull_request: 0, merged: 0, closed: 0 };
+  for (const group of groups) {
+    const inMain = group.isDone === 1 || showsOpenRows(reposById.get(group.repositoryId), now);
+    const stats = perRepo.get(group.repositoryId) ?? {
+      main: 0,
+      quiet: 0,
+      pending: 0,
+      unread: 0,
+      quietUnread: 0,
+    };
+    if (inMain) {
+      stats.main += group.typed;
+    } else {
+      stats.quiet += group.typed;
+      stats.quietUnread += group.typedUnread;
+    }
+    if (group.isDone === 0) stats.pending += group.typed;
+    stats.unread += group.typedUnread;
+    perRepo.set(group.repositoryId, stats);
 
-  // The type facets ignore the type filter and count main flow rows only.
-  const byReason = await db
-    .select({
-      reason: n.reason,
-      total: count(),
-      pullRequests: countWhere(typePredicate("pull_request")),
-      merged: countWhere(typePredicate("merged")),
-      closed: countWhere(typePredicate("closed")),
-    })
-    .from(n)
-    .leftJoin(r, eq(r.id, n.repositoryId))
-    .where(and(filterConditions(query, "type"), main))
-    .groupBy(n.reason);
-  const reasonCounts = new Map(byReason.map((row) => [row.reason, row.total]));
-  const sum = (pick: (row: (typeof byReason)[number]) => number) =>
-    byReason.reduce((total, row) => total + pick(row), 0);
-  const typeCount: Record<string, number> = {
-    all: sum((row) => row.total),
-    pull_request: sum((row) => row.pullRequests),
-    merged: sum((row) => row.merged),
-    closed: sum((row) => row.closed),
-  };
+    if (inMain && (repoFilter === null || repoFilter.has(group.repositoryId))) {
+      typeCount.all! += group.total;
+      typeCount.pull_request! += group.pullRequests;
+      typeCount.merged! += group.merged;
+      typeCount.closed! += group.closed;
+      reasonCounts.set(group.reason, (reasonCounts.get(group.reason) ?? 0) + group.total);
+    }
+  }
 
   const facets: InboxFacets = {
     types: TYPE_FILTERS.map((t) => ({
@@ -319,7 +375,7 @@ export async function readInboxPage(
       count: typeCount[t.value] ?? reasonCounts.get(t.value) ?? 0,
     })),
     repos: repos.map((repo) => {
-      const stats = repoStats.get(repo.id);
+      const stats = perRepo.get(repo.id);
       return {
         id: repo.id,
         fullName: repo.fullName,
@@ -333,25 +389,36 @@ export async function readInboxPage(
     }),
   };
 
-  // The repository filter applies per group, so the groups that pass it give
-  // the main flow total and the quiet digest groups.
-  const repoFilter = filters.repos.length === 0 ? null : new Set(filters.repos);
-  const inView = perRepo.filter((row) => repoFilter === null || repoFilter.has(row.repositoryId));
-  const totalCount = inView.reduce((total, row) => total + row.main, 0);
+  // The repository filter applies per repository, so the repositories that
+  // pass it give the main flow total and the quiet digest groups. The
+  // groups come in the order of their newest quiet row.
+  const inView = [...perRepo].filter(([id]) => repoFilter === null || repoFilter.has(id));
+  const totalCount = inView.reduce((total, [, stats]) => total + stats.main, 0);
+  const quietInView = inView.filter(([, stats]) => stats.quiet > 0);
+  const newestQuiet = new Map(
+    quietInView.length === 0
+      ? []
+      : (
+          await inboxQuietOrderQuery(
+            db,
+            query,
+            quietInView.map(([id]) => id)
+          )
+        ).map((row) => [row.repositoryId, row.newest])
+  );
 
-  const collapsedSection: InboxDigestGroup[] = inView
-    .filter((row) => row.quiet > 0)
-    .sort((a, b) => ((a.firstQuiet ?? "") < (b.firstQuiet ?? "") ? 1 : -1))
-    .map((row) => {
-      const repo = reposById.get(row.repositoryId);
+  const collapsedSection: InboxDigestGroup[] = quietInView
+    .sort(([a], [b]) => ((newestQuiet.get(a) ?? "") < (newestQuiet.get(b) ?? "") ? 1 : -1))
+    .map(([repositoryId, stats]) => {
+      const repo = reposById.get(repositoryId);
       return {
-        repositoryId: row.repositoryId,
-        repositoryName: repo?.fullName ?? row.repositoryId,
+        repositoryId,
+        repositoryName: repo?.fullName ?? repositoryId,
         rhythm: repo?.rhythm ?? "weekly",
         nextDueAt: repo?.nextDueAt ?? null,
         nextDueLabel: formatDueDate(repo?.nextDueAt ?? null),
-        pendingCount: row.quiet,
-        unreadCount: row.quietUnread,
+        pendingCount: stats.quiet,
+        unreadCount: stats.quietUnread,
         items: [],
         isSnoozed: repo ? isSnoozed(repo.snoozedUntil, now) : false,
         snoozeLabel: formatSnoozeUntil(repo?.snoozedUntil ?? null, now),

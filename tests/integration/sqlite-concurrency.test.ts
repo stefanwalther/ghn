@@ -116,19 +116,22 @@ describe("every connection", () => {
     expect(pragma(sqlite, "synchronous")).toBe(1);
   });
 
-  test("the inbox order and the repository filters have their indexes", () => {
+  test("the inbox order, the repository filters and the facets have their indexes", () => {
     const { sqlite } = connect();
     const names = indexes(sqlite, "notifications").map((i) => i.name);
     expect(names).toEqual(
       expect.arrayContaining([
         "notifications_done_created_idx",
         "notifications_repo_done_created_idx",
-        "notifications_repo_read_idx",
+        "notifications_created_idx",
+        "notifications_facets_idx",
       ])
     );
-    // The single-column indexes are prefixes of the composite ones.
+    // The single-column indexes are prefixes of the composite ones, and the
+    // repository read index served a count the facets no longer have.
     expect(names).not.toContain("notifications_repo_idx");
     expect(names).not.toContain("notifications_done_idx");
+    expect(names).not.toContain("notifications_repo_read_idx");
   });
 });
 

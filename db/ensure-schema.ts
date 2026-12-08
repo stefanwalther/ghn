@@ -152,15 +152,21 @@ CREATE INDEX IF NOT EXISTS writeback_queue_thread_action_idx
   if (!notifCols.includes("subject_state")) {
     sqlite.exec("ALTER TABLE notifications ADD COLUMN subject_state TEXT");
   }
-  // The inbox reads newest first, by state and by repository. The two
-  // single-column indexes these replace are prefixes of them.
+  // The inbox reads newest first: by state, by repository, and across both
+  // states. The two single-column indexes these replace are prefixes of
+  // them. The facets count from one covering index, so they never read the
+  // table rows.
   sqlite.exec(`
 CREATE INDEX IF NOT EXISTS notifications_done_created_idx
   ON notifications (is_done, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS notifications_repo_done_created_idx
   ON notifications (repository_id, is_done, created_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS notifications_repo_read_idx
-  ON notifications (repository_id, is_read);
+CREATE INDEX IF NOT EXISTS notifications_created_idx
+  ON notifications (created_at DESC, id DESC);
+DROP INDEX IF EXISTS notifications_repo_read_idx;
+CREATE INDEX IF NOT EXISTS notifications_facets_idx
+  ON notifications (is_done, repository_id, reason, is_read, created_at,
+    subject_type, subject_state, pr_merged, id);
 DROP INDEX IF EXISTS notifications_repo_idx;
 DROP INDEX IF EXISTS notifications_done_idx;
 `);

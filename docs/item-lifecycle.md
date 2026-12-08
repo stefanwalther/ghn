@@ -28,8 +28,9 @@ and settings reuse the same states but do not redefine them.
   in both cases.
 - Rhythm: per repo cadence in `lib/digest.ts`. Immediate, weekly, biweekly,
   monthly plus `snoozedUntil`, `nextDueAt`, `lastPromotedAt`. Controls
-  placement only, computed in SQL in `lib/notifications-query.ts`. Never
-  marks anything done.
+  placement only, computed in `lib/notifications-query.ts`: in SQL for the
+  page rows, and once per repository with `isDue` and `isSnoozed` for the
+  facets. Never marks anything done.
 - Promote: set one repo to immediate in `app/page.tsx`. Quiet items surface
   now. Done state untouched.
 - Snooze: hide a repo until a timestamp without changing rhythm. This is

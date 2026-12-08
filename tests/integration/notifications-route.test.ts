@@ -6,7 +6,11 @@ import { withEnv } from "../support/test-env";
 import { notifications, repositories, syncState, writebackQueue } from "@/db/schema";
 import { writeSyncState } from "@/lib/sync";
 import { buildSeedNotifications } from "@/lib/seed-data";
-import { inboxPageQuery } from "@/lib/notifications-query";
+import {
+  inboxFacetQuery,
+  inboxPageQuery,
+  inboxQuietOrderQuery,
+} from "@/lib/notifications-query";
 import { parseInboxFilters } from "@/lib/view-state";
 
 vi.mock("@/db/client", async () => {
@@ -714,5 +718,66 @@ describe("the page query plan", () => {
     const detail = plan("repo=acme--web");
     expect(detail).toMatch(/notifications USING (COVERING )?INDEX notifications_repo_done_created_idx \(repository_id=\? AND is_done=\? AND \(created_at,id\)<\(\?,\?\)\)/);
     expect(detail).not.toContain("TEMP B-TREE");
+  });
+
+  // The palette reads every state, so this view must not sort the backlog.
+  test("every state walks the created index in order", () => {
+    const detail = plan("state=all");
+    expect(detail).toMatch(/notifications USING (COVERING )?INDEX notifications_created_idx \(\(created_at,id\)<\(\?,\?\)\)/);
+    expect(detail).not.toContain("TEMP B-TREE");
+  });
+});
+
+describe("the facet query plan", () => {
+  function plan(query: string): string {
+    const built = inboxFacetQuery(db, {
+      filters: parseInboxFilters(new URLSearchParams(query)),
+      now: NOW,
+    }).toSQL();
+    const rows = sqlite
+      .prepare(`EXPLAIN QUERY PLAN ${built.sql}`)
+      .all(...(built.params as never[])) as Array<{ detail: string }>;
+    return rows.map((row) => row.detail).join("\n");
+  }
+
+  // Every column the facets read is in one index, so counting the whole
+  // backlog never touches the table rows or the repositories.
+  test.each([
+    ["the open inbox", ""],
+    ["every state", "state=all"],
+    ["a type", "type=pull_request"],
+    ["one repository", "repo=acme--web"],
+  ])("%s counts from the facet index alone", (_name, query) => {
+    const detail = plan(query);
+    expect(detail).toMatch(/notifications USING COVERING INDEX notifications_facets_idx/);
+    expect(detail).not.toContain("repositories");
+    expect(detail).not.toContain("TEMP B-TREE");
+  });
+
+  // A recent age range can seek the created index instead, which SQLite
+  // picks when the range is narrow. Either way it never joins.
+  test("an age counts without the repositories", () => {
+    const detail = plan("type=pull_request&age=7d");
+    expect(detail).toMatch(/notifications USING (COVERING )?INDEX notifications_(facets|done_created)_idx/);
+    expect(detail).not.toContain("repositories");
+  });
+});
+
+describe("the quiet order query plan", () => {
+  test("it reads only the quiet repositories' rows from the facet index", () => {
+    const built = inboxQuietOrderQuery(
+      db,
+      { filters: parseInboxFilters(new URLSearchParams("")), now: NOW },
+      ["acme--web", "acme--api"]
+    ).toSQL();
+    const detail = (
+      sqlite
+        .prepare(`EXPLAIN QUERY PLAN ${built.sql}`)
+        .all(...(built.params as never[])) as Array<{ detail: string }>
+    )
+      .map((row) => row.detail)
+      .join("\n");
+    expect(detail).toMatch(/notifications USING COVERING INDEX notifications_facets_idx \(is_done=\? AND repository_id=\?\)/);
+    expect(detail).not.toContain("repositories");
   });
 });

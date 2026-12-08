@@ -26,7 +26,10 @@ Existing columns remain unchanged: `id` (PK), `repository_id` (FK -> `repositori
 | `notifications_done_idx` *(existing)* | `(is_done)` | Legacy state scans |
 | `notifications_done_created_idx` *(new)* | `(is_done, created_at DESC, id DESC)` | Default unread/done paginated `ORDER BY created_at DESC, id DESC` without filesort |
 | `notifications_repo_done_created_idx` *(new)* | `(repository_id, is_done, created_at DESC, id DESC)` | Repo-filtered paginated inbox & repo-wide Done ID resolution |
-| `notifications_repo_read_idx` *(new)* | `(repository_id, is_read)` | Repo-wide Read ID resolution & repo-wide `readable` facet count |
+| `notifications_created_idx` *(new)* | `(created_at DESC, id DESC)` | Every-state paginated inbox and the command palette, without filesort |
+| `notifications_facets_idx` *(new)* | `(is_done, repository_id, reason, is_read, created_at, subject_type, subject_state, pr_merged, id)` | Covering index for the full-backlog facets: one pass, no table rows, no join |
+
+`notifications_repo_read_idx` on `(repository_id, is_read)` was planned for the repo-wide `readable` count. That count went away when repo done and read became filter-scoped, so the index is not created and an existing one is dropped.
 
 ### `muted_subjects` Table (existing columns, new uniqueness constraint)
 

@@ -51,7 +51,21 @@ export const notifications = sqliteTable(
       sql`${t.createdAt} desc`,
       sql`${t.id} desc`
     ),
-    repoReadIdx: index("notifications_repo_read_idx").on(t.repositoryId, t.isRead),
+    // The every-state view (and the palette) reads newest first across both.
+    createdIdx: index("notifications_created_idx").on(sql`${t.createdAt} desc`, sql`${t.id} desc`),
+    // Every column the inbox facets read, so counting the whole backlog
+    // never touches the table rows (see inboxFacetQuery).
+    facetsIdx: index("notifications_facets_idx").on(
+      t.isDone,
+      t.repositoryId,
+      t.reason,
+      t.isRead,
+      t.createdAt,
+      t.subjectType,
+      t.subjectState,
+      t.prMerged,
+      t.id
+    ),
   })
 );
 
