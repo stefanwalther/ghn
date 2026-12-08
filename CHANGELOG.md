@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.0](https://github.com/stefanwalther/ghn/compare/ghn-v0.17.1...ghn-v0.18.0) (2026-12-08)
+
+
+### Features
+
+* **queue:** add experimental event-queue progressbar ([#170](https://github.com/stefanwalther/ghn/issues/170)) ([fdd27b8](https://github.com/stefanwalther/ghn/commit/fdd27b89699d4cc46ed7cddb002d0443d5116696))
+
 ## [0.17.1](https://github.com/stefanwalther/ghn/compare/ghn-v0.17.0...ghn-v0.17.1) (2026-12-07)
 
 
