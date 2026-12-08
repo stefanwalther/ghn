@@ -86,6 +86,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/query-keys";
 import { selectionKey } from "@/lib/list-selection";
+import { cn } from "@/lib/utils";
 
 // The preview drawer (markdown, checks, comments) loads the first time a
 // thread opens, not with the inbox.
@@ -149,14 +150,27 @@ function InboxView() {
   const [sidebarReady, setSidebarReady] = React.useState(false);
   const [resizingSidebar, setResizingSidebar] = React.useState(false);
   const [handleVisible, setHandleVisible] = React.useState(false);
-  const sidebarRef = React.useRef<HTMLElement>(null);
+  const handleHoveredRef = React.useRef(false);
+  const handleFocusedRef = React.useRef(false);
   const listHandle = React.useRef<NotificationListHandle>(null);
-  const sidebarDraggingRef = React.useRef(false);
+  const sidebarDragStartRef = React.useRef<{ clientX: number; width: number } | null>(null);
 
   useIsomorphicLayoutEffect(() => {
     setSidebarWidth(loadFilterWidth());
     setSidebarReady(true);
   }, []);
+
+  React.useEffect(() => {
+    if (!resizingSidebar) return;
+    const prevUserSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "ew-resize";
+    return () => {
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.cursor = prevCursor;
+    };
+  }, [resizingSidebar]);
 
   // Remembered filters: a bare entry (empty query) restores the last
   // explicit set via replace so shared links keep working. Every explicit
@@ -195,16 +209,31 @@ function InboxView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
 
-  function resizeSidebarTo(clientX: number): void {
-    const left = sidebarRef.current?.getBoundingClientRect().left ?? 0;
-    setSidebarWidth(clampFilterWidth(clientX - left));
+  function resizeSidebarByDelta(clientX: number): void {
+    const start = sidebarDragStartRef.current;
+    if (!start) return;
+    setSidebarWidth(clampFilterWidth(start.width + (clientX - start.clientX)));
   }
 
-  function endSidebarResize(): void {
-    if (!sidebarDraggingRef.current) return;
-    sidebarDraggingRef.current = false;
+  function endSidebarResize(e: React.PointerEvent<HTMLDivElement>): void {
+    if (!sidebarDragStartRef.current) return;
+    sidebarDragStartRef.current = null;
     setResizingSidebar(false);
-    setHandleVisible(false);
+    if (e.type === "pointercancel") {
+      handleHoveredRef.current = false;
+    } else {
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        handleHoveredRef.current =
+          e.clientX >= rect.left &&
+          e.clientX <= rect.right &&
+          e.clientY >= rect.top &&
+          e.clientY <= rect.bottom;
+      }
+    }
+    if (!handleHoveredRef.current && !handleFocusedRef.current) {
+      setHandleVisible(false);
+    }
     setSidebarWidth((current) => {
       saveFilterWidth(current);
       return current;
@@ -1332,9 +1361,8 @@ function InboxView() {
       </div>
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
         <aside
-          ref={sidebarRef}
           aria-label="Inbox filters"
-          className="filter-aside relative w-full shrink-0 overflow-x-hidden lg:sticky lg:top-2 lg:max-h-[calc(100vh-1rem)] lg:w-[var(--filter-w)] lg:self-start lg:overflow-y-auto"
+          className="filter-aside relative w-full shrink-0 lg:sticky lg:top-2 lg:w-[var(--filter-w)] lg:self-start"
           style={
             {
               "--filter-w": `${sidebarWidth}px`,
@@ -1342,34 +1370,39 @@ function InboxView() {
             } as React.CSSProperties
           }
         >
-          <FilterSidebar
-            types={typeFacets}
-            activeType={filters.types}
-            repos={repoFacets}
-            activeRepo={filters.repos}
-            onTypesChange={setTypeSelection}
-            onReposChange={setRepoSelection}
-            repoFilter={repoListFilter}
-            onRepoFilterChange={setRepoListFilter}
-            onSnooze={snoozeRepo}
-            snoozeDisabled={updateRepo.isPending}
-            onRhythm={setRhythm}
-            rhythmDisabled={updateRepo.isPending}
-            onMarkAllDone={markRepoDone}
-            markAllDoneBusy={markAllDoneBusy}
-            busyRepoIds={pendingRepos}
-            onMarkAllRead={markRepoRead}
-            markAllReadBusy={markAllReadBusy}
-            onCopied={handleRepoCopied}
-            onBulkSnooze={bulkSnooze}
-            onBulkRhythm={bulkRhythm}
-            onBulkDone={bulkDone}
-            onBulkRead={bulkRead}
-            onBulkCopied={handleBulkCopied}
-            quietGroups={collapsed}
-            quietActive={quietView}
-            onQuietView={showQuietDigests}
-          />
+          <div
+            data-sidebar-scroll
+            className="subtle-scrollbar overflow-x-hidden lg:max-h-[calc(100vh-1rem)] lg:overflow-y-auto"
+          >
+            <FilterSidebar
+              types={typeFacets}
+              activeType={filters.types}
+              repos={repoFacets}
+              activeRepo={filters.repos}
+              onTypesChange={setTypeSelection}
+              onReposChange={setRepoSelection}
+              repoFilter={repoListFilter}
+              onRepoFilterChange={setRepoListFilter}
+              onSnooze={snoozeRepo}
+              snoozeDisabled={updateRepo.isPending}
+              onRhythm={setRhythm}
+              rhythmDisabled={updateRepo.isPending}
+              onMarkAllDone={markRepoDone}
+              markAllDoneBusy={markAllDoneBusy}
+              busyRepoIds={pendingRepos}
+              onMarkAllRead={markRepoRead}
+              markAllReadBusy={markAllReadBusy}
+              onCopied={handleRepoCopied}
+              onBulkSnooze={bulkSnooze}
+              onBulkRhythm={bulkRhythm}
+              onBulkDone={bulkDone}
+              onBulkRead={bulkRead}
+              onBulkCopied={handleBulkCopied}
+              quietGroups={collapsed}
+              quietActive={quietView}
+              onQuietView={showQuietDigests}
+            />
+          </div>
           <HintTooltip label="Drag to resize filters sidebar (double-click to reset)" side="right">
             <div
               role="separator"
@@ -1379,49 +1412,66 @@ function InboxView() {
               aria-valuemin={FILTER_MIN_WIDTH}
               aria-valuemax={FILTER_MAX_WIDTH}
               tabIndex={0}
-              className="absolute top-0 bottom-0 -right-2 hidden w-4 cursor-ew-resize touch-none focus-visible:outline-none lg:block"
-              onMouseEnter={() => setHandleVisible(true)}
-            onMouseLeave={() => {
-              if (!sidebarDraggingRef.current) setHandleVisible(false);
-            }}
-            onFocus={() => setHandleVisible(true)}
-            onBlur={() => {
-              if (!sidebarDraggingRef.current) setHandleVisible(false);
-            }}
-            onPointerDown={(e) => {
-              sidebarDraggingRef.current = true;
-              setResizingSidebar(true);
-              e.currentTarget.setPointerCapture(e.pointerId);
-              resizeSidebarTo(e.clientX);
-            }}
-            onPointerMove={(e) => {
-              if (sidebarDraggingRef.current) resizeSidebarTo(e.clientX);
-            }}
-            onPointerUp={endSidebarResize}
-            onPointerCancel={endSidebarResize}
-            onDoubleClick={() => {
-              setSidebarWidth(FILTER_DEFAULT_WIDTH);
-              saveFilterWidth(FILTER_DEFAULT_WIDTH);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-                e.preventDefault();
-                const next = clampFilterWidth(
-                  sidebarWidth + (e.key === "ArrowRight" ? 16 : -16)
-                );
-                setSidebarWidth(next);
-                saveFilterWidth(next);
-              }
-            }}
-          >
-            <span
-              aria-hidden
-              style={{
-                opacity: resizingSidebar || handleVisible ? 1 : 0,
-                transition: "opacity 150ms",
+              data-resizing={resizingSidebar ? "true" : undefined}
+              className="absolute inset-y-0 left-full z-10 hidden w-4 cursor-ew-resize touch-none select-none focus-visible:outline-none lg:flex lg:items-center lg:justify-center"
+              onMouseEnter={() => {
+                handleHoveredRef.current = true;
+                setHandleVisible(true);
               }}
-              className="absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 bg-ring"
-            />
+              onMouseLeave={() => {
+                handleHoveredRef.current = false;
+                if (!sidebarDragStartRef.current && !handleFocusedRef.current) {
+                  setHandleVisible(false);
+                }
+              }}
+              onFocus={() => {
+                handleFocusedRef.current = true;
+                setHandleVisible(true);
+              }}
+              onBlur={() => {
+                handleFocusedRef.current = false;
+                if (!sidebarDragStartRef.current && !handleHoveredRef.current) {
+                  setHandleVisible(false);
+                }
+              }}
+              onMouseDown={(e) => e.preventDefault()}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                sidebarDragStartRef.current = { clientX: e.clientX, width: sidebarWidth };
+                setResizingSidebar(true);
+                e.currentTarget.setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                if (sidebarDragStartRef.current) resizeSidebarByDelta(e.clientX);
+              }}
+              onPointerUp={endSidebarResize}
+              onPointerCancel={endSidebarResize}
+              onDoubleClick={() => {
+                setSidebarWidth(FILTER_DEFAULT_WIDTH);
+                saveFilterWidth(FILTER_DEFAULT_WIDTH);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                  e.preventDefault();
+                  const next = clampFilterWidth(
+                    sidebarWidth + (e.key === "ArrowRight" ? 16 : -16)
+                  );
+                  setSidebarWidth(next);
+                  saveFilterWidth(next);
+                }
+              }}
+            >
+              <span
+                aria-hidden
+                style={{
+                  opacity: resizingSidebar || handleVisible ? 1 : 0,
+                  transition: "opacity 150ms, background-color 150ms",
+                }}
+                className={cn(
+                  "pointer-events-none h-full rounded-full",
+                  resizingSidebar ? "w-[3px] bg-ring" : "w-0.5 bg-ring/75"
+                )}
+              />
             </div>
           </HintTooltip>
         </aside>
