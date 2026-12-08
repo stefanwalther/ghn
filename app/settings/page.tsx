@@ -8,7 +8,7 @@ import { ThemePicker } from "@/components/theme-picker";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { LoadingSettingsSection } from "@/components/inbox/empty-states";
 import { formatDatabaseSize } from "@/lib/format-database-size";
-import { useEventQueueEnabled } from "@/lib/feature-flags";
+import { useEventQueueEnabled, useEventQueueProgressbarEnabled } from "@/lib/feature-flags";
 import { useSettingsDatabase, useSettingsGithub } from "@/lib/queries";
 
 function StatusDot({ ok }: { ok: boolean }) {
@@ -37,6 +37,10 @@ export default function SettingsPage() {
   const githubQuery = useSettingsGithub();
   const { enabled: eventQueueEnabled, setEnabled: setEventQueueEnabled, mounted: flagsMounted } =
     useEventQueueEnabled();
+  const {
+    enabled: progressbarEnabled,
+    setEnabled: setProgressbarEnabled,
+  } = useEventQueueProgressbarEnabled();
   const refreshing = databaseQuery.isFetching || githubQuery.isFetching;
   const initialLoading = databaseQuery.isPending && githubQuery.isPending;
 
@@ -90,7 +94,7 @@ export default function SettingsPage() {
             Unfinished or diagnostic UI. Stored in this browser, off by default.
           </CardDescription>
         </CardHeader>
-        <CardContent>
+        <CardContent className="flex flex-col gap-4">
           <label className="flex cursor-pointer items-start gap-3">
             <Checkbox
               checked={flagsMounted ? eventQueueEnabled : false}
@@ -103,6 +107,21 @@ export default function SettingsPage() {
               <span className="block text-sm text-muted-foreground">
                 Show an Event queue entry in the menu for the pending
                 writebacks waiting to retry against GitHub.
+              </span>
+            </span>
+          </label>
+          <label className="flex cursor-pointer items-start gap-3">
+            <Checkbox
+              checked={flagsMounted ? progressbarEnabled : false}
+              onChange={(e) => setProgressbarEnabled(e.target.checked)}
+              aria-label="Show the event queue progressbar"
+              className="mt-0.5"
+            />
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium">Event queue progressbar</span>
+              <span className="block text-sm text-muted-foreground">
+                Show a 3px progress bar on top reflecting how many event
+                queue rows wait for their retry against GitHub.
               </span>
             </span>
           </label>

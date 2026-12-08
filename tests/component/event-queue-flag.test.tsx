@@ -103,6 +103,7 @@ describe("event queue feature flag", () => {
     expect(checkbox.checked).toBe(true);
     expect(JSON.parse(localStorage.getItem(FEATURE_FLAGS_KEY) ?? "{}")).toEqual({
       eventQueue: true,
+      eventQueueProgressbar: false,
     });
   });
 
@@ -148,6 +149,7 @@ describe("event queue feature flag", () => {
     expect(result.current.enabled).toBe(false);
     expect(JSON.parse(localStorage.getItem(FEATURE_FLAGS_KEY) ?? "{}")).toEqual({
       eventQueue: false,
+      eventQueueProgressbar: false,
     });
   });
 

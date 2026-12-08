@@ -7,6 +7,7 @@ import * as React from "react";
 import { ContributionsChip } from "@/components/contributions-chip";
 import { BrandMark } from "@/components/brand-mark";
 import { DemoBanner } from "@/components/demo-banner";
+import { EventQueueProgressbar } from "@/components/event-queue-progressbar";
 import { GlobalSyncStatus } from "@/components/sync-status";
 import { CommandPalette } from "@/components/search/command-palette";
 import { ShortcutsHelp } from "@/components/inbox/shortcuts-help";
@@ -115,6 +116,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="flex min-h-screen bg-background text-foreground">
+      <EventQueueProgressbar />
       <CommandPalette />
       {open ? (
         <>
