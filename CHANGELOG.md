@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.18.1](https://github.com/stefanwalther/ghn/compare/ghn-v0.18.0...ghn-v0.18.1) (2026-12-08)
+
+
+### Performance Improvements
+
+* **db:** page the inbox in SQL and make sync writes atomic ([#176](https://github.com/stefanwalther/ghn/issues/176)) ([3baec2a](https://github.com/stefanwalther/ghn/commit/3baec2acefa5f899f5bd70a975603c47c4587416))
+* **triage:** answer triage locally and cache GitHub lookups ([#175](https://github.com/stefanwalther/ghn/issues/175)) ([0664d81](https://github.com/stefanwalther/ghn/commit/0664d81d3e48c6237403162c2554f928877f6af4))
+* **ui:** stop idle re-renders and serve the production build by default ([#173](https://github.com/stefanwalther/ghn/issues/173)) ([8b0b66b](https://github.com/stefanwalther/ghn/commit/8b0b66b51baa110a96b2829b0855760f8656ed67))
+* **ui:** virtualize long lists, share row menus and keep filters off the server ([#174](https://github.com/stefanwalther/ghn/issues/174)) ([2df3dfa](https://github.com/stefanwalther/ghn/commit/2df3dfa560022868ca20d60ca15725dc078aaf7c))
+
 ## [0.18.0](https://github.com/stefanwalther/ghn/compare/ghn-v0.17.1...ghn-v0.18.0) (2026-12-08)
 
 
