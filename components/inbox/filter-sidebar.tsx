@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { Check, ChevronDown, Minus, Plus, Undo2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { RepoBulkMenu, RepoSnoozeMenu } from "@/components/inbox/repo-snooze-menu";
@@ -1388,8 +1389,17 @@ export function FilterSidebar({
     (list: ListName): RowPointer => ({
       enter: (id, e) => {
         hoverRef.current = { list, id };
-        sync(e);
-        if (e.shiftKey || e.metaKey || e.ctrlKey) setHover({ list, id });
+        if (!(e.shiftKey || e.metaKey || e.ctrlKey)) {
+          sync(e);
+          return;
+        }
+        // React would render a pointer update in a later task, a frame
+        // behind the pointer. Flushed here, the preview paints with the
+        // frame that delivers the event.
+        flushSync(() => {
+          sync(e);
+          setHover({ list, id });
+        });
       },
       move: sync,
       leave: (id) => {
