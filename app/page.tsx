@@ -1,15 +1,20 @@
 "use client";
 
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import * as React from "react";
+import dynamic from "next/dynamic";
 import { BulkBar, type BulkAction } from "@/components/inbox/bulk-bar";
 import { DigestSection } from "@/components/inbox/digest-section";
 import { EmptyInbox, ErrorInbox, LoadingInbox, QuietEmptyState } from "@/components/inbox/empty-states";
 import { FilterSidebar } from "@/components/inbox/filter-sidebar";
 import { InboxFilters } from "@/components/inbox/inbox-filters";
-import { ItemDrawer } from "@/components/inbox/item-drawer";
 import type { ItemMenuAction } from "@/components/inbox/item-menu";
-import { ListToolbar, NotificationList, type InboxItem } from "@/components/inbox/notification-list";
+import {
+  ListToolbar,
+  NotificationList,
+  type InboxItem,
+  type NotificationListHandle,
+} from "@/components/inbox/notification-list";
 import { Button } from "@/components/ui/button";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
 import {
@@ -21,6 +26,7 @@ import { isAltHintKey, isEditableTarget } from "@/lib/shortcuts";
 import { useDialogFocus } from "@/lib/dialog-focus";
 import { hasOpenOverlay } from "@/lib/open-overlays";
 import { useStableCallback } from "@/lib/use-stable-callback";
+import { replaceInboxUrl } from "@/lib/url-sync";
 import { copyText } from "@/lib/clipboard";
 import {
   describeBulkResult,
@@ -77,13 +83,20 @@ import { useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/query-keys";
 import { selectionKey } from "@/lib/list-selection";
 
+// The preview drawer (markdown, checks, comments) loads the first time a
+// thread opens, not with the inbox.
+const ItemDrawer = dynamic(
+  () => import("@/components/inbox/item-drawer").then((m) => m.ItemDrawer),
+  { ssr: false }
+);
+
 // Runs before paint on the client (no-op on the server) so the stored
 // width is applied before anything is shown.
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? React.useLayoutEffect : React.useEffect;
 
 function InboxView() {
-  const router = useRouter();  const searchParams = useSearchParams();
+  const searchParams = useSearchParams();
   const filters = parseInboxFilters(searchParams);
   const client = useQueryClient();
   const notifKey = queryKeys.notifications(filters);
@@ -133,6 +146,7 @@ function InboxView() {
   const [resizingSidebar, setResizingSidebar] = React.useState(false);
   const [handleVisible, setHandleVisible] = React.useState(false);
   const sidebarRef = React.useRef<HTMLElement>(null);
+  const listHandle = React.useRef<NotificationListHandle>(null);
   const sidebarDraggingRef = React.useRef(false);
 
   useIsomorphicLayoutEffect(() => {
@@ -154,11 +168,11 @@ function InboxView() {
       if (!stored) return;
       const serialized = serializeInboxFilters(stored);
       if (!serialized) return;
-      router.replace(`/${serialized}`, { scroll: false });
+      replaceInboxUrl(`/${serialized}`);
     } catch {
       // fail open: URL defaults render as today
     }
-  }, [router, searchParams]);
+  }, [searchParams]);
 
   React.useEffect(() => {
     try {
@@ -238,8 +252,11 @@ function InboxView() {
   const repoFacets = notifQuery.data?.facets?.repos ?? [];
   const refreshing = notifQuery.isFetching && !notifQuery.isPending;
   const queuedBanner = queuedBannerText(notifQuery.data?.queueDepth ?? 0);
+  // Loading means the very first fetch, with nothing to show yet. A filter
+  // change keeps the previous view on screen (see the snapshot below), so
+  // it never flashes the placeholder.
   const status =
-    notifQuery.isPending || notifQuery.isPlaceholderData
+    notifQuery.isPending && !notifQuery.data
       ? "loading"
       : notifQuery.isError && !notifQuery.data
         ? "error"
@@ -280,11 +297,17 @@ function InboxView() {
     // instead of flashing one frame of stale rows.
     setViewSnapshot({ key: viewKey, base: serverList });
   }
-  // On a view mismatch the snapshot falls back to an empty list, never to
-  // the other view's rows: placeholder data must not leak across views.
-  const snapshot =
-    viewSnapshot && viewSnapshot.key === viewKey ? viewSnapshot.base : [];
-  const items = applyPendingIntents(snapshot, viewIntents, viewKey);
+  // While a new view loads, its placeholder data is never adopted. The
+  // previous view's snapshot stays on screen instead, with that view's own
+  // intents, and swaps out in a single render once the new view's data
+  // lands, so a filter click shows no loading placeholder and no mix of
+  // the two views.
+  const shownKey = viewSnapshot?.key ?? viewKey;
+  const shownIntents =
+    shownKey === viewKey
+      ? viewIntents
+      : pendingRef.current.filter((i) => i.viewKey === shownKey);
+  const items = applyPendingIntents(viewSnapshot?.base ?? [], shownIntents, shownKey);
 
   React.useEffect(() => {
     if (notifQuery.isError && notifQuery.data) {
@@ -301,8 +324,10 @@ function InboxView() {
     if (status !== "ready") return;
     const last = loadLastOpened();
     if (last) {
-      document.getElementById(`notification-${last}`)?.scrollIntoView({ block: "nearest" });
+      const index = items.findIndex((i) => i.id === last);
+      if (index >= 0) listHandle.current?.revealRow(index);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- restore once, when the inbox first loads
   }, [status]);
 
   const refresh = sync.refresh;
@@ -310,7 +335,7 @@ function InboxView() {
     void refresh(opts);
   });
 
-  // Filter writes go through the router, so the URL (and `filters`) trails
+  // Filter writes go through the history API, so the URL (and `filters`) trails
   // them. Requests still on their way, oldest first, with the URL they were
   // made on top of: a fast second change builds on the newest request
   // instead of the stale URL, and is compared against it. Once the URL shows
@@ -351,7 +376,7 @@ function InboxView() {
     } catch {
       // ignore private-mode failures; URL remains canonical
     }
-    router.replace(`/${serializeInboxFilters(next)}`, { scroll: false });
+    replaceInboxUrl(`/${serializeInboxFilters(next)}`);
   }
 
   /** The quiet digest list takes over the main column until a real filter is picked. */
@@ -1205,12 +1230,7 @@ function InboxView() {
     const next = nextFocusIndex(items.length, focusIdx, delta);
     if (next === null) return;
     setFocusIdx(next);
-    requestAnimationFrame(() => {
-      const id = items[next]?.id;
-      const el = id ? document.getElementById(`notification-${id}`) : null;
-      el?.focus({ preventScroll: true });
-      el?.scrollIntoView({ block: "nearest" });
-    });
+    requestAnimationFrame(() => listHandle.current?.revealRow(next, { focus: true }));
   }
 
   function stepDrawer(delta: number) {
@@ -1226,12 +1246,15 @@ function InboxView() {
       setDrawerItem(nextItem);
       saveLastOpened(nextItem.id);
     }
-    requestAnimationFrame(() => {
-      const id = items[next]?.id;
-      const el = id ? document.getElementById(`notification-${id}`) : null;
-      el?.scrollIntoView({ block: "nearest" });
-    });
+    requestAnimationFrame(() => listHandle.current?.revealRow(next));
   }
+
+  // Stable handlers so the memoized rows skip renders that don't touch them.
+  const onRowToggle = useStableCallback(toggle);
+  const onToggleAll = useStableCallback(toggleAll);
+  const onQuickSelect = useStableCallback(quickSelect);
+  const onRowMenuAction = useStableCallback(menuAction);
+  const onRowOpen = useStableCallback(openDrawer);
 
   // Stable handlers so the memoized drawer skips unrelated inbox renders.
   const closeDrawer = useStableCallback(() => setDrawerItem(null));
@@ -1714,17 +1737,18 @@ function InboxView() {
           ) : null}
           {status === "ready" && !quietView && items.length > 0 ? (
         <NotificationList
+          ref={listHandle}
           items={items}
           selected={selected}
           focusedId={focusIdx !== null ? items[focusIdx]?.id : undefined}
           showHints={showHints}
           syncingIds={syncingIds}
           activeRepos={filters.repos}
-          onToggle={toggle}
-          onToggleAll={toggleAll}
-          onQuickSelect={quickSelect}
-          onMenuAction={menuAction}
-          onOpen={(item) => openDrawer(item)}
+          onToggle={onRowToggle}
+          onToggleAll={onToggleAll}
+          onQuickSelect={onQuickSelect}
+          onMenuAction={onRowMenuAction}
+          onOpen={onRowOpen}
           hideToolbar
         />
           ) : null}

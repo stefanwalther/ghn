@@ -18,3 +18,14 @@ export function useStableCallback<Args extends unknown[], R>(
   });
   return React.useCallback((...args: Args) => ref.current(...args), []);
 }
+
+/**
+ * `useStableCallback` for an optional handler: undefined while `fn` is
+ * undefined, so callers that hide an entry for a missing handler still do.
+ */
+export function useOptionalStableCallback<Args extends unknown[], R>(
+  fn: ((...args: Args) => R) | undefined
+): ((...args: Args) => R) | undefined {
+  const stable = useStableCallback((...args: Args) => (fn as (...args: Args) => R)(...args));
+  return fn ? stable : undefined;
+}

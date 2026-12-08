@@ -6,12 +6,15 @@ import { queryKeys } from "@/lib/query-keys";
 import InboxPage from "@/app/page";
 import { AppShell } from "@/components/app-shell";
 import type { InboxItem } from "@/components/inbox/notification-list";
+import { setInboxUrlWriter } from "@/lib/url-sync";
 
 /**
  * The inbox screen reads the route and writes filters back to it.
  *
  * `useSearchParams` returns the query the screen is currently on, and
- * `useRouter().replace` is how a filter change reaches the URL bar.
+ * `replaceInboxUrl` (the history API, no server round trip) is how a filter
+ * change reaches the URL bar. The writer hook below feeds those writes into
+ * `nav.replace`, which stands in for the App Router's own history sync.
  */
 const nav = vi.hoisted(() => {
   const state = {
@@ -24,7 +27,7 @@ const nav = vi.hoisted(() => {
      */
     live: false,
     listeners: new Set<() => void>(),
-    replace: undefined as unknown as ReturnType<typeof vi.fn>,
+    replace: undefined as unknown as ReturnType<typeof vi.fn<(url: string) => void>>,
     push: vi.fn(),
     back: vi.fn(),
   };
@@ -52,6 +55,14 @@ vi.mock("next/navigation", async () => {
   };
 });
 
+beforeEach(() => {
+  setInboxUrlWriter((url) => nav.replace(url));
+});
+
+afterEach(() => {
+  setInboxUrlWriter(null);
+});
+
 /** Runs selection gestures against a route that applies each `replace`. */
 function withLiveRoute(gestures: () => void) {
   nav.live = true;
@@ -65,6 +76,8 @@ function withLiveRoute(gestures: () => void) {
 /**
  * Selects repositories the way a user would (click, then Cmd+click) and
  * waits for the filtered view to load, since selecting filters the inbox.
+ * The previous rows stay on screen while it loads, so the wait is on the
+ * refetch: the refresh button stays disabled until the list settles.
  */
 async function selectRepos(...names: string[]) {
   withLiveRoute(() => {
@@ -77,7 +90,19 @@ async function selectRepos(...names: string[]) {
       });
     });
   });
-  await screen.findByRole("checkbox", { name: "Select Fix flaky login redirect" });
+  await waitForSettledList();
+  expect(screen.getAllByText("Fix flaky login redirect").length).toBeGreaterThan(0);
+}
+
+/**
+ * Waits for the current view's own data. The previous view's rows stay on
+ * screen while a filter change loads, and the refresh button stays disabled
+ * until the new view lands.
+ */
+async function waitForSettledList() {
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Refresh inbox from GitHub" })).toBeEnabled()
+  );
 }
 
 const firstItem: InboxItem = {
@@ -313,7 +338,7 @@ describe("inbox screen", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Filter by Pull requests" }));
 
-    expect(nav.replace).toHaveBeenCalledWith("/?type=pull_request", { scroll: false });
+    expect(nav.replace).toHaveBeenCalledWith("/?type=pull_request");
   });
 
   test("an age filter change replaces the route with the matching query string", async () => {
@@ -324,7 +349,7 @@ describe("inbox screen", () => {
     fireEvent.click(screen.getByRole("button", { name: "Age: All time" }));
     fireEvent.click(screen.getByRole("radio", { name: "Filter by age Last 7 days" }));
 
-    expect(nav.replace).toHaveBeenCalledWith("/?age=7d", { scroll: false });
+    expect(nav.replace).toHaveBeenCalledWith("/?age=7d");
   });
 
   test("state filter is multi-select", async () => {
@@ -339,7 +364,7 @@ describe("inbox screen", () => {
 
     fireEvent.click(screen.getByRole("checkbox", { name: "Filter by state Done" }));
 
-    expect(nav.replace).toHaveBeenCalledWith("/?state=all", { scroll: false });
+    expect(nav.replace).toHaveBeenCalledWith("/?state=all");
   });
 
   test("Escape closes an open filter dropdown without clearing row selection", async () => {
@@ -366,7 +391,7 @@ describe("inbox screen", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Filter by acme/api" }));
 
-    expect(nav.replace).toHaveBeenCalledWith("/?repo=acme--api", { scroll: false });
+    expect(nav.replace).toHaveBeenCalledWith("/?repo=acme--api");
   });
 
   test("a toggle that undoes a pending repository change is still written", async () => {
@@ -379,8 +404,8 @@ describe("inbox screen", () => {
     fireEvent.click(web, { metaKey: true });
     fireEvent.click(web, { metaKey: true });
 
-    expect(nav.replace).toHaveBeenNthCalledWith(1, "/?repo=acme--web", { scroll: false });
-    expect(nav.replace).toHaveBeenLastCalledWith("/", { scroll: false });
+    expect(nav.replace).toHaveBeenNthCalledWith(1, "/?repo=acme--web");
+    expect(nav.replace).toHaveBeenLastCalledWith("/");
   });
 
   test("an outside return to all repositories drops a request that already landed", async () => {
@@ -402,7 +427,7 @@ describe("inbox screen", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Filter by Pull requests" }));
 
-    expect(nav.replace).toHaveBeenLastCalledWith("/?type=pull_request", { scroll: false });
+    expect(nav.replace).toHaveBeenLastCalledWith("/?type=pull_request");
   });
 
   test("a quick type click then repository click keeps both filters", async () => {
@@ -413,9 +438,7 @@ describe("inbox screen", () => {
     fireEvent.click(screen.getByRole("button", { name: "Filter by Pull requests" }));
     fireEvent.click(screen.getByRole("button", { name: "Filter by acme/web" }), { metaKey: true });
 
-    expect(nav.replace).toHaveBeenLastCalledWith("/?repo=acme--web&type=pull_request", {
-      scroll: false,
-    });
+    expect(nav.replace).toHaveBeenLastCalledWith("/?repo=acme--web&type=pull_request");
   });
 
   test("the sidebar repository search box narrows the repo list on the live page", async () => {
@@ -942,22 +965,23 @@ describe("inbox screen", () => {
     expect(await screen.findByText("Fix flaky login redirect")).toBeInTheDocument();
   });
 
-  test("a filter switch shows loading instead of the old view's rows", async () => {
-    let resolveDone: (value: Response) => void = () => {};
-    const doneGate = new Promise<Response>((resolve) => {
-      resolveDone = resolve;
+  /**
+   * Switches to `query` while its fetch is gated, then checks the old view
+   * stays on screen with no skeleton until the new rows swap in at once.
+   */
+  async function switchWithoutFlash(query: string, payload: unknown) {
+    let release: (value: Response) => void = () => {};
+    const gate = new Promise<Response>((resolve) => {
+      release = resolve;
     });
     const switchingFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       void init;
       const url = String(input);
       if (url.includes("/api/notifications")) {
-        if (url.includes("state=done")) return doneGate;
+        if (url.includes(query)) return gate;
         return Response.json(notificationsPayload);
       }
       if (url.includes("/api/connection")) return Response.json({ connected: true });
-      if (url.includes("/api/sync")) {
-        return Response.json({ fresh: true, pollIntervalSecs: 60, lastSyncAt: Date.now() });
-      }
       return Response.json({});
     });
     vi.stubGlobal("fetch", switchingFetch);
@@ -965,19 +989,62 @@ describe("inbox screen", () => {
     const { rerender } = renderWithQuery(<InboxPage />);
     await screen.findByText("Fix flaky login redirect");
 
-    // Switch to the done view while its fetch is still gated.
-    nav.params = new URLSearchParams("state=done");
+    nav.params = new URLSearchParams(query);
     rerender(<InboxPage />);
-    expect(
-      await screen.findByRole("status", { name: "Loading inbox" })
-    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        switchingFetch.mock.calls.some(([input]) => String(input).includes(query))
+      ).toBe(true)
+    );
+    // While the new view loads, the old rows stay put and nothing flashes.
+    expect(screen.queryByRole("status", { name: "Loading inbox" })).toBeNull();
+    expect(screen.getByText("Fix flaky login redirect")).toBeInTheDocument();
+    expect(screen.getByText("Bump the linter")).toBeInTheDocument();
+
+    release(Response.json(payload));
+  }
+
+  test("a filter switch keeps the old rows until the new view swaps in", async () => {
+    await switchWithoutFlash("repo=acme--api", {
+      ...notificationsPayload,
+      mainFlow: [secondItem],
+    });
+    await waitFor(() =>
+      expect(screen.queryByText("Fix flaky login redirect")).not.toBeInTheDocument()
+    );
+    expect(screen.getByText("Bump the linter")).toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "Loading inbox" })).toBeNull();
+  });
+
+  test("a switch to an empty view swaps straight to its empty state", async () => {
+    await switchWithoutFlash("state=done", {
+      ...notificationsPayload,
+      mainFlow: [],
+      collapsedSection: [],
+    });
+    expect(await screen.findByText("Nothing finished yet")).toBeInTheDocument();
     expect(screen.queryByText("Fix flaky login redirect")).not.toBeInTheDocument();
     expect(screen.queryByText("Bump the linter")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "Loading inbox" })).toBeNull();
+  });
 
-    resolveDone(
-      Response.json({ ...notificationsPayload, mainFlow: [], collapsedSection: [] })
+  test("the first load still shows the loading placeholder", async () => {
+    let release: (value: Response) => void = () => {};
+    const gate = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/api/notifications")) return gate;
+        return Response.json({ connected: true });
+      })
     );
-    expect(await screen.findByText("Nothing finished yet")).toBeInTheDocument();
+    renderWithQuery(<InboxPage />);
+    expect(await screen.findByRole("status", { name: "Loading inbox" })).toBeInTheDocument();
+    release(Response.json(notificationsPayload));
+    expect(await screen.findByText("Fix flaky login redirect")).toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "Loading inbox" })).toBeNull();
   });
 
   test("revisiting a stale cached view shows its rows during the refetch", async () => {
@@ -1297,7 +1364,7 @@ describe("inbox screen", () => {
     await waitFor(() => {
       expect(screen.queryByText("due in 7 days")).not.toBeInTheDocument();
     });
-    expect(nav.replace).toHaveBeenCalledWith("/?type=pull_request", { scroll: false });
+    expect(nav.replace).toHaveBeenCalledWith("/?type=pull_request");
   });
 
   test("clicking the shown filter row leaves Quiet without rewriting the URL", async () => {
@@ -1755,9 +1822,7 @@ describe("repo-wide inbox actions", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Mark all as done (1)" }));
 
     await waitFor(() => {
-      expect(nav.replace).toHaveBeenCalledWith("/?repo=acme--api", {
-        scroll: false,
-      });
+      expect(nav.replace).toHaveBeenCalledWith("/?repo=acme--api");
     });
   });
 
@@ -1788,7 +1853,7 @@ describe("repo-wide inbox actions", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Mark all as done (1)" }));
 
     await waitFor(() => {
-      expect(nav.replace).toHaveBeenCalledWith("/", { scroll: false });
+      expect(nav.replace).toHaveBeenCalledWith("/");
     });
   });
 
@@ -1825,7 +1890,7 @@ describe("repo-wide inbox actions", () => {
       await screen.findByText(/Done failed for acme\/web; those repos were restored\./)
     ).toBeInTheDocument();
     const after = nav.replace.mock.calls.slice(baseline);
-    expect(after).toEqual([["/?repo=acme--web", { scroll: false }]]);
+    expect(after).toEqual([["/?repo=acme--web"]]);
   });
 
   test("asks to confirm before marking a large repo done", async () => {
@@ -1896,9 +1961,7 @@ describe("repo-wide inbox actions", () => {
     ).toBeInTheDocument();
     // The background path empties the repo too, so the filter moves on.
     await waitFor(() => {
-      expect(nav.replace).toHaveBeenCalledWith("/?repo=acme--api", {
-        scroll: false,
-      });
+      expect(nav.replace).toHaveBeenCalledWith("/?repo=acme--api");
     });
   });
 
@@ -2465,8 +2528,9 @@ describe("sidebar multi-select bulk fan-out", () => {
       });
     });
 
+    // The PR rows stay on screen while the unfiltered view loads.
     await waitFor(() => {
-      expect(screen.queryByText("Fix flaky login redirect")).not.toBeInTheDocument();
+      expect(callsTo(fetchMock, "/api/notifications")).toHaveLength(1);
     });
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
@@ -2482,7 +2546,7 @@ describe("sidebar multi-select bulk fan-out", () => {
     // Once the fresh unfiltered facets arrive, both actions re-enable and
     // Done confirms against the new count of 58 instead of skipping confirmation.
     resolveAll(Response.json(allPayload));
-    await screen.findByText("Fix flaky login redirect");
+    await waitForSettledList();
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
     const freshMenu = await screen.findByRole("menu", { name: "Actions for acme/web" });
@@ -3094,7 +3158,7 @@ describe("sidebar multi-select bulk fan-out", () => {
         });
       });
     });
-    await screen.findByText("Fix flaky login redirect");
+    await waitForSettledList();
     const menu = openBulkMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Mark all as done (1)" }));
 

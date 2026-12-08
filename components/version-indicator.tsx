@@ -1,9 +1,16 @@
 "use client";
 
 import * as React from "react";
+import dynamic from "next/dynamic";
 import { APP_VERSION } from "@/lib/app-meta";
 import type { UpdateInfo } from "@/lib/update-check";
-import { UpdatePopover } from "@/components/update-popover";
+
+// The popover renders release notes as markdown, which pulls in the whole
+// markdown pipeline. It loads on the first click, not with every page.
+const UpdatePopover = dynamic(
+  () => import("@/components/update-popover").then((m) => m.UpdatePopover),
+  { ssr: false }
+);
 import { HintTooltip } from "@/components/ui/hint-tooltip";
 
 /**

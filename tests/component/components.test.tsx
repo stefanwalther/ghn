@@ -7,7 +7,6 @@ import { BulkBar } from "@/components/inbox/bulk-bar";
 import { DigestSection, type DigestGroup } from "@/components/inbox/digest-section";
 import { FilterSidebar, type RepoFacet, type TypeFacet } from "@/components/inbox/filter-sidebar";
 import { ItemDrawer } from "@/components/inbox/item-drawer";
-import { ItemMenu } from "@/components/inbox/item-menu";
 import { NotificationList, type InboxItem } from "@/components/inbox/notification-list";
 import { ShortcutsHelp } from "@/components/inbox/shortcuts-help";
 import { RepoRow, type RepoRowData } from "@/components/repos/repo-row";
@@ -291,9 +290,21 @@ describe("NotificationList", () => {
 });
 
 describe("ItemMenu", () => {
+  // Rows share one menu, so the menu is exercised through a one-row list.
   function renderMenu(target: InboxItem = item) {
     const onAction = vi.fn();
-    render(<ItemMenu item={target} onAction={onAction} />);
+    render(
+      <NotificationList
+        items={[target]}
+        selected={new Set()}
+        showHints={false}
+        onToggle={vi.fn()}
+        onToggleAll={vi.fn()}
+        onQuickSelect={vi.fn()}
+        onMenuAction={onAction}
+        onOpen={vi.fn()}
+      />
+    );
     return { onAction };
   }
 
@@ -1106,18 +1117,28 @@ describe("FilterSidebar", () => {
     expect(screen.getByRole("button", { name: "Filter by acme/web" })).toBeInTheDocument();
   });
 
-  test("hides the trigger when the pointer leaves the row", () => {
+  // The test DOM applies no stylesheet, so these check the classes that
+  // carry the reveal: CSS shows the trigger while its row is hovered or
+  // holds keyboard focus, without any row state.
+  test("reveals the trigger with its row through CSS alone", () => {
     renderSidebar({
       repos: [{ id: "acme--web", fullName: "acme/web", main: 1, quiet: 0, isSnoozed: false }],
       onSnooze: vi.fn(),
     });
 
     const trigger = screen.getByRole("button", { name: "Actions for acme/web" });
-    fireEvent.mouseEnter(screen.getByText("acme/web"));
-    expect(trigger).toHaveStyle({ opacity: "1" });
+    const row = trigger.closest("[data-actions-row]");
+    expect(row).toHaveClass("group/row");
+    expect(trigger).toHaveClass(
+      "opacity-0",
+      "group-hover/row:opacity-100",
+      "group-has-[:focus-visible]/row:opacity-100"
+    );
+    expect(trigger.style.opacity).toBe("");
 
+    fireEvent.mouseEnter(screen.getByText("acme/web"));
     fireEvent.mouseLeave(screen.getByText("acme/web"));
-    expect(trigger).toHaveStyle({ opacity: "0" });
+    expect(trigger.style.opacity).toBe("");
   });
 });
 
@@ -1824,7 +1845,7 @@ describe("RepoSnoozeMenu", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
-  test("reveals the trigger on row hover", () => {
+  test("an open menu keeps its trigger shown", () => {
     render(
       <FilterSidebar
         types={[{ value: "all", label: "All", count: 1 }]}
@@ -1838,10 +1859,10 @@ describe("RepoSnoozeMenu", () => {
     );
 
     const trigger = screen.getByRole("button", { name: "Actions for acme/web" });
-    expect(trigger).toHaveStyle({ opacity: "0" });
+    fireEvent.click(trigger);
 
-    fireEvent.mouseEnter(screen.getByText("acme/web"));
     expect(trigger).toHaveStyle({ opacity: "1" });
+    expect(trigger).not.toHaveClass("opacity-0");
   });
 
   test("hides the trigger after choosing a row action", () => {
@@ -1866,9 +1887,14 @@ describe("RepoSnoozeMenu", () => {
 
     expect(onMarkAllDone).toHaveBeenCalledWith("acme--web");
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Actions for acme/web" })).toHaveStyle({
-      opacity: "0",
-    });
+    const trigger = screen.getByRole("button", { name: "Actions for acme/web" });
+    expect(trigger).toHaveStyle({ opacity: "0" });
+    expect(trigger).toHaveAttribute("data-suppressed", "true");
+
+    // The next time the pointer leaves the row, hover reveals it again.
+    fireEvent.mouseLeave(trigger.closest("[data-actions-row]")!);
+    expect(trigger).not.toHaveAttribute("data-suppressed");
+    expect(trigger).toHaveClass("group-hover/row:opacity-100");
   });
 });
 
