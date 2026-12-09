@@ -65,18 +65,20 @@ Run the offline SQLite benchmark (extended to measure skewed 90%-done history, 4
 bun run perf:db
 ```
 
-### Pass Criteria
+### Pass Criteria and Verification Sources
 
-| Check | Spec Criterion | Pass Threshold |
-| --- | --- | --- |
-| 400-item `drainWritebacks` WAL growth & steady footprint | `SC-001` | < 100 KB WAL growth per 400-item batch; compacted steady ratio <= 1.25x DB size |
-| 400-item `drainWritebacks` rate-limit cutoff | `SC-002` | 0 remote calls and 0 attempt increments on unclaimed rows after rate limit |
-| 5-repo scoped bulk `read` @ 25k rows (90% done) | `SC-003` | < 1 ms (>= 20x faster than unscoped); covering index plan, 0 out-of-scope rows inspected |
-| Queue health polling, list, & failed depth (400+ rows) | `SC-004` | Health summary < 0.5 ms (1 pass); list has no `TEMP B-TREE`; failed depth < 0.1 ms when 0 failed |
-| Empty-match skip, quiet order, & open-page speedup @ 25k | `SC-005` | 0 page queries when `totalCount === 0`; quiet order < 0.5 ms; open page >= 20% faster; snapshot consistent |
-| `age=7d` facets & 7-repo multi-select @ 25k skewed | `SC-006` | `age=7d` facets < 1 ms (covering index); 7-repo query <= baseline latency |
-| Sync maintenance & 180-day contributions @ 25k | `SC-007` | Empty-repo prune >= 10x faster; seed cleanup < 1 ms; contributions uses PK range scan; sync_state batched |
-| 10,000-row `upsertThreads` & upgrade hygiene | `SC-008` | Zero data loss on upgrade; `repositories_rhythm_idx` dropped; insert/update <= existing baseline |
+`bun run perf:db` reports current-branch timings, 400-item drain WAL bytes, and rate-limit cutoff directly. Plan invariants, snapshot consistency, and settled 1.25x footprint checks are enforced by the Section 2 Vitest suites. Relative speedup multipliers compare current-branch runs against the `main` (`v0.18.1`) baseline recorded in [research.md](research.md) (or by re-running the benchmark on the merge-base commit).
+
+| Check | Spec Criterion | Directly Measured by `bun run perf:db` / Section 2 Tests | Baseline Comparison (vs `main` in [research.md](research.md)) |
+| --- | --- | --- | --- |
+| 400-item `drainWritebacks` WAL growth & steady footprint | `SC-001` | `perf:db` & `sqlite-concurrency.test.ts`: < 100 KB WAL delta on 400-item drain; `sqlite-concurrency.test.ts`: settled small-DB footprint <= 1.25x DB size | Down from 1,662 KB drain WAL and 2.3x to 7.1x local workspace bloat |
+| 400-item `drainWritebacks` rate-limit cutoff | `SC-002` | `perf:db` & `sqlite-concurrency.test.ts`: 0 remote calls and 0 attempt increments on unclaimed rows after rate limit | N/A (absolute behavioral invariant) |
+| 5-repo scoped bulk `read` @ 25k rows (90% done) | `SC-003` | `perf:db`: < 1 ms current-path latency; `bulk-route.test.ts`: covering `notifications_facets_idx` plan with 0 out-of-scope rows inspected | >= 20x faster than unscoped JS post-filtering on `main` (3.900 ms baseline) |
+| Queue health polling, list, & failed depth (400+ rows) | `SC-004` | `perf:db`: health summary < 0.5 ms and failed depth < 0.1 ms; `queue-health-route.test.ts` & `queue-route.test.ts`: 1 covering pass and no `TEMP B-TREE` | >= 4x faster than three-pass `queueHealth` on `main` (0.048 ms baseline) |
+| Empty-match skip, quiet order, & open-page path @ 25k | `SC-005` | `perf:db`: quiet order < 0.5 ms; `notifications-route.test.ts` & `notifications-query.test.ts`: 0 page queries when `totalCount === 0`, single `readTransaction` snapshot, join-free open page plan | Quiet order >= 5x faster and open page >= 20% faster than `main` (0.270 ms / 0.195 ms baselines) |
+| `age=7d` facets & 7-repo multi-select @ 25k skewed | `SC-006` | `perf:db`: `age=7d` facets < 1 ms and current 7-repo latency; `notifications-route.test.ts`: covering `notifications_facets_idx` plan | `age=7d` facets >= 2x faster than `main` (0.997 ms baseline); 7-repo latency <= `main` baseline |
+| Sync maintenance & 180-day contributions @ 25k | `SC-007` | `sync-route.test.ts`, `sync-maintenance.test.ts`, & `contributions-route.test.ts`: SQL-side pruning, `GLOB` PK seeks, batched `sync_state`, PK date-range scan | Empty-repo prune >= 10x faster and seed cleanup < 1 ms vs `main` (1.272 ms / 1.209 ms baselines) |
+| 10,000-row `upsertThreads` & upgrade hygiene | `SC-008` | `perf:db`: 500 / 2,500 / 10,000 insert & update timings; `sqlite-concurrency.test.ts`: zero data loss and `repositories_rhythm_idx` dropped | Insert/update throughput <= `main` `bun run perf:db` baseline |
 
 ---
 
