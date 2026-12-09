@@ -218,7 +218,8 @@ export async function upsertThreads(
   threads: GhThread[],
   viewerLogin: string | null,
   now: number,
-  resolve: (thread: GhThread) => Promise<SubjectSnapshot>
+  resolve: (thread: GhThread) => Promise<SubjectSnapshot>,
+  opts?: { forceRetry?: boolean }
 ): Promise<UpsertSummary> {
   // Paginated GitHub responses can repeat the same thread id on large first
   // syncs. Dedupe by id up front (freshest updatedAt wins) so the insert
@@ -254,7 +255,7 @@ export async function upsertThreads(
     const row = existingById.get(thread.id);
     if (!row || row.isDone === 1) return row === undefined;
     const retry = retries.get(thread.id);
-    if (retry && retry.retry.thread.updatedAt >= thread.updatedAt) return false;
+    if (!opts?.forceRetry && retry && retry.retry.thread.updatedAt >= thread.updatedAt) return false;
     return (row.githubUpdatedAt ?? 0) < thread.updatedAt;
   });
   const resolved = await mapWithLimit(toResolve, 12, async ({ thread }) => ({
@@ -422,12 +423,20 @@ function changed(row: Notification, update: RowUpdate): boolean {
 export async function applyRemoteDone(
   db: Db,
   seenIds: Set<string>,
-  queuedThreadIds: Set<string>
+  queuedThreadIds: Set<string>,
+  opts?: { repositoryId?: string }
 ): Promise<{ markedDone: number }> {
+  const where = opts?.repositoryId
+    ? and(
+        eq(notifications.isDone, 0),
+        eq(notifications.localUnread, 0),
+        eq(notifications.repositoryId, opts.repositoryId)
+      )
+    : and(eq(notifications.isDone, 0), eq(notifications.localUnread, 0));
   const rows = await db
     .select({ id: notifications.id })
     .from(notifications)
-    .where(and(eq(notifications.isDone, 0), eq(notifications.localUnread, 0)));
+    .where(where);
   const missing = rows
     .map((r) => r.id)
     .filter((id) => !id.startsWith("n_") && !seenIds.has(id) && !queuedThreadIds.has(id));
@@ -446,6 +455,42 @@ export async function applyRemoteDone(
 
 export async function markRepoUnreachable(db: Db, repoId: string): Promise<void> {
   await db.update(repositories).set({ unreachable: 1 }).where(eq(repositories.id, repoId));
+}
+
+export async function clearRepoUnreachable(db: Db, repoId: string): Promise<void> {
+  await db.update(repositories).set({ unreachable: 0 }).where(eq(repositories.id, repoId));
+}
+
+/**
+ * Heals rows queued before local-first write-back (where `isDone` or `isRead`
+ * might still be 0). New bulk calls already update locally, so this is a
+ * no-op for them.
+ */
+export async function healDrainedWritebacks(
+  db: Db,
+  succeededItems: ReadonlyArray<{ threadId: string; action: "done" | "read" | "unsubscribe" }>
+): Promise<void> {
+  const doneIds = succeededItems
+    .filter((i) => i.action === "done" || i.action === "unsubscribe")
+    .map((i) => i.threadId);
+  const readIds = succeededItems
+    .filter((i) => i.action === "read")
+    .map((i) => i.threadId);
+  if (doneIds.length === 0 && readIds.length === 0) return;
+  writeTransaction(db, (tx) => {
+    for (const chunk of chunkIds(doneIds)) {
+      tx.update(notifications)
+        .set({ isDone: 1, localUnread: 0 })
+        .where(inArray(notifications.id, chunk))
+        .run();
+    }
+    for (const chunk of chunkIds(readIds)) {
+      tx.update(notifications)
+        .set({ isRead: 1, localUnread: 0 })
+        .where(inArray(notifications.id, chunk))
+        .run();
+    }
+  });
 }
 
 export async function reapplyPendingReads(db: Db): Promise<{ restored: number }> {

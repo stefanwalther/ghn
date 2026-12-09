@@ -9,6 +9,7 @@ import {
   type GhResult,
 } from "@/lib/github";
 import { chunkIds } from "@/lib/batch";
+import { notifyQueueChanged } from "@/lib/queue-events";
 
 export type WritebackAction = "done" | "read" | "unsubscribe";
 
@@ -21,6 +22,9 @@ export const MAX_WRITEBACK_ATTEMPTS = 10;
  * health incrementally during multi-hundred-item background drains.
  */
 export const DRAIN_COMMIT_BATCH = 200;
+
+/** Capped snapshot limit: the queue is a retry buffer, not an archive. */
+export const QUEUE_LIST_LIMIT = 500;
 
 /** Remote statuses that never succeed on retry: the thread is gone. */
 export function isTerminalStatus(status: number | undefined): boolean {
@@ -72,6 +76,7 @@ export async function enqueueWriteback(
     lastError,
     createdAt: now,
   });
+  notifyQueueChanged();
 }
 
 /**
@@ -90,12 +95,14 @@ export async function enqueueWritebacks(
   writeTransaction(db, (tx) => {
     enqueueWritebacksSync(tx, ids, action, lastError, now);
   });
+  notifyQueueChanged();
 }
 
 /**
  * Synchronous bulk replacement enqueue for use inside `db.transaction`.
  * Drizzle Bun SQLite transactions take a sync callback; awaiting inside
  * one is the footgun, so this variant uses `.run()` throughout.
+ * Callers must invoke `notifyQueueChanged()` after the transaction commits.
  */
 export function enqueueWritebacksSync(
   tx: Pick<Db, "delete" | "insert">,
@@ -125,6 +132,28 @@ export function enqueueWritebacksSync(
       )
       .run();
   }
+}
+
+/**
+ * Synchronous bulk withdrawal for use inside `db.transaction` (such as
+ * marking items unread). Returns the count of deleted queue rows so callers
+ * can invoke `notifyQueueChanged()` post-commit only when rows were removed.
+ */
+export function clearQueuedWritebacksSync(
+  tx: Pick<Db, "delete">,
+  ids: string[]
+): number {
+  if (ids.length === 0) return 0;
+  let removed = 0;
+  for (const chunk of chunkIds(ids)) {
+    const rows = tx
+      .delete(writebackQueue)
+      .where(inArray(writebackQueue.threadId, chunk))
+      .returning({ id: writebackQueue.id })
+      .all();
+    removed += rows.length;
+  }
+  return removed;
 }
 
 export async function getQueuedThreadIds(db: Db): Promise<Set<string>> {
@@ -164,12 +193,14 @@ export async function markWritebacksFailed(
   action: WritebackAction,
   reason: string
 ): Promise<void> {
+  if (ids.length === 0) return;
   for (const chunk of chunkIds(ids)) {
     await db
       .update(writebackQueue)
       .set({ attempts: sql`${writebackQueue.attempts} + 1`, lastError: reason })
       .where(and(inArray(writebackQueue.threadId, chunk), eq(writebackQueue.action, action)));
   }
+  notifyQueueChanged();
 }
 
 export interface QueueHealthSummary {
@@ -203,6 +234,21 @@ export interface QueueHealth {
   reasonBreakdown: Record<string, number>;
 }
 
+export interface QueueSnapshotItem {
+  id: number;
+  threadId: string;
+  action: string;
+  attempts: number;
+  lastError: string | null;
+  createdAt: number;
+}
+
+export interface QueueSnapshot {
+  items: QueueSnapshotItem[];
+  health: QueueHealth;
+  fetchedAt: number;
+}
+
 /** Health snapshot for diagnosis: depth plus oldest age and failure mix in one pass. */
 export async function queueHealth(db: Db, now: number): Promise<QueueHealth> {
   const groups = await db
@@ -227,6 +273,39 @@ export async function queueHealth(db: Db, now: number): Promise<QueueHealth> {
   }
   const oldestAgeMs = minOldest === null ? 0 : Math.max(0, now - minOldest);
   return { depth, oldestAgeMs, reasonBreakdown };
+}
+
+/** Queue fields shared by sync API response shapes. */
+export async function queueHealthJson(db: Db, now: number) {
+  const health = await queueHealth(db, now);
+  return {
+    queueDepth: health.depth,
+    queueOldestAgeMs: health.oldestAgeMs,
+    queueReasonBreakdown: health.reasonBreakdown,
+  };
+}
+
+/**
+ * Canonical queue snapshot shared by `GET /api/queue` and `GET /api/queue/stream`.
+ * Ordered oldest-first (`createdAt`, then `id`) and capped at `QUEUE_LIST_LIMIT`.
+ */
+export async function readQueueSnapshot(db: Db, now: number): Promise<QueueSnapshot> {
+  const [items, health] = await Promise.all([
+    db
+      .select({
+        id: writebackQueue.id,
+        threadId: writebackQueue.threadId,
+        action: writebackQueue.action,
+        attempts: writebackQueue.attempts,
+        lastError: writebackQueue.lastError,
+        createdAt: writebackQueue.createdAt,
+      })
+      .from(writebackQueue)
+      .orderBy(asc(writebackQueue.createdAt), asc(writebackQueue.id))
+      .limit(QUEUE_LIST_LIMIT),
+    queueHealth(db, now),
+  ]);
+  return { items, health, fetchedAt: now };
 }
 
 /**
@@ -281,6 +360,7 @@ export async function drainWritebacks(
           }
         }
       });
+      notifyQueueChanged();
     }
 
     let next = 0;
@@ -353,10 +433,14 @@ export interface DrainResult {
 export async function drainQueue(
   db: Db,
   apply: (threadId: string, action: WritebackAction) => Promise<GhResult<void>>,
-  concurrency = 8
+  concurrency = 8,
+  threadIds?: Set<string>
 ): Promise<DrainResult> {
+  if (threadIds && threadIds.size === 0) {
+    return { processed: 0, succeeded: 0, failed: 0, succeededItems: [] };
+  }
   return withDrainLock(async () => {
-    const rows = await db
+    const allRows = await db
       .select({
         id: writebackQueue.id,
         threadId: writebackQueue.threadId,
@@ -365,6 +449,12 @@ export async function drainQueue(
       .from(writebackQueue)
       .where(lt(writebackQueue.attempts, MAX_WRITEBACK_ATTEMPTS))
       .orderBy(asc(writebackQueue.id));
+    const rows = threadIds
+      ? allRows.filter((row) => threadIds.has(row.threadId))
+      : allRows;
+    if (rows.length === 0) {
+      return { processed: 0, succeeded: 0, failed: 0, succeededItems: [] };
+    }
   // Remote calls run concurrently so a large queued batch drains in
   // seconds, not minutes. DB writes stay sequential afterwards because
   // SQLite handles one writer at a time. Workers stop claiming new rows
@@ -430,6 +520,7 @@ export async function drainQueue(
       }
     }
   });
+  if (processed > 0) notifyQueueChanged();
   return { processed, succeeded, failed, succeededItems };
   });
 }

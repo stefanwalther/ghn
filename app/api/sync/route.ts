@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { notifications, repositories } from "@/db/schema";
-import { writeTransaction } from "@/db/tx";
 import {
   checkRepoExists,
   clearConnectionCache,
@@ -19,6 +18,7 @@ import { chunkIds, mapWithLimit } from "@/lib/batch";
 import {
   applyRemoteDone,
   backfillDueDates,
+  healDrainedWritebacks,
   markRepoUnreachable,
   migrateSeedToLive,
   pruneEmptyRepositories,
@@ -29,7 +29,7 @@ import {
   writeSyncState,
   writeSyncStates,
 } from "@/lib/sync";
-import { drainQueue, getQueuedThreadIds, queueHealth } from "@/lib/queue";
+import { drainQueue, getQueuedThreadIds, queueHealthJson } from "@/lib/queue";
 import { retryPendingSubjects } from "@/lib/subject-retries";
 import { invalidateThreadCache } from "@/lib/thread-preview-cache";
 import {
@@ -39,16 +39,6 @@ import {
 } from "@/lib/subject-states";
 
 export const dynamic = "force-dynamic";
-
-/** Queue fields shared by every sync response shape. */
-async function queueJson(db: Parameters<typeof queueHealth>[0], now: number) {
-  const health = await queueHealth(db, now);
-  return {
-    queueDepth: health.depth,
-    queueOldestAgeMs: health.oldestAgeMs,
-    queueReasonBreakdown: health.reasonBreakdown,
-  };
-}
 
 async function refreshUnreachableFlags(
   token: string,
@@ -99,7 +89,7 @@ export async function POST(request: Request) {
       fresh: false,
       reason: probe.reason ?? "auth",
       retryable: true,
-      ...(await queueJson(db, now)),
+      ...(await queueHealthJson(db, now)),
     });
   }
 
@@ -112,30 +102,7 @@ export async function POST(request: Request) {
           ? markThreadRead(token, threadId)
           : setSubscriptionIgnored(token, threadId, true)
     );
-    // Heal rows queued before local-first write-back (isDone/isRead still 0).
-    // New bulk calls already hide locally, so this is a no-op for them.
-    const doneIds = drained.succeededItems
-      .filter((i) => i.action === "done" || i.action === "unsubscribe")
-      .map((i) => i.threadId);
-    const readIds = drained.succeededItems
-      .filter((i) => i.action === "read")
-      .map((i) => i.threadId);
-    if (doneIds.length > 0 || readIds.length > 0) {
-      writeTransaction(db, (tx) => {
-        for (const chunk of chunkIds(doneIds)) {
-          tx.update(notifications)
-            .set({ isDone: 1, localUnread: 0 })
-            .where(inArray(notifications.id, chunk))
-            .run();
-        }
-        for (const chunk of chunkIds(readIds)) {
-          tx.update(notifications)
-            .set({ isRead: 1, localUnread: 0 })
-            .where(inArray(notifications.id, chunk))
-            .run();
-        }
-      });
-    }
+    await healDrainedWritebacks(db, drained.succeededItems);
   }
 
   const syncStates = await readSyncStates(db, [
@@ -160,7 +127,7 @@ export async function POST(request: Request) {
       upserted: 0,
       markedDone: 0,
       discoveredRepos: 0,
-      ...(await queueJson(db, now)),
+      ...(await queueHealthJson(db, now)),
       notModified: true,
     });
   }
@@ -199,7 +166,7 @@ export async function POST(request: Request) {
       fresh: false,
       reason: listed.reason ?? "unknown",
       retryable: true,
-      ...(await queueJson(db, now)),
+      ...(await queueHealthJson(db, now)),
     });
   }
 
@@ -231,7 +198,7 @@ export async function POST(request: Request) {
       upserted: 0,
       markedDone: 0,
       discoveredRepos: 0,
-      ...(await queueJson(db, now)),
+      ...(await queueHealthJson(db, now)),
       notModified: true,
     });
   }
@@ -278,6 +245,6 @@ export async function POST(request: Request) {
     upserted: summary.upserted,
     markedDone,
     discoveredRepos: summary.discoveredRepos,
-    ...(await queueJson(db, now)),
+    ...(await queueHealthJson(db, now)),
   });
 }

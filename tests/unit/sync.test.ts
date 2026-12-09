@@ -485,4 +485,60 @@ describe("remote-done propagation", () => {
     expect(rows[0]?.isDone).toBe(0);
     expect(rows[0]?.localUnread).toBe(1);
   });
+
+  test("repo-scoped remote-done only marks missing rows in that repository", async () => {
+    const db = createMemoryDb().db;
+    await upsertThreads(
+      db,
+      [
+        thread({ id: "3101", repoFullName: "acme/web" }),
+        thread({ id: "3102", repoFullName: "acme/web" }),
+        thread({ id: "3201", repoFullName: "acme/api" }),
+      ],
+      null,
+      1792000001000,
+      resolve
+    );
+    const result = await applyRemoteDone(db, new Set(["3101"]), new Set(), {
+      repositoryId: "acme--web",
+    });
+    expect(result.markedDone).toBe(1);
+    const rows = await db.select().from(schema.notifications);
+    expect(rows.find((r) => r.id === "3101")?.isDone).toBe(0);
+    expect(rows.find((r) => r.id === "3102")?.isDone).toBe(1);
+    expect(rows.find((r) => r.id === "3201")?.isDone).toBe(0);
+  });
+
+  test("upsertThreads with forceRetry re-resolves a thread waiting on subject retry backoff", async () => {
+    const db = createMemoryDb().db;
+    const item = thread({ id: "3301", updatedAt: 1792000000000 });
+    await upsertThreads(db, [item], null, 1792000001000, async () => ({
+      ok: false,
+      url: "https://github.com/acme/web",
+      state: null,
+      merged: null,
+    }));
+
+    let resolveCalls = 0;
+    const resolveOk = async () => {
+      resolveCalls += 1;
+      return {
+        ok: true,
+        url: "https://github.com/acme/web/pull/77",
+        state: "open",
+        merged: false,
+      };
+    };
+
+    // Normal sync respects the backoff and skips re-resolving.
+    await upsertThreads(db, [item], null, 1792000002000, resolveOk);
+    expect(resolveCalls).toBe(0);
+
+    // Force retry bypasses the backoff and resolves immediately.
+    await upsertThreads(db, [item], null, 1792000002000, resolveOk, { forceRetry: true });
+    expect(resolveCalls).toBe(1);
+    const rows = await db.select().from(schema.notifications).where(eq(schema.notifications.id, "3301"));
+    expect(rows[0]?.sourceUrl).toBe("https://github.com/acme/web/pull/77");
+    expect(rows[0]?.subjectState).toBe("open");
+  });
 });

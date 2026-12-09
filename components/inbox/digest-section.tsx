@@ -3,7 +3,9 @@
 import * as React from "react";
 import { Badge } from "@/components/ui/badge";
 import { Collapsible } from "@/components/ui/collapsible";
+import { SyncSpinner } from "@/components/ui/sync-spinner";
 import { RepoSnoozeMenu } from "@/components/inbox/repo-snooze-menu";
+import { WokeIndicator } from "@/components/woke-indicator";
 
 export interface DigestGroup {
   repositoryId: string;
@@ -16,12 +18,15 @@ export interface DigestGroup {
   unreadCount?: number;
   isSnoozed?: boolean;
   snoozeLabel?: string;
+  isWoke?: boolean;
+  wokeAt?: number | null;
 }
 
 /** Collapsed quiet-digest repositories waiting for their due date. */
 export function DigestSection({
   groups,
   onSnooze,
+  onDismissWoke,
   snoozeDisabled,
   onRhythm,
   rhythmDisabled,
@@ -30,10 +35,13 @@ export function DigestSection({
   busyRepoIds,
   onMarkAllRead,
   markAllReadBusy,
+  onForceSync,
+  syncingRepoIds,
   onCopied,
 }: {
   groups: DigestGroup[];
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
+  onDismissWoke?: (id: string) => void;
   snoozeDisabled?: boolean;
   onRhythm?: (id: string, rhythm: string) => void;
   rhythmDisabled?: boolean;
@@ -43,6 +51,9 @@ export function DigestSection({
   busyRepoIds?: Set<string>;
   onMarkAllRead?: (id: string) => void;
   markAllReadBusy?: boolean;
+  onForceSync?: (id: string) => void;
+  /** Per-repo force-sync pending set. */
+  syncingRepoIds?: Set<string>;
   onCopied?: (id: string, ok: boolean) => void;
 }) {
   if (groups.length === 0) return null;
@@ -57,6 +68,7 @@ export function DigestSection({
           key={g.repositoryId}
           group={g}
           onSnooze={onSnooze}
+          onDismissWoke={onDismissWoke}
           snoozeDisabled={snoozeDisabled}
           onRhythm={onRhythm}
           rhythmDisabled={rhythmDisabled}
@@ -65,6 +77,8 @@ export function DigestSection({
           busyRepoIds={busyRepoIds}
           onMarkAllRead={onMarkAllRead}
           markAllReadBusy={markAllReadBusy}
+          onForceSync={onForceSync}
+          syncingRepoIds={syncingRepoIds}
           onCopied={onCopied}
         />
       ))}
@@ -76,6 +90,7 @@ export function DigestSection({
 function DigestRow({
   group: g,
   onSnooze,
+  onDismissWoke,
   snoozeDisabled,
   onRhythm,
   rhythmDisabled,
@@ -84,10 +99,13 @@ function DigestRow({
   busyRepoIds,
   onMarkAllRead,
   markAllReadBusy,
+  onForceSync,
+  syncingRepoIds,
   onCopied,
 }: {
   group: DigestGroup;
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
+  onDismissWoke?: (id: string) => void;
   snoozeDisabled?: boolean;
   onRhythm?: (id: string, rhythm: string) => void;
   rhythmDisabled?: boolean;
@@ -96,12 +114,16 @@ function DigestRow({
   busyRepoIds?: Set<string>;
   onMarkAllRead?: (id: string) => void;
   markAllReadBusy?: boolean;
+  onForceSync?: (id: string) => void;
+  syncingRepoIds?: Set<string>;
   onCopied?: (id: string, ok: boolean) => void;
 }) {
   const [contextAnchor, setContextAnchor] = React.useState<{ x: number; y: number } | null>(null);
   // Quiet rows are all not-done, so done targets the full pending count.
   // Read targets only the unread subset once the server reports it.
   const readable = g.unreadCount ?? g.pendingCount;
+  const repoBusy = busyRepoIds?.has(g.repositoryId) ?? false;
+  const repoSyncing = syncingRepoIds?.has(g.repositoryId) ?? false;
   return (
     <div
       data-actions-row
@@ -117,8 +139,25 @@ function DigestRow({
           title={<span>{g.repositoryName}</span>}
           meta={
             <span className="flex items-center gap-2">
+              {repoSyncing ? (
+                <span
+                  role="status"
+                  aria-label={`Syncing ${g.repositoryName}`}
+                  className="inline-flex items-center text-muted-foreground"
+                >
+                  <SyncSpinner className="h-3.5 w-3.5" />
+                  <span className="sr-only">Syncing…</span>
+                </span>
+              ) : null}
               <Badge variant="muted">{g.pendingCount} pending</Badge>
               <Badge variant="muted">{g.rhythm}</Badge>
+              {g.isWoke ? (
+                <WokeIndicator
+                  variant="badge"
+                  repoName={g.repositoryName}
+                  wokeAt={g.wokeAt}
+                />
+              ) : null}
               <span className="text-xs text-muted-foreground">
                 {g.isSnoozed ? `snoozed until ${g.snoozeLabel}` : `due ${g.nextDueLabel}`}
               </span>
@@ -132,23 +171,28 @@ function DigestRow({
           </p>
         </Collapsible>
       </div>
-      {(onSnooze || onRhythm) ? (
+      {(onSnooze || onRhythm || onForceSync) ? (
         <span className="pt-2">
           <RepoSnoozeMenu
             repoId={g.repositoryId}
             fullName={g.repositoryName}
             isSnoozed={g.isSnoozed ?? false}
+            isWoke={g.isWoke}
             disabled={snoozeDisabled}
             onSnooze={onSnooze}
+            onDismissWoke={onDismissWoke}
             currentRhythm={g.rhythm}
             onRhythm={onRhythm}
             rhythmDisabled={rhythmDisabled ?? snoozeDisabled}
             onMarkAllDone={onMarkAllDone}
-            markAllDoneDisabled={((busyRepoIds?.has(g.repositoryId) ?? false) || (markAllDoneBusy ?? false)) || g.pendingCount === 0}
+            markAllDoneDisabled={(repoBusy || (markAllDoneBusy ?? false)) || g.pendingCount === 0}
             markAllDoneCount={g.pendingCount}
             onMarkAllRead={onMarkAllRead}
-            markAllReadDisabled={((busyRepoIds?.has(g.repositoryId) ?? false) || (markAllReadBusy ?? false)) || readable === 0}
+            markAllReadDisabled={(repoBusy || (markAllReadBusy ?? false)) || readable === 0}
             markAllReadCount={readable}
+            onForceSync={onForceSync}
+            forceSyncBusy={repoSyncing}
+            forceSyncDisabled={repoBusy || repoSyncing}
             onCopied={onCopied}
             reveal="row"
             contextAnchor={contextAnchor}

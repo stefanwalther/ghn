@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
-import { inArray } from "drizzle-orm";
-import { mutedSubjects, notifications, writebackQueue } from "@/db/schema";
+import { and, inArray, isNotNull, lte, sql } from "drizzle-orm";
+import { mutedSubjects, notifications, repositories } from "@/db/schema";
 import {
   validateBulkInput,
   validateBulkRepoInput,
@@ -11,7 +11,12 @@ import {
 import { scheduleBackgroundDrain } from "@/lib/background-drain";
 import { chunkIds } from "@/lib/batch";
 import { actionableIdsQuery } from "@/lib/notifications-query";
-import { enqueueWritebacksSync, type WritebackAction } from "@/lib/queue";
+import {
+  clearQueuedWritebacksSync,
+  enqueueWritebacksSync,
+  type WritebackAction,
+} from "@/lib/queue";
+import { notifyQueueChanged } from "@/lib/queue-events";
 import type { Db } from "@/db/client";
 import { writeTransaction } from "@/db/tx";
 
@@ -53,7 +58,8 @@ async function commitAndPushLater(
   ids: string[],
   action: WritebackAction,
   extra: Record<string, unknown>,
-  mutes: Array<{ repositoryId: string; subject: string }> = []
+  mutes: Array<{ repositoryId: string; subject: string }> = [],
+  affectedRepoIds: string[] = []
 ) {
   const now = nowMs();
   writeTransaction(db, (tx) => {
@@ -61,8 +67,27 @@ async function commitAndPushLater(
     for (const mute of mutes) {
       tx.insert(mutedSubjects).values(mute).onConflictDoNothing().run();
     }
+    // Once a repository's last open notification is finished, clear any
+    // expired snooze so future activity days later does not revive a stale
+    // Woke indicator. Active future snoozes stay untouched.
+    if ((action === "done" || action === "unsubscribe") && affectedRepoIds.length > 0) {
+      for (const chunk of chunkIds(affectedRepoIds)) {
+        tx.update(repositories)
+          .set({ snoozedUntil: null })
+          .where(
+            and(
+              inArray(repositories.id, chunk),
+              isNotNull(repositories.snoozedUntil),
+              lte(repositories.snoozedUntil, now),
+              sql`NOT EXISTS (SELECT 1 FROM ${notifications} WHERE ${notifications.repositoryId} = ${repositories.id} AND ${notifications.isDone} = 0)`
+            )
+          )
+          .run();
+      }
+    }
     enqueueWritebacksSync(tx, ids, action, null, now);
   });
+  notifyQueueChanged();
   scheduleBackgroundDrain(ids, action);
   return NextResponse.json({
     updated: ids.length,
@@ -100,7 +125,7 @@ async function repoWide(
 ) {
   const ids = await actionableIds(db, repositoryIds, action, scope);
   if (ids.length === 0) return NextResponse.json({ updated: 0, action, ...extra });
-  return commitAndPushLater(db, ids, action, extra);
+  return commitAndPushLater(db, ids, action, extra, [], repositoryIds);
 }
 
 function hasKey(body: unknown, key: string): body is Record<string, unknown> {
@@ -176,14 +201,15 @@ export async function POST(request: Request) {
     // Local only. The user's latest intent wins: drop superseded retries in
     // the same transaction so a queued done or read cannot resurrect the
     // row on the next drain.
-    writeTransaction(db, (tx) => {
+    const cleared = writeTransaction(db, (tx) => {
       updateChunked(tx, ids, { isDone: 0, isRead: 0, localUnread: 1 });
-      for (const chunk of chunkIds(ids)) {
-        tx.delete(writebackQueue).where(inArray(writebackQueue.threadId, chunk)).run();
-      }
+      return clearQueuedWritebacksSync(tx, ids);
     });
+    if (cleared > 0) notifyQueueChanged();
     return NextResponse.json({ updated: ids.length, action });
   }
+
+  const affectedRepoIds = [...new Set(existing.map((n) => n.repositoryId))];
 
   if (action === "unsubscribe") {
     const mutes = new Map(
@@ -192,8 +218,8 @@ export async function POST(request: Request) {
         { repositoryId: n.repositoryId, subject: n.subject },
       ])
     );
-    return commitAndPushLater(db, ids, "unsubscribe", {}, [...mutes.values()]);
+    return commitAndPushLater(db, ids, "unsubscribe", {}, [...mutes.values()], affectedRepoIds);
   }
 
-  return commitAndPushLater(db, ids, action as "done" | "read", {});
+  return commitAndPushLater(db, ids, action as "done" | "read", {}, [], affectedRepoIds);
 }

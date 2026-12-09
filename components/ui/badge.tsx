@@ -16,6 +16,7 @@ const badgeVariants = cva(
         destructive:
           "border border-destructive/20 bg-destructive/10 text-destructive",
         merged: "border border-merged/25 bg-merged/10 text-merged",
+        woke: "border border-woke/30 bg-woke/10 text-woke",
         outline: "text-foreground",
       },
     },

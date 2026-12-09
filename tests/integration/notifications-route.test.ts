@@ -44,6 +44,8 @@ interface InboxItem {
   sourceUrl: string;
   due: boolean;
   dueLabel: string | null;
+  isWoke: boolean;
+  wokeAt: number | null;
 }
 
 interface TypeFacet {
@@ -59,7 +61,10 @@ interface RepoFacet {
   quiet: number;
   pending: number;
   unread: number;
+  snoozedUntil: number | null;
   isSnoozed: boolean;
+  isWoke: boolean;
+  wokeAt: number | null;
 }
 
 interface CollapsedGroup {
@@ -73,6 +78,8 @@ interface CollapsedGroup {
   items: unknown[];
   isSnoozed: boolean;
   snoozeLabel: string;
+  isWoke: boolean;
+  wokeAt: number | null;
 }
 
 interface InboxResponse {
@@ -527,7 +534,36 @@ describe("a snoozed repository", () => {
       main: 0,
       quiet: 10,
       isSnoozed: true,
+      isWoke: false,
+      wokeAt: null,
     });
+  });
+
+  test("an expired snooze returns open items to the main flow with the Woke flag", async () => {
+    const wokeAt = NOW - 15 * 60 * 1000;
+    await db
+      .update(repositories)
+      .set({ snoozedUntil: wokeAt })
+      .where(eq(repositories.id, "acme--web"));
+    await db
+      .update(notifications)
+      .set({ isDone: 1 })
+      .where(eq(notifications.id, "n_001"));
+
+    const body = await load("?state=all");
+    expect(repoFacet(body.facets, "acme--web")).toMatchObject({
+      isSnoozed: false,
+      isWoke: true,
+      wokeAt,
+      snoozedUntil: wokeAt,
+    });
+    const webOpen = body.mainFlow.filter((i) => i.repositoryId === "acme--web" && i.isDone === 0);
+    const webDone = body.mainFlow.filter((i) => i.repositoryId === "acme--web" && i.isDone === 1);
+    expect(webOpen.length).toBeGreaterThan(0);
+    expect(webOpen.every((i) => i.isWoke && i.wokeAt === wokeAt)).toBe(true);
+    expect(webDone).toHaveLength(1);
+    expect(webDone[0]?.isWoke).toBe(false);
+    expect(webDone[0]?.wokeAt).toBeNull();
   });
 });
 

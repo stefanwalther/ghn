@@ -22,11 +22,15 @@ import {
   applyBulkToCache,
   applyRepoDoneToCache,
   applyRepoReadToCache,
+  clearRepoWokeInCache,
   filtersOfKey,
   flattenPages,
   mergeItemInCache,
   removeItemFromCache,
+  restoreRepoWokeInCache,
+  snapshotRepoWokeInCache,
   type NotificationsCache,
+  type RepoWokeSnapshot,
 } from "./notifications-cache";
 import { buildRepoBulkBody, type RepoBulkFilterScope } from "./repo-bulk-scope";
 import { syncErrorMessage } from "./sync-errors";
@@ -120,6 +124,7 @@ export interface NotificationsResponse {
 }
 
 export interface RepositoriesResponse {
+  now?: number;
   repositories: RepoRowData[];
 }
 
@@ -501,6 +506,77 @@ export interface SyncResponse {
   notModified?: boolean;
 }
 
+export interface RepoSyncResponse {
+  now?: number;
+  repositoryId?: string;
+  fullName?: string;
+  fresh?: boolean;
+  reason?: unknown;
+  retryable?: boolean;
+  unreachable?: boolean;
+  upserted?: number;
+  markedDone?: number;
+  subjectStatesUpdated?: number;
+  queueDepth?: number;
+}
+
+/**
+ * Per-repository force sync: pulls every notification for one repository
+ * directly from GitHub without waiting on the global poll window, reconciles
+ * remote-done threads and live PR/issue states, and tracks overlapping
+ * per-repo syncs independently.
+ */
+export function useRepoSync() {
+  const client = useQueryClient();
+  const [syncingRepoIds, setSyncingRepoIds] = React.useState<Set<string>>(new Set());
+  const inFlightRef = React.useRef<Set<string>>(new Set());
+  const { mutateAsync } = useMutation({
+    mutationFn: (vars: { id: string; deferRefresh?: boolean }) =>
+      fetchJson<RepoSyncResponse>(
+        `/api/repositories/${encodeURIComponent(vars.id)}/sync`,
+        {
+          method: "POST",
+          cache: "no-store",
+        },
+        SYNC_TIMEOUT_MS
+      ),
+    onSettled: (data, _error, vars) => {
+      if (vars.deferRefresh) return;
+      void client.invalidateQueries({ queryKey: ["notifications"] });
+      void client.invalidateQueries({ queryKey: queryKeys.repositories() });
+      void client.invalidateQueries({ queryKey: ["thread"] });
+      if (data?.fresh) {
+        void client.invalidateQueries({ queryKey: queryKeys.rateLimits() });
+      }
+      if (data && data.fresh === false && data.reason === "auth") {
+        void client.invalidateQueries({ queryKey: queryKeys.connection() });
+        void client.invalidateQueries({ queryKey: queryKeys.settings() });
+      }
+    },
+  });
+
+  const syncRepo = React.useCallback(
+    async (id: string, opts?: { deferRefresh?: boolean }): Promise<RepoSyncResponse | null> => {
+      if (inFlightRef.current.has(id)) return null;
+      inFlightRef.current.add(id);
+      setSyncingRepoIds((prev) => new Set(prev).add(id));
+      try {
+        return await mutateAsync({ id, deferRefresh: opts?.deferRefresh });
+      } finally {
+        inFlightRef.current.delete(id);
+        setSyncingRepoIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }
+    },
+    [mutateAsync]
+  );
+
+  return { syncRepo, syncingRepoIds, isPending: syncingRepoIds.size > 0 };
+}
+
 export interface ConnectionState {
   connected: boolean;
   reason?: string;
@@ -645,6 +721,7 @@ export interface RepositoryPatch {
   rhythm?: string;
   snoozedUntil?: number | null;
   pinned?: boolean;
+  dismissWoke?: boolean;
 }
 
 /**
@@ -677,26 +754,58 @@ export function useUpdateRepository() {
       if (previous) {
         client.setQueryData<RepositoriesResponse>(key, {
           ...previous,
-          repositories: previous.repositories.map((repo) =>
-            repo.id === vars.id ? { ...repo, ...vars.patch } : repo
-          ),
+          repositories: previous.repositories.map((repo) => {
+            if (repo.id !== vars.id) return repo;
+            const { dismissWoke, ...fields } = vars.patch;
+            const next = { ...repo, ...fields };
+            if (dismissWoke === true && repo.isWoke) {
+              next.isWoke = false;
+              next.wokeAt = null;
+              next.snoozedUntil = null;
+            } else if (vars.patch.snoozedUntil !== undefined) {
+              next.isWoke = false;
+              next.wokeAt = null;
+            }
+            return next;
+          }),
         });
       }
-      return { before };
+      let previousWoke: Array<[QueryKey, RepoWokeSnapshot]> | undefined;
+      if (vars.patch.dismissWoke === true) {
+        await client.cancelQueries({ queryKey: ["notifications"] });
+        previousWoke = [];
+        for (const [notifKey, data] of client.getQueriesData<NotificationsCache>({
+          queryKey: ["notifications"],
+        })) {
+          if (!data || !filtersOfKey(notifKey)) continue;
+          const snap = snapshotRepoWokeInCache(data, vars.id);
+          if (snap) {
+            previousWoke.push([notifKey, snap]);
+            client.setQueryData<NotificationsCache>(notifKey, clearRepoWokeInCache(data, vars.id));
+          }
+        }
+      }
+      return { before, previousWoke };
     },
     onError: (_error, vars, context) => {
       // Restore only this repository, so a failure cannot undo the
       // optimistic change of a sibling updated at the same time.
       const before = context?.before;
-      if (!before) return;
-      client.setQueryData<RepositoriesResponse>(key, (old) =>
-        old
-          ? {
-              ...old,
-              repositories: old.repositories.map((repo) => (repo.id === vars.id ? before : repo)),
-            }
-          : old
-      );
+      if (before) {
+        client.setQueryData<RepositoriesResponse>(key, (old) =>
+          old
+            ? {
+                ...old,
+                repositories: old.repositories.map((repo) => (repo.id === vars.id ? before : repo)),
+              }
+            : old
+        );
+      }
+      for (const [notifKey, snap] of context?.previousWoke ?? []) {
+        client.setQueryData<NotificationsCache>(notifKey, (old) =>
+          old ? restoreRepoWokeInCache(old, vars.id, snap) : old
+        );
+      }
     },
     onSettled: (_data, _error, vars) => {
       if (vars.deferRefresh) return;
@@ -790,13 +899,225 @@ export interface QueueResponse {
   fetchedAt: number;
 }
 
-export function useQueue(options?: { enabled?: boolean }) {
+export type QueueRefetchInterval =
+  | number
+  | false
+  | ((data: QueueResponse | undefined) => number | false);
+
+export function useQueue(options?: {
+  enabled?: boolean;
+  refetchIntervalMs?: QueueRefetchInterval;
+}) {
+  const interval = options?.refetchIntervalMs;
   return useQuery({
     queryKey: queryKeys.queue(),
     queryFn: () =>
       fetchJson<QueueResponse>("/api/queue", { cache: "no-store" }),
     enabled: options?.enabled,
+    refetchInterval:
+      typeof interval === "function"
+        ? (q) => interval(q.state.data)
+        : (interval ?? false),
   });
+}
+
+/** Adaptive fallback polling cadence while queue rows are pending. */
+export const QUEUE_FALLBACK_ACTIVE_POLL_MS = 2_000;
+/** Adaptive fallback polling cadence while the queue is empty. */
+export const QUEUE_FALLBACK_IDLE_POLL_MS = 15_000;
+/** Bounded SSE reconnect backoff sequence (capped at 5 seconds). */
+export const QUEUE_SSE_RECONNECT_DELAYS_MS = [2_000, 4_000, 5_000] as const;
+/** Max wait for the first SSE snapshot before falling back to polling. */
+export const QUEUE_SSE_HANDSHAKE_TIMEOUT_MS = 5_000;
+
+export type LiveQueueMode = "idle" | "connecting" | "live" | "polling";
+
+function isQueueResponse(value: unknown): value is QueueResponse {
+  if (typeof value !== "object" || value === null) return false;
+  const rec = value as Record<string, unknown>;
+  if (!Array.isArray(rec.items)) return false;
+  if (typeof rec.fetchedAt !== "number") return false;
+  if (typeof rec.health !== "object" || rec.health === null) return false;
+  const health = rec.health as Record<string, unknown>;
+  return typeof health.depth === "number" && typeof health.oldestAgeMs === "number";
+}
+
+function adaptiveQueuePollInterval(data: QueueResponse | undefined): number {
+  return (data?.health.depth ?? 0) > 0
+    ? QUEUE_FALLBACK_ACTIVE_POLL_MS
+    : QUEUE_FALLBACK_IDLE_POLL_MS;
+}
+
+function isDocumentVisible(): boolean {
+  return typeof document === "undefined" || document.visibilityState !== "hidden";
+}
+
+/**
+ * Live queue subscription for `/event-queue`. Writes incoming SSE snapshots
+ * straight into the TanStack Query `queryKeys.queue()` cache so the viewer
+ * stays synchronized without polling while SSE is connected, falls back
+ * automatically to adaptive short polling with bounded reconnect backoff if
+ * SSE is unavailable or drops, and suspends connections while the tab is hidden.
+ */
+export function useLiveQueue(options?: { enabled?: boolean }) {
+  const enabled = options?.enabled ?? true;
+  const client = useQueryClient();
+  const [mode, setMode] = React.useState<LiveQueueMode>("idle");
+  const [visible, setVisible] = React.useState<boolean>(isDocumentVisible);
+
+  const query = useQueue({
+    enabled,
+    refetchIntervalMs:
+      enabled && visible && mode === "polling" ? adaptiveQueuePollInterval : false,
+  });
+
+  const refetchRef = React.useRef(query.refetch);
+  refetchRef.current = query.refetch;
+  const needsFallbackRefetchRef = React.useRef(false);
+
+  React.useEffect(() => {
+    if (!enabled || typeof document === "undefined") return;
+    let wasVisible = isDocumentVisible();
+    setVisible(wasVisible);
+    const onVisibility = () => {
+      const nowVisible = isDocumentVisible();
+      setVisible(nowVisible);
+      if (nowVisible && !wasVisible) {
+        if (typeof EventSource !== "function") {
+          void refetchRef.current();
+        } else {
+          needsFallbackRefetchRef.current = true;
+        }
+      }
+      wasVisible = nowVisible;
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [enabled]);
+
+  React.useEffect(() => {
+    if (!enabled) {
+      needsFallbackRefetchRef.current = false;
+    }
+    if (!enabled || !visible) {
+      setMode("idle");
+      return;
+    }
+
+    if (typeof EventSource !== "function") {
+      setMode("polling");
+      return;
+    }
+
+    let disposed = false;
+    let es: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryIndex = 0;
+    let pollingActive = false;
+
+    const clearReconnect = () => {
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+
+    const clearHandshake = () => {
+      if (handshakeTimer !== null) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+      }
+    };
+
+    const onSnapshot = (event: Event) => {
+      if (disposed) return;
+      const raw = (event as MessageEvent).data;
+      if (typeof raw !== "string") return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      if (!isQueueResponse(parsed)) return;
+      retryIndex = 0;
+      pollingActive = false;
+      clearReconnect();
+      clearHandshake();
+      needsFallbackRefetchRef.current = true;
+      void client.cancelQueries(
+        { queryKey: queryKeys.queue(), exact: true },
+        { revert: true, silent: true }
+      );
+      client.setQueryData<QueueResponse>(queryKeys.queue(), parsed);
+      setMode("live");
+    };
+
+    const closeSource = () => {
+      clearHandshake();
+      if (!es) return;
+      es.removeEventListener("snapshot", onSnapshot);
+      es.onerror = null;
+      es.close();
+      es = null;
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed || reconnectTimer !== null) return;
+      const delay =
+        QUEUE_SSE_RECONNECT_DELAYS_MS[
+          Math.min(retryIndex, QUEUE_SSE_RECONNECT_DELAYS_MS.length - 1)
+        ]!;
+      retryIndex += 1;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, delay);
+    };
+
+    const onError = () => {
+      if (disposed) return;
+      closeSource();
+      pollingActive = true;
+      setMode("polling");
+      if (needsFallbackRefetchRef.current) {
+        needsFallbackRefetchRef.current = false;
+        void refetchRef.current();
+      }
+      scheduleReconnect();
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      closeSource();
+      const source = new EventSource("/api/queue/stream");
+      es = source;
+      source.addEventListener("snapshot", onSnapshot);
+      source.onerror = onError;
+      handshakeTimer = setTimeout(() => {
+        handshakeTimer = null;
+        if (disposed || es !== source) return;
+        if (!pollingActive) {
+          needsFallbackRefetchRef.current = true;
+        }
+        onError();
+      }, QUEUE_SSE_HANDSHAKE_TIMEOUT_MS);
+    };
+
+    setMode("connecting");
+    connect();
+
+    return () => {
+      disposed = true;
+      clearReconnect();
+      closeSource();
+    };
+  }, [client, enabled, visible]);
+
+  return { query, mode };
 }
 
 export interface QueueHealthResponse {

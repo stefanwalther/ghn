@@ -17,7 +17,7 @@ import { notifications, repositories, type Repository } from "@/db/schema";
 import { readTransaction, type Tx } from "@/db/tx";
 import { formatDueDate, isDue } from "@/lib/digest";
 import { ageBounds, TYPE_FILTERS, type AgeFilter } from "@/lib/filters";
-import { formatSnoozeUntil, isSnoozed } from "@/lib/snooze";
+import { formatSnoozeUntil, isSnoozed, isWoke, wokeAtOf } from "@/lib/snooze";
 import type { InboxFilters } from "@/lib/view-state";
 
 type DbOrTx = Db | Tx;
@@ -240,6 +240,7 @@ export function inboxPageQuery(
       repositoryName: r.fullName,
       rhythm: r.rhythm,
       lastPromotedAt: r.lastPromotedAt,
+      snoozedUntil: r.snoozedUntil,
     })
     .from(n)
     .leftJoin(r, eq(r.id, n.repositoryId))
@@ -420,6 +421,8 @@ export interface InboxPageItem {
   sourceUrl: string;
   due: boolean;
   dueLabel: string | null;
+  isWoke: boolean;
+  wokeAt: number | null;
 }
 
 export interface InboxDigestGroup {
@@ -433,6 +436,8 @@ export interface InboxDigestGroup {
   items: InboxPageItem[];
   isSnoozed: boolean;
   snoozeLabel: string;
+  isWoke: boolean;
+  wokeAt: number | null;
 }
 
 export interface InboxFacets {
@@ -444,7 +449,10 @@ export interface InboxFacets {
     quiet: number;
     pending: number;
     unread: number;
+    snoozedUntil: number | null;
     isSnoozed: boolean;
+    isWoke: boolean;
+    wokeAt: number | null;
     rhythm: string;
   }[];
 }
@@ -527,7 +535,10 @@ export async function readInboxPage(
           quiet: stats?.quiet ?? 0,
           pending: stats?.pending ?? 0,
           unread: stats?.unread ?? 0,
+          snoozedUntil: repo.snoozedUntil,
           isSnoozed: isSnoozed(repo.snoozedUntil, now),
+          isWoke: isWoke(repo.snoozedUntil, now),
+          wokeAt: wokeAtOf(repo.snoozedUntil, now),
           rhythm: repo.rhythm,
         };
       }),
@@ -566,6 +577,8 @@ export async function readInboxPage(
           items: [],
           isSnoozed: repo ? isSnoozed(repo.snoozedUntil, now) : false,
           snoozeLabel: formatSnoozeUntil(repo?.snoozedUntil ?? null, now),
+          isWoke: repo ? isWoke(repo.snoozedUntil, now) : false,
+          wokeAt: repo ? wokeAtOf(repo.snoozedUntil, now) : null,
         };
       });
 
@@ -599,6 +612,8 @@ export async function readInboxPage(
       const lastPromotedAt = repo?.lastPromotedAt ?? null;
       const justPromoted =
         rhythm === "immediate" && lastPromotedAt != null && now - lastPromotedAt < DAY;
+      const wokeAt =
+        row.isDone === 0 && repo !== undefined ? wokeAtOf(repo.snoozedUntil ?? null, now) : null;
       return {
         id: row.id,
         repositoryId: row.repositoryId,
@@ -618,6 +633,8 @@ export async function readInboxPage(
           row.isDone === 0 && repo !== undefined && (rhythm !== "immediate" || justPromoted)
             ? "Digest due"
             : null,
+        isWoke: wokeAt !== null,
+        wokeAt,
       };
     });
 

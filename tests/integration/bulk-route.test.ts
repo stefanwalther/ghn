@@ -4,7 +4,7 @@ import { db, sqlite } from "../support/db-client.node";
 import { seedTestDataset } from "../support/fixtures";
 import { startGitHubStandIn, type StandIn } from "../support/github-stand-in";
 import { withEnv } from "../support/test-env";
-import { mutedSubjects, notifications, writebackQueue } from "@/db/schema";
+import { mutedSubjects, notifications, repositories, writebackQueue } from "@/db/schema";
 import { backgroundDrainsSettled } from "@/lib/background-drain";
 import { actionableIdsQuery } from "@/lib/notifications-query";
 
@@ -968,5 +968,83 @@ describe("SQL-scoped bulk candidate resolution and chunked validation", () => {
     } finally {
       prepareSpy.mockRestore();
     }
+  });
+});
+
+describe("queue change notifications", () => {
+  test("bulk enqueue emits a post-commit notification and unread emits only when queued rows are deleted", async () => {
+    const { resetQueueEventBus, subscribeQueueChanges } = await import("@/lib/queue-events");
+
+    // Clean unread with no queued row must not emit a queue change notification.
+    resetQueueEventBus();
+    const onUnreadClean = vi.fn();
+    subscribeQueueChanges(onUnreadClean);
+    await bulk({ ids: ["n_001"], action: "unread" });
+    expect(onUnreadClean).not.toHaveBeenCalled();
+
+    // Bulk done enqueues a row and notifies after commit.
+    standIn.setScenario("/notifications/threads/n_001", { status: 500 });
+    resetQueueEventBus();
+    const onEnqueue = vi.fn();
+    subscribeQueueChanges(onEnqueue);
+    await bulk({ ids: ["n_001"], action: "done" });
+    expect(onEnqueue).toHaveBeenCalled();
+    await backgroundDrainsSettled();
+    expect(await queueRows()).toHaveLength(1);
+
+    // Marking that queued thread unread deletes its queue row and notifies post-commit.
+    resetQueueEventBus();
+    const onUnreadClear = vi.fn();
+    subscribeQueueChanges(onUnreadClear);
+    await bulk({ ids: ["n_001"], action: "unread" });
+    expect(await queueRows()).toHaveLength(0);
+    expect(onUnreadClear).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("woke cleanup on triage", () => {
+  test("finishing the last open notification of a woke repo clears its expired snooze", async () => {
+    const wokeAt = NOW - 60_000;
+    await db
+      .update(repositories)
+      .set({ snoozedUntil: wokeAt })
+      .where(eq(repositories.id, "acme--web"));
+
+    const webIds = (
+      await db
+        .select({ id: notifications.id })
+        .from(notifications)
+        .where(eq(notifications.repositoryId, "acme--web"))
+    ).map((r) => r.id);
+
+    // Marking a subset done keeps Woke active while open items remain.
+    await bulk({ ids: [webIds[0]!], action: "done" });
+    const mid = await db.select().from(repositories).where(eq(repositories.id, "acme--web"));
+    expect(mid[0]?.snoozedUntil).toBe(wokeAt);
+
+    // Finishing the rest clears the expired snooze so future activity won't revive Woke.
+    await bulk({ ids: webIds.slice(1), action: "done" });
+    const done = await db.select().from(repositories).where(eq(repositories.id, "acme--web"));
+    expect(done[0]?.snoozedUntil).toBeNull();
+  });
+
+  test("repo-wide done clears an expired snooze once no open items remain, but leaves future snoozes intact", async () => {
+    const wokeAt = NOW - 60_000;
+    const future = NOW + 3_600_000;
+    await db
+      .update(repositories)
+      .set({ snoozedUntil: wokeAt })
+      .where(eq(repositories.id, "acme--web"));
+    await db
+      .update(repositories)
+      .set({ snoozedUntil: future })
+      .where(eq(repositories.id, "acme--api"));
+
+    await bulk({ repositoryIds: ["acme--web", "acme--api"], action: "done" });
+
+    const web = await db.select().from(repositories).where(eq(repositories.id, "acme--web"));
+    const api = await db.select().from(repositories).where(eq(repositories.id, "acme--api"));
+    expect(web[0]?.snoozedUntil).toBeNull();
+    expect(api[0]?.snoozedUntil).toBe(future);
   });
 });
