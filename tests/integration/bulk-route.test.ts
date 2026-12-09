@@ -938,8 +938,8 @@ describe("SQL-scoped bulk candidate resolution and chunked validation", () => {
     expect(stillUnread.length).toBeGreaterThanOrEqual(200);
   });
 
-  test("id-list validation chunks lists larger than 200 ids cleanly", async () => {
-    const extra = Array.from({ length: 240 }, (_, i) => ({
+  test("id-list validation chunks lists larger than 250 ids cleanly", async () => {
+    const extra = Array.from({ length: 260 }, (_, i) => ({
       id: `chunk_id_${i}`,
       repositoryId: "acme--web",
       subject: `Chunk ${i}`,
@@ -960,7 +960,7 @@ describe("SQL-scoped bulk candidate resolution and chunked validation", () => {
     try {
       const okRes = await bulk({ ids, action: "unread" });
       expect(okRes.status).toBe(200);
-      expect(okRes.body.updated).toBe(240);
+      expect(okRes.body.updated).toBe(260);
       const selectChunks = prepareSpy.mock.calls.filter(([sqlText]) =>
         String(sqlText).startsWith('select "id", "repository_id", "subject" from "notifications"')
       );
