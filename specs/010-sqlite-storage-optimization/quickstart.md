@@ -1,0 +1,91 @@
+# Quickstart Validation Guide: Local Storage Performance and Footprint Optimization
+
+**Feature**: [spec.md](spec.md) | **Plan**: [plan.md](plan.md) | **Date**: 2026-12-09
+
+This guide lists the offline runnable checks that validate all functional requirements (`FR-001` through `FR-019`) and measurable outcomes (`SC-001` through `SC-009`) against synthetic SQLite databases under `os.tmpdir()` and the local GitHub stand-in, with zero network calls outside loopback and zero contact with any real user database.
+
+---
+
+## Prerequisites
+
+- Bun installed (`bun --version`) and dependencies synced (`make install`)
+- No real GitHub credentials required (tests inject deterministic stand-in URLs and isolated scratch databases)
+
+---
+
+## 1. Fast Merge Gates and Coverage Ratchet
+
+Run all five mandatory local gates plus the merge-base coverage ratchet:
+
+```bash
+make check
+make coverage-check
+```
+
+Expected outcome:
+- `typecheck`, `lint`, `test:unit`, `test:integration`, `test:component`, `test-help`, and `test-build-version` exit `0` (`SC-009`).
+- `coverage-check` reports zero coverage regression against merge base (`SC-009`).
+- `tests/integration/no-network.test.ts` passes with zero external traffic.
+
+---
+
+## 2. Targeted Storage, Query-Plan, and Concurrency Integration Tests
+
+Run the integration suites covering every contract in [contracts/storage-and-query-contracts.md](contracts/storage-and-query-contracts.md) and [data-model.md](data-model.md):
+
+```bash
+bun x vitest run \
+  tests/integration/sqlite-concurrency.test.ts \
+  tests/integration/notifications-route.test.ts \
+  tests/integration/bulk-route.test.ts \
+  tests/integration/queue-health-route.test.ts \
+  tests/integration/queue-route.test.ts \
+  tests/integration/sync-route.test.ts \
+  tests/integration/sync-performance.test.ts \
+  tests/integration/contributions-route.test.ts \
+  tests/integration/perf-bench.test.ts
+```
+
+What these suites verify:
+- **PRAGMAs & schema upgrades (`SC-001`, `SC-008`)**: `wal_autocheckpoint = 250`, `temp_store = 2` (`MEMORY`), `repositories_rhythm_idx` absent (and dropped cleanly from legacy DBs), `writeback_queue_created_idx` and `writeback_queue_failed_idx` present, `readTransaction` synchronous enforcement and WAL snapshot consistency.
+- **Background drain batching & rate-limit stop (`SC-001`, `SC-002`)**: `drainWritebacks` halts on `rate_limited` leaving unclaimed items untouched, commits in batches (`DRAIN_COMMIT_BATCH = 200`), respects withdrawn `mark unread` intents, and preserves ABA safety on replaced rows.
+- **Scoped bulk resolution (`SC-003`)**: `POST /api/notifications/bulk` (`action: "read"` and `"done"`) uses covering index `notifications_facets_idx` for scoped states, matches sidebar counts identically, and chunks > 200 ID validations.
+- **Queue polling & listing (`SC-004`)**: `GET /api/queue/health` runs a single covering query; `GET /api/queue` avoids `TEMP B-TREE FOR ORDER BY`; `queueHealth` runs one grouped pass; `failedWritebackDepth` hits partial index `writeback_queue_failed_idx`.
+- **Inbox reads & query plans (`SC-005`, `SC-006`)**: `readInboxPage` executes inside one `readTransaction`, skips `inboxPageQuery` when `totalCount === 0`, uses covering `LIMIT 1` seeks for type-unfiltered quiet-digest order, excludes quiet repos without `LEFT JOIN` on open reads, and keeps `inboxFacetQuery` on covering `notifications_facets_idx` under `age=7d`.
+- **Sync maintenance & contributions (`SC-007`)**: `sync_state` prefix lookups use PK range seeks (`GLOB`), `pruneEmptyRepositories` / `migrateSeedToLive` / `backfillDueDates` / `refreshUnreachableFlags` / `applyRemoteDone` / `reapplyPendingReads` execute SQL-side with chunked transactional updates, and `GET /api/contributions?days=180` uses a PK date-range scan.
+
+---
+
+## 3. Offline SQLite Benchmark (Existing + Skewed-History Scenarios)
+
+Run the offline SQLite benchmark (extended to measure skewed 90%-done history, 400-item background drain WAL growth, scoped bulk read, queue health, quiet order, age-filtered facets, and 7-repo multi-select alongside existing 500 / 2,500 / 10,000 metrics):
+
+```bash
+bun run perf:db
+```
+
+### Pass Criteria
+
+| Check | Spec Criterion | Pass Threshold |
+| --- | --- | --- |
+| 400-item `drainWritebacks` WAL growth & steady footprint | `SC-001` | < 100 KB WAL growth per 400-item batch; compacted steady ratio <= 1.25x DB size |
+| 400-item `drainWritebacks` rate-limit cutoff | `SC-002` | 0 remote calls and 0 attempt increments on unclaimed rows after rate limit |
+| 5-repo scoped bulk `read` @ 25k rows (90% done) | `SC-003` | < 1 ms (>= 20x faster than unscoped); covering index plan, 0 out-of-scope rows inspected |
+| Queue health polling, list, & failed depth (400+ rows) | `SC-004` | Health summary < 0.5 ms (1 pass); list has no `TEMP B-TREE`; failed depth < 0.1 ms when 0 failed |
+| Empty-match skip, quiet order, & open-page speedup @ 25k | `SC-005` | 0 page queries when `totalCount === 0`; quiet order < 0.5 ms; open page >= 20% faster; snapshot consistent |
+| `age=7d` facets & 7-repo multi-select @ 25k skewed | `SC-006` | `age=7d` facets < 1 ms (covering index); 7-repo query <= baseline latency |
+| Sync maintenance & 180-day contributions @ 25k | `SC-007` | Empty-repo prune >= 10x faster; seed cleanup < 1 ms; contributions uses PK range scan; sync_state batched |
+| 10,000-row `upsertThreads` & upgrade hygiene | `SC-008` | Zero data loss on upgrade; `repositories_rhythm_idx` dropped; insert/update <= existing baseline |
+
+---
+
+## 4. Production Build and End-to-End Regression Check
+
+```bash
+make build
+make test-e2e
+```
+
+Expected outcome:
+- Production `.next/` bundle compiles cleanly.
+- All Playwright E2E specs pass with zero behavioral regressions (`SC-009`).

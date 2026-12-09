@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
-import { and, eq, inArray } from "drizzle-orm";
+import { inArray } from "drizzle-orm";
 import { mutedSubjects, notifications, writebackQueue } from "@/db/schema";
 import {
   validateBulkInput,
@@ -10,7 +10,7 @@ import {
 } from "@/lib/bulk";
 import { scheduleBackgroundDrain } from "@/lib/background-drain";
 import { chunkIds } from "@/lib/batch";
-import { matchAnyAge, matchesAnyTypeFilter } from "@/lib/filters";
+import { actionableIdsQuery } from "@/lib/notifications-query";
 import { enqueueWritebacksSync, type WritebackAction } from "@/lib/queue";
 import type { Db } from "@/db/client";
 import { writeTransaction } from "@/db/tx";
@@ -87,44 +87,8 @@ async function actionableIds(
   action: "done" | "read",
   scope: BulkRepoScope
 ): Promise<string[]> {
-  const rows = await db
-    .select({
-      id: notifications.id,
-      isDone: notifications.isDone,
-      reason: notifications.reason,
-      subjectType: notifications.subjectType,
-      subjectState: notifications.subjectState,
-      prMerged: notifications.prMerged,
-      createdAt: notifications.createdAt,
-    })
-    .from(notifications)
-    .where(
-      and(
-        inArray(notifications.repositoryId, repositoryIds),
-        action === "read" ? eq(notifications.isRead, 0) : eq(notifications.isDone, 0)
-      )
-    );
-  const { states, types, ages } = scope;
-  const hasUnread = states ? states.includes("unread") : true;
-  const hasDone = states ? states.includes("done") : true;
-  const isAllStates = hasUnread && hasDone;
-  const isDoneOnly = hasDone && !hasUnread;
-  const now = nowMs();
-  return rows
-    .filter((n) => {
-      if (!isAllStates && (isDoneOnly ? n.isDone !== 1 : n.isDone !== 0)) return false;
-      if (
-        types &&
-        !matchesAnyTypeFilter(n.reason, n.subjectType, types, {
-          prMerged: (n.prMerged ?? 0) === 1,
-          subjectState: n.subjectState ?? null,
-        })
-      ) {
-        return false;
-      }
-      return !ages || matchAnyAge(n.createdAt, now, ages);
-    })
-    .map((n) => n.id);
+  const rows = await actionableIdsQuery(db, repositoryIds, action, scope, nowMs());
+  return rows.map((row) => row.id);
 }
 
 async function repoWide(
@@ -192,14 +156,18 @@ export async function POST(request: Request) {
   }
   const { ids, action } = checked;
 
-  const existing = await db
-    .select({
-      id: notifications.id,
-      repositoryId: notifications.repositoryId,
-      subject: notifications.subject,
-    })
-    .from(notifications)
-    .where(inArray(notifications.id, ids));
+  const existing: Array<{ id: string; repositoryId: string; subject: string }> = [];
+  for (const chunk of chunkIds(ids)) {
+    const rows = await db
+      .select({
+        id: notifications.id,
+        repositoryId: notifications.repositoryId,
+        subject: notifications.subject,
+      })
+      .from(notifications)
+      .where(inArray(notifications.id, chunk));
+    existing.push(...rows);
+  }
   if (existing.length !== ids.length) {
     return NextResponse.json({ error: "unknown notification id" }, { status: 422 });
   }

@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { eq } from "drizzle-orm";
-import { mutedSubjects, notifications, repositories } from "@/db/schema";
+import { mutedSubjects, notifications, repositories, writebackQueue } from "@/db/schema";
 import { ensureSchema } from "@/db/ensure-schema";
-import { writeTransaction } from "@/db/tx";
+import { readTransaction, writeTransaction } from "@/db/tx";
+import { drainWritebacks, enqueueWritebacks } from "@/lib/queue";
 import { createDb, type TestDb } from "../support/db-client.node";
+import { serve } from "../support/http-stub";
 
 /**
  * SQLite under contention.
@@ -114,6 +116,9 @@ describe("every connection", () => {
     // NORMAL is 1. With WAL it never corrupts; a power cut can lose only
     // the last commits.
     expect(pragma(sqlite, "synchronous")).toBe(1);
+    expect(pragma(sqlite, "wal_autocheckpoint")).toBe(250);
+    // MEMORY is 2: keeps transient sorting/grouping B-trees off disk.
+    expect(pragma(sqlite, "temp_store")).toBe(2);
   });
 
   test("the inbox order, the repository filters and the facets have their indexes", () => {
@@ -132,6 +137,54 @@ describe("every connection", () => {
     expect(names).not.toContain("notifications_repo_idx");
     expect(names).not.toContain("notifications_done_idx");
     expect(names).not.toContain("notifications_repo_read_idx");
+
+    const repoIndexes = indexes(sqlite, "repositories").map((i) => i.name);
+    expect(repoIndexes).not.toContain("repositories_rhythm_idx");
+
+    const queueIndexes = indexes(sqlite, "writeback_queue").map((i) => i.name);
+    expect(queueIndexes).toEqual(
+      expect.arrayContaining([
+        "writeback_queue_thread_action_idx",
+        "writeback_queue_created_idx",
+        "writeback_queue_failed_idx",
+      ])
+    );
+  });
+
+  test("upgrading a legacy database drops repositories_rhythm_idx and adds queue indexes idempotently", () => {
+    const path = join(dir, "legacy.db");
+    const legacy = new DatabaseSync(path);
+    legacy.exec(`
+      CREATE TABLE repositories (
+        id TEXT PRIMARY KEY,
+        full_name TEXT NOT NULL UNIQUE,
+        ownership TEXT NOT NULL,
+        rhythm TEXT NOT NULL,
+        last_promoted_at INTEGER,
+        next_due_at INTEGER,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX repositories_rhythm_idx ON repositories (rhythm);
+      INSERT INTO repositories (id, full_name, ownership, rhythm, created_at)
+        VALUES ('acme--web', 'acme/web', 'owned', 'immediate', 1);
+    `);
+
+    ensureSchema(legacy);
+    ensureSchema(legacy);
+
+    expect(indexes(legacy, "repositories").map((i) => i.name)).not.toContain(
+      "repositories_rhythm_idx"
+    );
+    expect(indexes(legacy, "writeback_queue").map((i) => i.name)).toEqual(
+      expect.arrayContaining([
+        "writeback_queue_thread_action_idx",
+        "writeback_queue_created_idx",
+        "writeback_queue_failed_idx",
+      ])
+    );
+    const rows = legacy.prepare("SELECT id FROM repositories").all();
+    expect(rows).toEqual([{ id: "acme--web" }]);
+    legacy.close();
   });
 });
 
@@ -250,5 +303,103 @@ describe("a write transaction", () => {
       tx.select().from(notifications).all().length
     );
     expect(count).toBe(1);
+  });
+});
+
+describe("a read transaction", () => {
+  test("returns one consistent snapshot even if a concurrent writer commits mid-read", async () => {
+    const first = connect("snapshot.db");
+    const second = connect("snapshot.db");
+    await seedRepository(first);
+
+    const snapshot = readTransaction(first.db, (tx) => {
+      const before = tx.select().from(notifications).all();
+      // Another connection writes and commits while our deferred read snapshot is open.
+      writeTransaction(second.db, (wtx) => {
+        wtx.update(notifications).set({ isDone: 1 }).where(eq(notifications.id, "t1")).run();
+      });
+      const after = tx.select().from(notifications).all();
+      return { before, after };
+    });
+
+    expect(snapshot.before[0]?.isDone).toBe(0);
+    expect(snapshot.after[0]?.isDone).toBe(0);
+    const latest = await first.db.select().from(notifications);
+    expect(latest[0]?.isDone).toBe(1);
+  });
+
+  test("an async callback is refused and rolled back", async () => {
+    const handle = connect();
+    await seedRepository(handle);
+    expect(() =>
+      readTransaction(handle.db, (() => Promise.resolve()) as never)
+    ).toThrow(/readTransaction callbacks must be synchronous/);
+    expect(handle.sqlite.isTransaction).toBe(false);
+  });
+
+  test("a throwing callback rolls back the read transaction cleanly", async () => {
+    const handle = connect();
+    await seedRepository(handle);
+    expect(() =>
+      readTransaction(handle.db, (tx) => {
+        tx.select().from(notifications).all();
+        throw new Error("boom");
+      })
+    ).toThrow(/boom/);
+    expect(handle.sqlite.isTransaction).toBe(false);
+  });
+});
+
+describe("bounded WAL footprint under bulk drain", () => {
+  function walBytes(dbPath: string): number {
+    const walPath = `${dbPath}-wal`;
+    return existsSync(walPath) ? statSync(walPath).size : 0;
+  }
+
+  test("400-item drainWritebacks keeps WAL growth under 100 KB and stops on rate_limited", async () => {
+    const dbPath = join(dir, "drain-wal.db");
+    const handle = connect("drain-wal.db");
+    const ids = Array.from({ length: 400 }, (_, i) => `t_${String(i).padStart(4, "0")}`);
+
+    let mode: "ok" | "rate_limited" = "ok";
+    let requests = 0;
+    const server = await serve(async (req) => {
+      if (req.method === "DELETE") {
+        requests += 1;
+        return mode === "ok"
+          ? new Response(null, { status: 204 })
+          : new Response("rate limited", { status: 429 });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const prevBase = process.env.GHN_API_BASE;
+    process.env.GHN_API_BASE = server.url;
+    try {
+      // Case 1: 400 succeeding deletes stay under 100 KB WAL growth.
+      await enqueueWritebacks(handle.db, ids, "done", null, 1_700_000_000_000);
+      handle.sqlite.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      expect(walBytes(dbPath)).toBe(0);
+
+      const okResult = await drainWritebacks(handle.db, "tok", ids, "done", 4);
+      expect(okResult).toEqual({ succeeded: 400, failed: 0, skipped: 0 });
+      expect(walBytes(dbPath)).toBeLessThan(100 * 1024);
+
+      // Case 2: 400 items hitting rate_limited stops early with minimal WAL.
+      mode = "rate_limited";
+      requests = 0;
+      await enqueueWritebacks(handle.db, ids, "done", null, 1_700_000_000_000);
+      handle.sqlite.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      const rlResult = await drainWritebacks(handle.db, "tok", ids, "done", 4);
+      expect(requests).toBeLessThanOrEqual(4);
+      expect(rlResult.failed).toBe(requests);
+      expect(walBytes(dbPath)).toBeLessThan(100 * 1024);
+      const remaining = await handle.db.select().from(writebackQueue);
+      expect(remaining).toHaveLength(400);
+      expect(remaining.filter((r) => r.attempts === 0)).toHaveLength(400 - requests);
+    } finally {
+      if (prevBase === undefined) delete process.env.GHN_API_BASE;
+      else process.env.GHN_API_BASE = prevBase;
+      await server.stop(true);
+    }
   });
 });

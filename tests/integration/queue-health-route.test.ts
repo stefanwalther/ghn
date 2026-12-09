@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { db } from "../support/db-client.node";
+import { db, sqlite } from "../support/db-client.node";
 import { withEnv } from "../support/test-env";
 import { writebackQueue } from "@/db/schema";
-import { enqueueWriteback } from "@/lib/queue";
+import { enqueueWriteback, queueHealthSummary } from "@/lib/queue";
 
 vi.mock("@/db/client", async () => {
   const mod = await import("../support/db-client.node");
-  return { db: mod.db };
+  return { db: mod.db, sqlite: mod.sqlite };
 });
 
 /**
@@ -57,5 +57,33 @@ describe("GET /api/queue/health", () => {
     const { status, body } = await health();
     expect(status).toBe(200);
     expect(body).toMatchObject({ depth: 2, oldestAgeMs: 120_000 });
+  });
+
+  test("executes a single covering index query without GROUP BY or TEMP B-TREE", async () => {
+    await enqueueWriteback(db, "thread-b", "done", "rate_limited", NOW - 60_000);
+    await enqueueWriteback(db, "thread-a", "read", "timeout", NOW - 120_000);
+
+    const prepareSpy = vi.spyOn(sqlite, "prepare");
+    try {
+      const { status, body } = await health();
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ depth: 2, oldestAgeMs: 120_000 });
+      expect(prepareSpy).toHaveBeenCalledTimes(1);
+      const executedSql = String(prepareSpy.mock.calls[0]?.[0] ?? "");
+      expect(executedSql.toLowerCase()).not.toContain("group by");
+      prepareSpy.mockRestore();
+
+      const plan = (
+        sqlite.prepare(`EXPLAIN QUERY PLAN ${executedSql}`).all() as Array<{ detail: string }>
+      )
+        .map((r) => r.detail)
+        .join("\n");
+      expect(plan).toMatch(/writeback_queue USING COVERING INDEX writeback_queue_created_idx/);
+      expect(plan).not.toContain("TEMP B-TREE");
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    expect(await queueHealthSummary(db, NOW)).toEqual({ depth: 2, oldestAgeMs: 120_000 });
   });
 });

@@ -1,6 +1,13 @@
 import { describe, expect, test, vi } from "vitest";
 import { db } from "../support/db-client.node";
-import { benchSize, formatTable, median, parseBenchArgs } from "@/scripts/perf/bench-sqlite";
+import {
+  benchSize,
+  benchSkewed,
+  formatSkewedTable,
+  formatTable,
+  median,
+  parseBenchArgs,
+} from "@/scripts/perf/bench-sqlite";
 
 vi.mock("@/db/client", async () => {
   const mod = await import("../support/db-client.node");
@@ -42,6 +49,27 @@ describe("one benchmark size", () => {
     // Two identical mutes leave one row: the unique index turns the second
     // into a no-op.
     expect(result.mutedRows).toBe(1);
+  });
+
+  test("skewed benchmark measures bulk read, queue health, quiet order, age facets, and rate-limit stop", async () => {
+    const skewed = await benchSkewed(db, { totalRows: 400, drainCount: 40 });
+    expect(skewed.totalRows).toBe(400);
+    expect(skewed.scopedBulkReadMs).toBeGreaterThanOrEqual(0);
+    expect(skewed.queueHealthSummaryMs).toBeGreaterThanOrEqual(0);
+    expect(skewed.failedDepthMs).toBeGreaterThanOrEqual(0);
+    expect(skewed.quietOrderMs).toBeGreaterThanOrEqual(0);
+    expect(skewed.age7dFacetMs).toBeGreaterThanOrEqual(0);
+    expect(skewed.sevenRepoInboxMs).toBeGreaterThanOrEqual(0);
+    expect(skewed.drain400Ms).toBeGreaterThanOrEqual(0);
+    expect(skewed.rateLimitStopped).toBe(true);
+    expect(skewed.rateLimitUntouched).toBeGreaterThan(0);
+
+    const formatted = formatSkewedTable(skewed);
+    expect(formatted).toContain("scoped bulk read (5 repos)");
+    expect(formatted).toContain("quiet-digest order (25 repos)");
+    expect(formatted).toContain("age=7d covering facets");
+    expect(formatted).toContain("rate-limit cutoff");
+    expect(formatted).toContain("stopped");
   });
 });
 

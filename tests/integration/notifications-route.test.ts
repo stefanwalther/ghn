@@ -8,6 +8,7 @@ import { writeSyncState } from "@/lib/sync";
 import { buildSeedNotifications } from "@/lib/seed-data";
 import {
   inboxFacetQuery,
+  inboxOpenPageQuery,
   inboxPageQuery,
   inboxQuietOrderQuery,
 } from "@/lib/notifications-query";
@@ -754,21 +755,59 @@ describe("the facet query plan", () => {
     expect(detail).not.toContain("TEMP B-TREE");
   });
 
-  // A recent age range can seek the created index instead, which SQLite
-  // picks when the range is narrow. Either way it never joins.
-  test("an age counts without the repositories", () => {
-    const detail = plan("type=pull_request&age=7d");
-    expect(detail).toMatch(/notifications USING (COVERING )?INDEX notifications_(facets|done_created)_idx/);
-    expect(detail).not.toContain("repositories");
+  // Age-filtered facets must stay on the covering facet index rather than
+  // falling back to non-covering done_created_idx + TEMP B-TREE FOR GROUP BY.
+  test("an age counts from the covering facet index without TEMP B-TREE or repositories", () => {
+    for (const query of ["age=7d", "type=pull_request&age=7d"]) {
+      const detail = plan(query);
+      expect(detail).toMatch(/notifications USING COVERING INDEX notifications_facets_idx/);
+      expect(detail).not.toContain("repositories");
+      expect(detail).not.toContain("TEMP B-TREE");
+    }
   });
 });
 
 describe("the quiet order query plan", () => {
-  test("it reads only the quiet repositories' rows from the facet index", () => {
+  function quietPlan(query: string): string {
     const built = inboxQuietOrderQuery(
       db,
-      { filters: parseInboxFilters(new URLSearchParams("")), now: NOW },
+      { filters: parseInboxFilters(new URLSearchParams(query)), now: NOW },
       ["acme--web", "acme--api"]
+    ).toSQL();
+    return (
+      sqlite
+        .prepare(`EXPLAIN QUERY PLAN ${built.sql}`)
+        .all(...(built.params as never[])) as Array<{ detail: string }>
+    )
+      .map((row) => row.detail)
+      .join("\n");
+  }
+
+  test("without a type filter it seeks one newest entry per quiet repository via the repo index", () => {
+    const detail = quietPlan("");
+    expect(detail).toContain("CORRELATED SCALAR SUBQUERY");
+    expect(detail).toMatch(
+      /notifications USING COVERING INDEX notifications_repo_done_created_idx \(repository_id=\? AND is_done=\?\)/
+    );
+    expect(detail).not.toContain("TEMP B-TREE");
+  });
+
+  test("with a type filter it falls back to the covering facet index", () => {
+    const detail = quietPlan("type=pull_request");
+    expect(detail).toMatch(
+      /notifications USING COVERING INDEX notifications_facets_idx \(is_done=\? AND repository_id=\?\)/
+    );
+    expect(detail).not.toContain("repositories");
+  });
+});
+
+describe("the open page fast path and zero-match skip", () => {
+  test("open-only page query omits the repositories join when quiet repositories are precomputed", () => {
+    const built = inboxOpenPageQuery(
+      db,
+      { filters: parseInboxFilters(new URLSearchParams("")), now: NOW },
+      { limit: 200, cursor: { createdAt: NOW, id: "n_100" } },
+      ["quiet--repo"]
     ).toSQL();
     const detail = (
       sqlite
@@ -777,7 +816,37 @@ describe("the quiet order query plan", () => {
     )
       .map((row) => row.detail)
       .join("\n");
-    expect(detail).toMatch(/notifications USING COVERING INDEX notifications_facets_idx \(is_done=\? AND repository_id=\?\)/);
+    expect(detail).toMatch(
+      /notifications USING (COVERING )?INDEX notifications_done_created_idx \(is_done=\? AND \(created_at,id\)<\(\?,\?\)\)/
+    );
     expect(detail).not.toContain("repositories");
+    expect(detail).not.toContain("TEMP B-TREE");
+  });
+
+  test("zero-match views run inside a deferred read transaction and skip the main-flow page query", async () => {
+    // Seeded quiet repo has 0 main-flow items and >0 quiet items.
+    const execSpy = vi.spyOn(sqlite, "exec");
+    const prepareSpy = vi.spyOn(sqlite, "prepare");
+    try {
+      const body = await load("?repo=vendor--slow-dep");
+      expect(body.totalCount).toBe(0);
+      expect(body.mainFlow).toEqual([]);
+      expect(body.collapsedSection.length).toBeGreaterThan(0);
+
+      expect(execSpy.mock.calls.some(([s]) => String(s) === "BEGIN DEFERRED")).toBe(true);
+      const pageSelects = prepareSpy.mock.calls.filter(([s]) => {
+        const lower = String(s).toLowerCase();
+        return lower.includes("from \"notifications\"") && lower.includes("order by") && lower.includes("limit");
+      });
+      // Only quiet-order scalar subquery has order by + limit (inside correlated subquery);
+      // no top-level main-flow page query with `source_url` runs.
+      const mainFlowPageQueries = pageSelects.filter(([s]) =>
+        String(s).toLowerCase().includes("source_url")
+      );
+      expect(mainFlowPageQueries).toHaveLength(0);
+    } finally {
+      execSpy.mockRestore();
+      prepareSpy.mockRestore();
+    }
   });
 });

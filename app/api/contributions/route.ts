@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, gte, lte, sql } from "drizzle-orm";
 import { contributionDays } from "@/db/schema";
 import { writeTransaction } from "@/db/tx";
 import { getStoredToken } from "@/lib/github";
@@ -39,7 +39,15 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: "`days` must be an integer between 2 and 366" }, { status: 400 });
     }
     const dates = lastNDates(today, days);
-    const rows = await db.select().from(contributionDays);
+    const rows = await db
+      .select()
+      .from(contributionDays)
+      .where(
+        and(
+          gte(contributionDays.date, dates[0]!),
+          lte(contributionDays.date, dates[dates.length - 1]!)
+        )
+      );
     const byDate = new Map(rows.map((r) => [r.date, r]));
     const allFresh = dates.every((d) => {
       const row = byDate.get(d);

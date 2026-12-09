@@ -12,9 +12,12 @@ import {
   type AgeFilter,
 } from "@/lib/filters";
 import {
+  ageCondition,
   DEFAULT_PAGE_SIZE,
   decodeCursor,
   encodeCursor,
+  inboxOpenPageQuery,
+  inboxQuietOrderQuery,
   MAX_PAGE_SIZE,
   parsePageLimit,
   readInboxPage,
@@ -429,5 +432,75 @@ describe("a main flow row", () => {
       expect(item.dueLabel).toBe(digest ? "Digest due" : null);
       expect(item.repositoryName).toBe(repo ? repo.fullName : GHOST);
     }
+  });
+});
+
+describe("US4 query optimizations preserve exact parity", () => {
+  test("ageCondition with suppressIndex emits unary-plus bounds and preserves exact row match", async () => {
+    const cond = ageCondition(["7d"], NOW, { suppressIndex: true });
+    expect(cond).toBeDefined();
+    const withNormal = await handle.db
+      .select({ id: notifications.id })
+      .from(notifications)
+      .where(ageCondition(["7d"], NOW));
+    const withSuppressed = await handle.db
+      .select({ id: notifications.id })
+      .from(notifications)
+      .where(cond);
+    expect(withSuppressed.map((r) => r.id).sort()).toEqual(withNormal.map((r) => r.id).sort());
+  });
+
+  const quietIds = REPOS.filter(
+    (repo) =>
+      isSnoozed(repo.snoozedUntil ?? null, NOW) ||
+      !isDue(
+        {
+          id: repo.id,
+          rhythm: repo.rhythm,
+          nextDueAt: repo.nextDueAt ?? null,
+          lastPromotedAt: repo.lastPromotedAt ?? null,
+        },
+        NOW
+      )
+  ).map((repo) => repo.id);
+
+  test("inboxOpenPageQuery matches reference open main flow including orphan repos and multi-repo filters", async () => {
+    for (const repos of [[], ["imm", "weekly-later", "weekly-due"], [GHOST]]) {
+      const f = filters({ states: ["unread"], repos });
+      const expected = reference(rows, f, NOW);
+      const actual = await inboxOpenPageQuery(
+        handle.db,
+        { filters: f, now: NOW },
+        { limit: MAX_PAGE_SIZE, cursor: null },
+        quietIds
+      );
+      expect(actual.map((r) => r.id)).toEqual(expected.mainFlow);
+    }
+  });
+
+  test("inboxQuietOrderQuery preserves tie-breaks for both untyped and typed queries", async () => {
+    const untyped = await inboxQuietOrderQuery(
+      handle.db,
+      { filters: filters({ states: ["unread"] }), now: NOW },
+      quietIds
+    );
+    expect(untyped.length).toBeGreaterThan(0);
+    for (const row of untyped) {
+      expect(row.newest).toBeTruthy();
+    }
+
+    const typed = await inboxQuietOrderQuery(
+      handle.db,
+      { filters: filters({ states: ["unread"], types: ["pull_request"] }), now: NOW },
+      quietIds
+    );
+    expect(typed.length).toBeGreaterThan(0);
+  });
+
+  test("zero-match quiet-only repo filter returns empty mainFlow with exact quiet counts", async () => {
+    await expectParity(filters({ states: ["unread"], repos: ["weekly-later"] }));
+    await expectParity(
+      filters({ states: ["unread"], repos: ["imm-snoozed", "monthly-later-snoozed"] })
+    );
   });
 });

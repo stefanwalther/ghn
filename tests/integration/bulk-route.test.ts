@@ -6,6 +6,7 @@ import { startGitHubStandIn, type StandIn } from "../support/github-stand-in";
 import { withEnv } from "../support/test-env";
 import { mutedSubjects, notifications, writebackQueue } from "@/db/schema";
 import { backgroundDrainsSettled } from "@/lib/background-drain";
+import { actionableIdsQuery } from "@/lib/notifications-query";
 
 vi.mock("@/db/client", async () => {
   const mod = await import("../support/db-client.node");
@@ -863,5 +864,109 @@ describe("a push that fails stays queued", () => {
     await bulk({ ids: ["n_002"], action: "done" });
     await backgroundDrainsSettled();
     expect(await depth()).toBe(1);
+  });
+});
+
+describe("SQL-scoped bulk candidate resolution and chunked validation", () => {
+  function planFor(
+    repoIds: string[],
+    action: "done" | "read",
+    scope: { states?: ("unread" | "done")[]; types?: string[]; ages?: ("24h" | "7d" | "30d" | "older")[] }
+  ): string {
+    const built = actionableIdsQuery(db, repoIds, action, scope, NOW).toSQL();
+    const rows = sqlite
+      .prepare(`EXPLAIN QUERY PLAN ${built.sql}`)
+      .all(...(built.params as never[])) as Array<{ detail: string }>;
+    return rows.map((r) => r.detail).join("\n");
+  }
+
+  test("scoped read and done resolve from covering notifications_facets_idx without table lookups", () => {
+    for (const action of ["read", "done"] as const) {
+      for (const states of [["unread"], ["done"]] as ("unread" | "done")[][]) {
+        const detail = planFor(["acme--web", "acme--api"], action, { states });
+        expect(detail).toMatch(
+          /notifications USING COVERING INDEX notifications_facets_idx \(is_done=\? AND repository_id=\?\)/
+        );
+        expect(detail).not.toContain("TEMP B-TREE");
+      }
+    }
+    const agedDetail = planFor(["acme--web"], "read", {
+      states: ["unread"],
+      types: ["pull_request"],
+      ages: ["7d"],
+    });
+    expect(agedDetail).toMatch(
+      /notifications USING COVERING INDEX notifications_facets_idx \(is_done=\? AND repository_id=\?\)/
+    );
+  });
+
+  test("mark repo read under open scope skips historical done-unread rows completely", async () => {
+    // Mark all seeded acme--web rows done while keeping is_read = 0, plus add 200 more done-unread rows.
+    await db
+      .update(notifications)
+      .set({ isDone: 1, isRead: 0 })
+      .where(eq(notifications.repositoryId, "acme--web"));
+    const historical = Array.from({ length: 200 }, (_, i) => ({
+      id: `hist_${i}`,
+      repositoryId: "acme--web",
+      subject: `Old PR ${i}`,
+      subjectType: "PullRequest",
+      subjectState: "closed",
+      reason: "subscribed",
+      prMerged: 1,
+      createdAt: NOW - (i + 1) * 60_000,
+      isRead: 0,
+      isDone: 1,
+      localUnread: 0,
+      sourceUrl: `https://github.com/acme/web/pull/${500 + i}`,
+    }));
+    await db.insert(notifications).values(historical);
+
+    const { status, body } = await bulk({
+      repositoryId: "acme--web",
+      action: "read",
+      states: ["unread"],
+    });
+    expect(status).toBe(200);
+    expect(body.updated).toBe(0);
+
+    // Every historical done-unread row stays untouched.
+    const stillUnread = await db
+      .select({ id: notifications.id })
+      .from(notifications)
+      .where(and(eq(notifications.repositoryId, "acme--web"), eq(notifications.isRead, 0)));
+    expect(stillUnread.length).toBeGreaterThanOrEqual(200);
+  });
+
+  test("id-list validation chunks lists larger than 200 ids cleanly", async () => {
+    const extra = Array.from({ length: 240 }, (_, i) => ({
+      id: `chunk_id_${i}`,
+      repositoryId: "acme--web",
+      subject: `Chunk ${i}`,
+      reason: "subscribed",
+      createdAt: NOW - i * 1_000,
+      isRead: 0,
+      isDone: 0,
+      localUnread: 0,
+      sourceUrl: `https://github.com/acme/web/issues/${900 + i}`,
+    }));
+    await db.insert(notifications).values(extra);
+    const ids = extra.map((item) => item.id);
+
+    const missingRes = await bulk({ ids: [...ids, "does_not_exist"], action: "unread" });
+    expect(missingRes.status).toBe(422);
+
+    const prepareSpy = vi.spyOn(sqlite, "prepare");
+    try {
+      const okRes = await bulk({ ids, action: "unread" });
+      expect(okRes.status).toBe(200);
+      expect(okRes.body.updated).toBe(240);
+      const selectChunks = prepareSpy.mock.calls.filter(([sqlText]) =>
+        String(sqlText).startsWith('select "id", "repository_id", "subject" from "notifications"')
+      );
+      expect(selectChunks).toHaveLength(2);
+    } finally {
+      prepareSpy.mockRestore();
+    }
   });
 });

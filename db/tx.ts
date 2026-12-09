@@ -40,3 +40,21 @@ export function writeTransaction<T>(db: Db, work: (tx: Tx) => T): T {
     { behavior: "immediate" }
   );
 }
+
+/**
+ * Runs `work` in one deferred read transaction so multiple SELECT statements
+ * observe a single consistent WAL snapshot without blocking writers or other
+ * readers. Like `writeTransaction`, callbacks must be synchronous.
+ */
+export function readTransaction<T>(db: Db, work: (tx: Tx) => T): T {
+  return db.transaction(
+    (tx) => {
+      const result = work(tx);
+      if (isThenable(result)) {
+        throw new TypeError("readTransaction callbacks must be synchronous");
+      }
+      return result;
+    },
+    { behavior: "deferred" }
+  );
+}

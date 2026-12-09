@@ -157,4 +157,50 @@ describe("GET /api/contributions?days=N", () => {
     expect(partial.body.login).toBeNull();
     expect(partial.body.days).toEqual([{ date: "2026-01-10", count: 5 }]);
   });
+
+  test("range reads use the primary-key index window instead of scanning multi-year history", async () => {
+    // Seed multi-year rows outside the 180-day window plus the 180 days inside it.
+    const oldRows = Array.from({ length: 120 }, (_, i) => {
+      const d = new Date(Date.UTC(2024, 0, 1 + i));
+      return { date: d.toISOString().slice(0, 10), count: 3, fetchedAt: NOW };
+    });
+    const recentRows = Array.from({ length: 180 }, (_, i) => {
+      const d = new Date(Date.UTC(2026, 0, 15 - (179 - i)));
+      return { date: d.toISOString().slice(0, 10), count: (i % 9) + 1, fetchedAt: NOW };
+    });
+    await db.insert(contributionDays).values([...oldRows, ...recentRows]);
+
+    const seenSelects: string[] = [];
+    const origPrepare = sqlite.prepare.bind(sqlite);
+    const prepareSpy = vi.spyOn(sqlite, "prepare").mockImplementation((text: string) => {
+      if (/from\s+"contribution_days"/i.test(text)) {
+        seenSelects.push(text);
+      }
+      return origPrepare(text);
+    });
+    try {
+      const { status, body } = await load("?days=180");
+      expect(status).toBe(200);
+      expect(body.cached).toBe(true);
+      expect(body.days).toHaveLength(180);
+      expect(body.days?.[0]?.date).toBe(recentRows[0]!.date);
+      expect(body.days?.[179]?.date).toBe(recentRows[179]!.date);
+      expect(body.days?.some((d) => d.date.startsWith("2024-"))).toBe(false);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    expect(seenSelects).toHaveLength(1);
+    const plan = (
+      sqlite
+        .prepare(`EXPLAIN QUERY PLAN ${seenSelects[0]!}`)
+        .all(recentRows[0]!.date, recentRows[179]!.date) as Array<{ detail: string }>
+    )
+      .map((row) => row.detail)
+      .join("\n");
+    expect(plan).toMatch(
+      /SEARCH contribution_days USING INDEX sqlite_autoindex_contribution_days_1 \(date>\? AND date<\?\)/
+    );
+    expect(plan).not.toContain("SCAN contribution_days");
+  });
 });
