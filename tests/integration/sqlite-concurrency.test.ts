@@ -375,24 +375,40 @@ describe("bounded WAL footprint under bulk drain", () => {
     const prevBase = process.env.GHN_API_BASE;
     process.env.GHN_API_BASE = server.url;
     try {
-      // Case 1: 400 succeeding deletes stay under 100 KB WAL growth.
+      // Case 1: 400 succeeding deletes stay under 100 KB pre-checkpoint WAL
+      // and settle back to 0 bytes after the non-blocking checkpoint.
       await enqueueWritebacks(handle.db, ids, "done", null, 1_700_000_000_000);
       handle.sqlite.exec("PRAGMA wal_checkpoint(TRUNCATE);");
       expect(walBytes(dbPath)).toBe(0);
 
-      const okResult = await drainWritebacks(handle.db, "tok", ids, "done", 4);
+      let preCheckpointOkWal = 0;
+      const okResult = await drainWritebacks(handle.db, "tok", ids, "done", 4, {
+        onBeforeCheckpoint: () => {
+          preCheckpointOkWal = walBytes(dbPath);
+        },
+      });
       expect(okResult).toEqual({ succeeded: 400, failed: 0, skipped: 0 });
-      expect(walBytes(dbPath)).toBeLessThan(100 * 1024);
+      expect(preCheckpointOkWal).toBeGreaterThan(0);
+      expect(preCheckpointOkWal).toBeLessThan(100 * 1024);
+      expect(walBytes(dbPath)).toBe(0);
 
-      // Case 2: 400 items hitting rate_limited stops early with minimal WAL.
+      // Case 2: 400 items hitting rate_limited stops early with minimal pre-checkpoint WAL
+      // and settles cleanly afterward.
       mode = "rate_limited";
       requests = 0;
       await enqueueWritebacks(handle.db, ids, "done", null, 1_700_000_000_000);
       handle.sqlite.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-      const rlResult = await drainWritebacks(handle.db, "tok", ids, "done", 4);
+      let preCheckpointRlWal = 0;
+      const rlResult = await drainWritebacks(handle.db, "tok", ids, "done", 4, {
+        onBeforeCheckpoint: () => {
+          preCheckpointRlWal = walBytes(dbPath);
+        },
+      });
       expect(requests).toBeLessThanOrEqual(4);
       expect(rlResult.failed).toBe(requests);
-      expect(walBytes(dbPath)).toBeLessThan(100 * 1024);
+      expect(preCheckpointRlWal).toBeGreaterThan(0);
+      expect(preCheckpointRlWal).toBeLessThan(100 * 1024);
+      expect(walBytes(dbPath)).toBe(0);
       const remaining = await handle.db.select().from(writebackQueue);
       expect(remaining).toHaveLength(400);
       expect(remaining.filter((r) => r.attempts === 0)).toHaveLength(400 - requests);

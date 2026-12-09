@@ -319,7 +319,8 @@ export async function drainWritebacks(
   token: string,
   ids: string[],
   action: WritebackAction,
-  concurrency = 4
+  concurrency = 4,
+  opts?: { onBeforeCheckpoint?: () => void }
 ): Promise<{ succeeded: number; failed: number; skipped: number }> {
   return withDrainLock(async () => {
     let succeeded = 0;
@@ -426,7 +427,10 @@ export async function drainWritebacks(
     let flushError: unknown = null;
     try {
       flush();
-      if (flushedAny) checkpointWalNonBlocking(db);
+      if (flushedAny) {
+        opts?.onBeforeCheckpoint?.();
+        checkpointWalNonBlocking(db);
+      }
     } catch (err) {
       flushError = err;
     }

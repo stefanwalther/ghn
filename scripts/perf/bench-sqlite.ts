@@ -91,7 +91,10 @@ export interface SkewedBenchResult {
   age7dFacetMs: number;
   sevenRepoInboxMs: number;
   drain400Ms: number;
+  /** Peak `-wal` size sampled after committed drain flushes, before final checkpoint. */
   drain400WalBytes: number | null;
+  /** Settled `-wal` size after `drainWritebacks` finishes its non-blocking checkpoint. */
+  drain400SettledWalBytes: number | null;
   rateLimitStopped: boolean;
   rateLimitUntouched: number;
 }
@@ -377,28 +380,42 @@ export async function benchSkewed(
   const healthSummary = await measureMedian(() => queueHealthSummary(db, PERF_NOW));
   const failedDepth = await measureMedian(() => failedWritebackDepth(db));
 
-  // 6. 400-item `drainWritebacks` latency & WAL delta bytes.
+  // 6. 400-item `drainWritebacks` latency, pre-checkpoint peak WAL delta, & settled WAL.
   const origFetch = globalThis.fetch;
   let drain400Ms = 0;
   let drain400WalBytes: number | null = null;
+  let drain400SettledWalBytes: number | null = null;
   let rateLimitStopped = false;
   let rateLimitUntouched = 0;
 
   try {
     if (opts?.dbPath) {
-      db.run(sql`PRAGMA wal_checkpoint(TRUNCATE)`);
-    }
-    globalThis.fetch = (async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
-    const drainRes = await timed(() => drainWritebacks(db, "bench-token", drainIds, "done", 4));
-    drain400Ms = drainRes.ms;
-
-    if (opts?.dbPath) {
       const { statSync } = await import("node:fs");
-      try {
-        drain400WalBytes = statSync(`${opts.dbPath}-wal`).size;
-      } catch {
-        drain400WalBytes = 0;
-      }
+      const walPath = `${opts.dbPath}-wal`;
+      const readWalSize = (): number => {
+        try {
+          return statSync(walPath).size;
+        } catch {
+          return 0;
+        }
+      };
+      db.run(sql`PRAGMA wal_checkpoint(TRUNCATE)`);
+      let preCheckpointWal = 0;
+      globalThis.fetch = (async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+      const drainRes = await timed(() =>
+        drainWritebacks(db, "bench-token", drainIds, "done", 4, {
+          onBeforeCheckpoint: () => {
+            preCheckpointWal = readWalSize();
+          },
+        })
+      );
+      drain400Ms = drainRes.ms;
+      drain400WalBytes = preCheckpointWal;
+      drain400SettledWalBytes = readWalSize();
+    } else {
+      globalThis.fetch = (async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+      const drainRes = await timed(() => drainWritebacks(db, "bench-token", drainIds, "done", 4));
+      drain400Ms = drainRes.ms;
     }
 
     // 7. Rate-limit early cutoff check.
@@ -438,6 +455,7 @@ export async function benchSkewed(
     sevenRepoInboxMs: sevenRepoInbox.ms,
     drain400Ms,
     drain400WalBytes,
+    drain400SettledWalBytes,
     rateLimitStopped,
     rateLimitUntouched,
   };
@@ -545,7 +563,11 @@ export function formatSkewedTable(result: SkewedBenchResult): string {
     ["7-repo multi-select inbox", formatMs(result.sevenRepoInboxMs)],
     [
       "400-item drainWritebacks",
-      `${formatMs(result.drain400Ms)}${result.drain400WalBytes === null ? "" : ` (WAL ${formatBytes(result.drain400WalBytes)})`}`,
+      `${formatMs(result.drain400Ms)}${
+        result.drain400WalBytes === null
+          ? ""
+          : ` (WAL peak ${formatBytes(result.drain400WalBytes)}, settled ${formatBytes(result.drain400SettledWalBytes ?? 0)})`
+      }`,
     ],
     [
       "rate-limit cutoff",
