@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { QueryClientProvider } from "@tanstack/react-query";
 import EventQueuePage from "@/app/event-queue/page";
 import { FEATURE_FLAGS_KEY } from "@/lib/feature-flags";
+import { queryKeys } from "@/lib/query-keys";
 import { createTestQueryClient } from "./support/render-with-query";
 
 const NOW = Date.parse("2026-01-15T12:00:00Z");
@@ -331,6 +332,56 @@ describe("event queue page", () => {
 
     expect(screen.getByText("thread-fresh-sse")).toBeInTheDocument();
     expect(screen.queryByText("thread-stale-http")).not.toBeInTheDocument();
+  });
+
+  test("does not cancel an independent in-flight queue health query when an SSE snapshot arrives", async () => {
+    enableFlag();
+    installMockEventSource();
+    installQueueFetch({
+      items: [],
+      health: { depth: 0, oldestAgeMs: 0, reasonBreakdown: {} },
+      fetchedAt: NOW,
+    });
+
+    const client = createTestQueryClient();
+    let resolveHealth!: (value: { depth: number; oldestAgeMs: number; fetchedAt: number }) => void;
+    let healthAborted = false;
+    const healthPromise = client.fetchQuery({
+      queryKey: queryKeys.queueHealth(),
+      queryFn: ({ signal }) =>
+        new Promise<{ depth: number; oldestAgeMs: number; fetchedAt: number }>((resolve) => {
+          signal.addEventListener("abort", () => {
+            healthAborted = true;
+          });
+          resolveHealth = resolve;
+        }),
+    });
+
+    render(
+      <QueryClientProvider client={client}>
+        <EventQueuePage />
+      </QueryClientProvider>
+    );
+
+    await waitFor(() => {
+      expect(MockEventSource.instances).toHaveLength(1);
+    });
+
+    act(() => {
+      MockEventSource.instances[0]!.emitSnapshot({
+        items: [],
+        health: { depth: 0, oldestAgeMs: 0, reasonBreakdown: {} },
+        fetchedAt: NOW + 1_000,
+      });
+    });
+
+    expect(healthAborted).toBe(false);
+    resolveHealth({ depth: 2, oldestAgeMs: 1_000, fetchedAt: NOW + 1_000 });
+    await expect(healthPromise).resolves.toEqual({
+      depth: 2,
+      oldestAgeMs: 1_000,
+      fetchedAt: NOW + 1_000,
+    });
   });
 
   test("falls back to adaptive short polling on SSE drop, retries with bounded backoff, and recovers to live", async () => {

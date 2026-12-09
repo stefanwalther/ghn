@@ -978,7 +978,7 @@ export function useLiveQueue(options?: { enabled?: boolean }) {
       clearHandshake();
       needsFallbackRefetchRef.current = true;
       void client.cancelQueries(
-        { queryKey: queryKeys.queue() },
+        { queryKey: queryKeys.queue(), exact: true },
         { revert: false, silent: true }
       );
       client.setQueryData<QueueResponse>(queryKeys.queue(), parsed);
