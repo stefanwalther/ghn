@@ -96,7 +96,7 @@ function parseWalCheckpointRow(row: unknown): WalCheckpointRow | null {
 }
 
 const DEFAULT_WAL_RETRY_DELAY_MS = 100;
-const DEFAULT_WAL_MAX_RETRIES = 6;
+const DEFAULT_WAL_MAX_RETRY_DELAY_MS = 5_000;
 const pendingWalRetryTimers = new WeakMap<object, ReturnType<typeof setTimeout>>();
 
 function clearWalRetryTimer(db: Db): void {
@@ -110,8 +110,10 @@ function clearWalRetryTimer(db: Db): void {
 export interface WalCheckpointOptions {
   /** Initial backoff in milliseconds when an active reader blocks truncation. */
   retryDelayMs?: number;
-  /** Maximum background retry attempts before stopping (0 disables retries). */
-  maxRetries?: number;
+  /** Maximum backoff interval in milliseconds for ongoing retries. */
+  maxRetryDelayMs?: number;
+  /** Set `false` to skip scheduling background retries when blocked. */
+  retry?: boolean;
 }
 
 function tryCheckpointWalOnce(db: Db): "truncated" | "blocked" | "inactive" {
@@ -134,15 +136,14 @@ function tryCheckpointWalOnce(db: Db): "truncated" | "blocked" | "inactive" {
   }
 }
 
-function scheduleWalRetry(db: Db, delayMs: number, remaining: number): void {
-  if (remaining <= 0) return;
+function scheduleWalRetry(db: Db, delayMs: number, maxDelayMs: number): void {
   clearWalRetryTimer(db);
   const timer = setTimeout(() => {
     pendingWalRetryTimers.delete(db);
     try {
       const outcome = tryCheckpointWalOnce(db);
       if (outcome === "blocked") {
-        scheduleWalRetry(db, Math.min(delayMs * 2, 5_000), remaining - 1);
+        scheduleWalRetry(db, Math.min(delayMs * 2, maxDelayMs), maxDelayMs);
       }
     } catch {
       // Connection was closed before the retry fired; stop quietly.
@@ -158,8 +159,9 @@ function scheduleWalRetry(db: Db, delayMs: number, remaining: number): void {
  * concurrent readers or writers.
  *
  * When an active reader prevents full truncation, schedules a deduplicated,
- * `unref()`-ed exponential backoff retry so the WAL shrinks automatically
- * once the reader finishes without waiting for another sync or drain.
+ * `unref()`-ed retry with capped exponential backoff (`100 ms` doubling up to
+ * `5 s`) that keeps retrying while the connection stays open and stops as soon
+ * as truncation succeeds or the handle closes.
  *
  * Returns `true` when the WAL was truncated immediately (or already empty),
  * and `false` if an active reader deferred truncation or WAL mode is inactive
@@ -171,12 +173,13 @@ export function checkpointWalNonBlocking(db: Db, opts?: WalCheckpointOptions): b
     clearWalRetryTimer(db);
     return true;
   }
-  if (outcome === "blocked") {
-    const maxRetries = opts?.maxRetries ?? DEFAULT_WAL_MAX_RETRIES;
-    const retryDelayMs = opts?.retryDelayMs ?? DEFAULT_WAL_RETRY_DELAY_MS;
-    if (maxRetries > 0) {
-      scheduleWalRetry(db, retryDelayMs, maxRetries);
-    }
+  if (outcome === "blocked" && opts?.retry !== false) {
+    const retryDelayMs = Math.max(1, opts?.retryDelayMs ?? DEFAULT_WAL_RETRY_DELAY_MS);
+    const maxRetryDelayMs = Math.max(
+      retryDelayMs,
+      opts?.maxRetryDelayMs ?? DEFAULT_WAL_MAX_RETRY_DELAY_MS
+    );
+    scheduleWalRetry(db, retryDelayMs, maxRetryDelayMs);
   }
   return false;
 }

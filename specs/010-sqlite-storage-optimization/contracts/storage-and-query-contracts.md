@@ -34,7 +34,7 @@ Must leave every new or upgraded database with:
 ### `checkpointWalNonBlocking(db: Db, opts?: WalCheckpointOptions): boolean` (`db/tx.ts`)
 - Runs `PRAGMA wal_checkpoint(PASSIVE)` first; returns `false` on non-WAL databases (`log < 0`) without scheduling retries, and `true` immediately when `log === 0`.
 - When all frames are checkpointed (`checkpointed === log > 0`), runs `PRAGMA wal_checkpoint(TRUNCATE)` under a temporary `PRAGMA busy_timeout = 0` and restores `PRAGMA busy_timeout = 5000` in `finally`, keeping small databases (including `-wal` and `-shm`) within the 1.25x settled footprint without blocking concurrent readers.
-- When an active reader prevents full truncation (`busy !== 0 || checkpointed < log`), schedules a deduplicated `unref()`-ed exponential backoff retry (`100 ms` initial delay, up to 6 retries) so `-wal` shrinks automatically once the reader releases its snapshot without waiting for another sync or drain.
+- When an active reader prevents full truncation (`busy !== 0 || checkpointed < log`), schedules a deduplicated `unref()`-ed retry with capped exponential backoff (`100 ms` initial delay doubling up to `5 s`) that keeps retrying while the connection stays open and stops automatically once truncation succeeds or the handle closes.
 - Invoked after sync completion (`POST /api/sync`) and after writeback drains (`drainWritebacks`, `drainQueue`) that committed mutations.
 
 ---

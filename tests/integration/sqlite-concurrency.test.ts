@@ -500,27 +500,113 @@ describe("bounded WAL footprint under bulk drain", () => {
         });
       }
 
-      const t0 = performance.now();
-      const truncated = checkpointWalNonBlocking(handle.db);
-      const elapsedMs = performance.now() - t0;
+      const origPrepare = handle.sqlite.prepare.bind(handle.sqlite);
+      let passiveCalls = 0;
+      const prepareSpy = vi.spyOn(handle.sqlite, "prepare").mockImplementation((sqlText: string) => {
+        if (sqlText.includes("wal_checkpoint(PASSIVE)")) passiveCalls += 1;
+        return origPrepare(sqlText);
+      });
 
-      expect(truncated).toBe(false);
-      expect(elapsedMs).toBeLessThan(500);
-      expect(pragma(handle.sqlite, "busy_timeout")).toBe(5000);
-      expect(walBytes(dbPath)).toBeGreaterThan(0);
+      try {
+        const t0 = performance.now();
+        const truncated = checkpointWalNonBlocking(handle.db, {
+          retryDelayMs: 5,
+          maxRetryDelayMs: 10,
+        });
+        const elapsedMs = performance.now() - t0;
 
-      // Releasing the reader lets the scheduled non-blocking retry truncate
-      // the WAL automatically without any manual second checkpoint call.
-      reader.exec("COMMIT;");
-      await vi.waitFor(
-        () => {
-          expect(walBytes(dbPath)).toBe(0);
-        },
-        { timeout: 2_000, interval: 25 }
-      );
+        expect(truncated).toBe(false);
+        expect(elapsedMs).toBeLessThan(500);
+        expect(pragma(handle.sqlite, "busy_timeout")).toBe(5000);
+        expect(walBytes(dbPath)).toBeGreaterThan(0);
+
+        // Hold the reader past >6 retry attempts to prove capped backoff keeps
+        // retrying instead of giving up early.
+        await vi.waitFor(
+          () => {
+            expect(passiveCalls).toBeGreaterThanOrEqual(8);
+          },
+          { timeout: 2_000, interval: 10 }
+        );
+        expect(walBytes(dbPath)).toBeGreaterThan(0);
+
+        // Releasing the reader lets the ongoing retry truncate the WAL
+        // automatically without any manual second checkpoint call.
+        reader.exec("COMMIT;");
+        await vi.waitFor(
+          () => {
+            expect(walBytes(dbPath)).toBe(0);
+          },
+          { timeout: 2_000, interval: 10 }
+        );
+      } finally {
+        prepareSpy.mockRestore();
+      }
     } finally {
       if (reader.isTransaction) reader.exec("ROLLBACK;");
       reader.close();
+    }
+  });
+
+  test("non-blocking WAL checkpoint retry stops cleanly when the database handle closes", async () => {
+    const dbPath = join(dir, "closed-retry-wal.db");
+    const tempHandle = createDb(dbPath);
+    const reader = new DatabaseSync(dbPath);
+    try {
+      await tempHandle.db.insert(repositories).values({
+        id: "acme--web",
+        fullName: "acme/web",
+        ownership: "owned",
+        rhythm: "immediate",
+        createdAt: 1,
+      });
+      expect(checkpointWalNonBlocking(tempHandle.db)).toBe(true);
+
+      reader.exec("BEGIN DEFERRED; SELECT count(*) FROM repositories;");
+      await tempHandle.db.insert(notifications).values({
+        id: "c_1",
+        repositoryId: "acme--web",
+        subject: `Closed retry ${"z".repeat(2000)}`,
+        reason: "mention",
+        subjectType: "Issue",
+        sourceUrl: "https://github.com/acme/web/issues/1",
+        createdAt: 1_700_000_000_001,
+        isRead: 0,
+        isDone: 0,
+        localUnread: 0,
+      });
+
+      const origPrepare = tempHandle.sqlite.prepare.bind(tempHandle.sqlite);
+      let passiveCalls = 0;
+      const prepareSpy = vi
+        .spyOn(tempHandle.sqlite, "prepare")
+        .mockImplementation((sqlText: string) => {
+          if (sqlText.includes("wal_checkpoint(PASSIVE)")) passiveCalls += 1;
+          return origPrepare(sqlText);
+        });
+
+      expect(
+        checkpointWalNonBlocking(tempHandle.db, { retryDelayMs: 5, maxRetryDelayMs: 10 })
+      ).toBe(false);
+      await vi.waitFor(() => expect(passiveCalls).toBeGreaterThanOrEqual(2), {
+        timeout: 1_000,
+        interval: 5,
+      });
+
+      tempHandle.close();
+      const callsAtClose = passiveCalls;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      // At most one already-scheduled tick may hit the closed handle and stop quietly.
+      expect(passiveCalls - callsAtClose).toBeLessThanOrEqual(1);
+      prepareSpy.mockRestore();
+    } finally {
+      if (reader.isTransaction) reader.exec("ROLLBACK;");
+      reader.close();
+      try {
+        tempHandle.close();
+      } catch {
+        // Already closed above.
+      }
     }
   });
 
