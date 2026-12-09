@@ -15,7 +15,7 @@ Real local workspace usage differs from earlier synthetic benchmarks (which mode
 - **Traffic mix**: Recurring `GET /api/queue/health` polling (every 15 s) is the highest-frequency endpoint (~3x `GET /api/notifications`), and ~70% of `GET /api/notifications` requests are repository-filtered (including multi-repo selections of up to 7 repositories and frequent zero-match views).
 - **WAL growth**: Local workspace databases carried 2.2 to 3.0 MB `-wal` files (546 to 732 frames) alongside 0.4 to 1.0 MB main database files (2.3x to 7.1x bloat), paired with 400+ rate-limited rows in `writeback_queue`.
 
-Measured baseline versus target on realistic skewed datasets (3,000 rows with 87% done / 413 queued rows, plus 25,000 rows with 90% done / 150 repos / 45 quiet weekly repos):
+Measured baseline versus target on realistic skewed datasets (3,000 rows with 87% done / 413 queued rows; exploratory 25,000 rows with 90% done / 150 repos / 45 quiet weekly repos; and the repeatable `benchSkewed` 25,000-row / 90% done / 60% done-unread / 40 repos / 25 quiet fixture in `scripts/perf/bench-sqlite.ts`):
 
 | Operation | Baseline (`v0.18.1`) | Measured Optimized | Target (`spec.md`) |
 | --- | ---: | ---: | --- |
@@ -26,9 +26,9 @@ Measured baseline versus target on realistic skewed datasets (3,000 rows with 87
 | `GET /api/queue` (413 queued rows) | 0.121 ms (temp sort) | 0.064 ms (index scan, 1.9x) | No temp B-tree (`SC-004`) |
 | `failedWritebackDepth` (413 fresh rows, 0 failed) | 0.008 ms (table scan) | 0.0006 ms (partial idx, 13x) | < 0.1 ms (`SC-004`) |
 | `inboxQuietOrderQuery` (933 quiet rows / 25k) | 0.158 ms / 0.270 ms | 0.016 ms / 0.038 ms (7-10x) | < 0.5 ms (`SC-005`) |
-| `inboxPageQuery` (70% quiet open rows / 25k) | 0.280 ms / 0.531 ms | 0.201 ms / 0.380 ms (28%) | >= 20% faster (`SC-005`) |
+| `inboxPageQuery` (70% quiet open @ 25k `benchSkewed`, 40 repos / 25 quiet) | 0.531 ms (legacy join) | 0.380 ms (join-free, 28% faster) | >= 20% faster (`SC-005`) |
 | `inboxFacetQuery` (`age=7d` @ 25k / 90% done) | 0.997 ms (table + sort) | 0.415 ms (covering idx, 2.4x) | < 1 ms (`SC-006`) |
-| `readInboxPage` (7-repo multi-select @ 25k / 90% done) | 1.051 ms (legacy join path) | 1.020 ms (no `ANALYZE`) | <= baseline (`SC-006`) |
+| `readInboxPage` (7-repo multi-select @ 25k `benchSkewed`, 40 repos / 25 quiet) | 1.051 ms (legacy join path) | 1.020 ms (no `ANALYZE`) | <= baseline (`SC-006`) |
 | `pruneEmptyRepositories` (@ 25k rows) | 1.272 ms (all rows in JS) | 0.055 ms (`NOT EXISTS`, 23x) | >= 10x faster (`SC-007`) |
 | `migrateSeedToLive` (@ 25k rows) | 1.209 ms (all IDs in JS) | 0.002 ms (`GLOB`, PK seek) | < 1 ms (`SC-007`) |
 

@@ -96,6 +96,8 @@ export interface SkewedBenchResult {
   legacyOpenPageMs: number;
   age7dFacetMs: number;
   sevenRepoInboxMs: number;
+  /** Legacy non-transactional LEFT JOIN 7-repo read on the identical fixture. */
+  legacySevenRepoInboxMs: number;
   drain400Ms: number;
   /** Peak `-wal` size sampled after committed drain flushes, before final checkpoint. */
   drain400WalBytes: number | null;
@@ -381,14 +383,27 @@ export async function benchSkewed(
     })
   );
 
-  // 4. 7-repo multi-select inbox read.
+  // 4. 7-repo multi-select inbox read: current snapshot + join-free path vs
+  // legacy non-transactional LEFT JOIN path on the exact same 25k/40-repo fixture.
+  const sevenRepoFilters = {
+    repos: sevenRepos,
+    states: ["unread" as const],
+    types: [],
+    ages: [],
+  };
   const sevenRepoInbox = await measureMedian(async () =>
-    readInboxPage(
-      db,
-      { filters: { repos: sevenRepos, states: ["unread"], types: [], ages: [] }, now: PERF_NOW },
-      { limit: 200, cursor: null }
-    )
+    readInboxPage(db, { filters: sevenRepoFilters, now: PERF_NOW }, { limit: 200, cursor: null })
   );
+  const legacySevenRepoInbox = await measureMedian(async () => {
+    const allRepos = await db.select().from(repositories);
+    const facets = await inboxFacetQuery(db, { filters: sevenRepoFilters, now: PERF_NOW });
+    const page = await inboxPageQuery(
+      db,
+      { filters: sevenRepoFilters, now: PERF_NOW },
+      { limit: 200, cursor: null }
+    );
+    return { repos: allRepos.length, facets: facets.length, page: page.length };
+  });
 
   // 5. Queue health summary + partial failed depth on 400 queued rows.
   const drainIds = Array.from({ length: drainCount }, (_, i) => `wb_${String(i).padStart(4, "0")}`);
@@ -471,6 +486,7 @@ export async function benchSkewed(
     legacyOpenPageMs: legacyOpenPage.ms,
     age7dFacetMs: age7dFacets.ms,
     sevenRepoInboxMs: sevenRepoInbox.ms,
+    legacySevenRepoInboxMs: legacySevenRepoInbox.ms,
     drain400Ms,
     drain400WalBytes,
     drain400SettledWalBytes,
@@ -576,7 +592,7 @@ export function formatSkewedTable(result: SkewedBenchResult): string {
       ? Math.round(((result.legacyOpenPageMs - result.openPageMs) / result.legacyOpenPageMs) * 100)
       : 0;
   const rows: Array<[string, string]> = [
-    ["dataset", `${result.totalRows.toLocaleString("en-US")} rows (90% done)`],
+    ["dataset", `${result.totalRows.toLocaleString("en-US")} rows (90% done, 40 repos / 25 quiet)`],
     ["scoped bulk read (5 repos)", `${formatMs(result.scopedBulkReadMs)} (${result.scopedBulkReadCount} ids)`],
     ["queue health summary", formatMs(result.queueHealthSummaryMs)],
     ["failed writeback depth", formatMs(result.failedDepthMs)],
@@ -586,7 +602,10 @@ export function formatSkewedTable(result: SkewedBenchResult): string {
       `${formatMs(result.openPageMs)} (vs ${formatMs(result.legacyOpenPageMs)} join, ${openDeltaPct >= 0 ? `${openDeltaPct}% faster` : `${Math.abs(openDeltaPct)}% slower`})`,
     ],
     ["age=7d covering facets", formatMs(result.age7dFacetMs)],
-    ["7-repo multi-select inbox", formatMs(result.sevenRepoInboxMs)],
+    [
+      "7-repo multi-select inbox",
+      `${formatMs(result.sevenRepoInboxMs)} (vs ${formatMs(result.legacySevenRepoInboxMs)} legacy)`,
+    ],
     [
       "400-item drainWritebacks",
       `${formatMs(result.drain400Ms)}${
