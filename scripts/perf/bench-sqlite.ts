@@ -35,15 +35,25 @@ import {
 } from "@/db/schema";
 import type { Db } from "@/db/client";
 import { writeTransaction } from "@/db/tx";
+import { formatDueDate, isDue } from "@/lib/digest";
+import { TYPE_FILTERS } from "@/lib/filters";
 import type { GhThread, SubjectSnapshot } from "@/lib/github";
 import {
   actionableIdsQuery,
+  encodeCursor,
   inboxFacetQuery,
   inboxOpenPageQuery,
   inboxPageQuery,
   inboxQuietOrderQuery,
   readInboxPage,
+  type InboxDigestGroup,
+  type InboxFacets,
+  type InboxPage,
+  type InboxPageItem,
+  type InboxQuery,
+  type NotificationCursor,
 } from "@/lib/notifications-query";
+import { formatSnoozeUntil, isSnoozed, isWoke, wokeAtOf } from "@/lib/snooze";
 import {
   drainQueue,
   drainWritebacks,
@@ -262,6 +272,162 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
 /**
+ * Mirrors the pre-optimization merge-base `readInboxPage` path (separate
+ * queries outside `readTransaction`, legacy `LEFT JOIN` `inboxPageQuery`, and
+ * full facet, collapsed-digest, and page-item response building) so `benchSkewed`
+ * compares complete inbox reads apples-to-apples on the identical dataset.
+ */
+async function readLegacyInboxPage(
+  db: Db,
+  query: InboxQuery,
+  page: { limit: number; cursor: NotificationCursor | null }
+): Promise<InboxPage> {
+  const { filters, now } = query;
+  const repos = await db.select().from(repositories);
+  const reposById = new Map(repos.map((repo) => [repo.id, repo]));
+  const groups = await inboxFacetQuery(db, query);
+
+  const repoFilter = filters.repos.length === 0 ? null : new Set(filters.repos);
+  const perRepo = new Map<
+    string,
+    { main: number; quiet: number; pending: number; unread: number; quietUnread: number }
+  >();
+  const reasonCounts = new Map<string, number>();
+  const typeCount: Record<string, number> = { all: 0, pull_request: 0, merged: 0, closed: 0 };
+  for (const group of groups) {
+    const repo = reposById.get(group.repositoryId);
+    const showsOpen = !repo || (!isSnoozed(repo.snoozedUntil, now) && isDue(repo, now));
+    const inMain = group.isDone === 1 || showsOpen;
+    const stats = perRepo.get(group.repositoryId) ?? {
+      main: 0,
+      quiet: 0,
+      pending: 0,
+      unread: 0,
+      quietUnread: 0,
+    };
+    if (inMain) {
+      stats.main += group.typed;
+    } else {
+      stats.quiet += group.typed;
+      stats.quietUnread += group.typedUnread;
+    }
+    if (group.isDone === 0) stats.pending += group.typed;
+    stats.unread += group.typedUnread;
+    perRepo.set(group.repositoryId, stats);
+
+    if (inMain && (repoFilter === null || repoFilter.has(group.repositoryId))) {
+      typeCount.all! += group.total;
+      typeCount.pull_request! += group.pullRequests;
+      typeCount.merged! += group.merged;
+      typeCount.closed! += group.closed;
+      reasonCounts.set(group.reason, (reasonCounts.get(group.reason) ?? 0) + group.total);
+    }
+  }
+
+  const facets: InboxFacets = {
+    types: TYPE_FILTERS.map((t) => ({
+      value: t.value,
+      label: t.label,
+      count: typeCount[t.value] ?? reasonCounts.get(t.value) ?? 0,
+    })),
+    repos: repos.map((repo) => {
+      const stats = perRepo.get(repo.id);
+      return {
+        id: repo.id,
+        fullName: repo.fullName,
+        main: stats?.main ?? 0,
+        quiet: stats?.quiet ?? 0,
+        pending: stats?.pending ?? 0,
+        unread: stats?.unread ?? 0,
+        snoozedUntil: repo.snoozedUntil,
+        isSnoozed: isSnoozed(repo.snoozedUntil, now),
+        isWoke: isWoke(repo.snoozedUntil, now),
+        wokeAt: wokeAtOf(repo.snoozedUntil, now),
+        rhythm: repo.rhythm,
+      };
+    }),
+  };
+
+  const inView = [...perRepo].filter(([id]) => repoFilter === null || repoFilter.has(id));
+  const totalCount = inView.reduce((total, [, stats]) => total + stats.main, 0);
+  const quietInView = inView.filter(([, stats]) => stats.quiet > 0);
+  const newestQuiet = new Map(
+    quietInView.length === 0
+      ? []
+      : (await inboxQuietOrderQuery(db, query, quietInView.map(([id]) => id))).map((row) => [
+          row.repositoryId,
+          row.newest ?? "",
+        ])
+  );
+
+  const collapsedSection: InboxDigestGroup[] = quietInView
+    .sort(([a], [b]) => ((newestQuiet.get(a) ?? "") < (newestQuiet.get(b) ?? "") ? 1 : -1))
+    .map(([repositoryId, stats]) => {
+      const repo = reposById.get(repositoryId);
+      return {
+        repositoryId,
+        repositoryName: repo?.fullName ?? repositoryId,
+        rhythm: repo?.rhythm ?? "weekly",
+        nextDueAt: repo?.nextDueAt ?? null,
+        nextDueLabel: formatDueDate(repo?.nextDueAt ?? null),
+        pendingCount: stats.quiet,
+        unreadCount: stats.quietUnread,
+        items: [],
+        isSnoozed: repo ? isSnoozed(repo.snoozedUntil, now) : false,
+        snoozeLabel: formatSnoozeUntil(repo?.snoozedUntil ?? null, now),
+        isWoke: repo ? isWoke(repo.snoozedUntil, now) : false,
+        wokeAt: repo ? wokeAtOf(repo.snoozedUntil, now) : null,
+      };
+    });
+
+  const rows = await inboxPageQuery(db, query, page);
+  const hasMore = rows.length > page.limit;
+  const pageRows = hasMore ? rows.slice(0, page.limit) : rows;
+  const last = pageRows[pageRows.length - 1];
+  const mainFlow = pageRows.map((row): InboxPageItem => {
+    const justPromoted =
+      row.rhythm === "immediate" && row.lastPromotedAt != null && now - row.lastPromotedAt < DAY_MS;
+    const wokeAt =
+      row.isDone === 0 && row.knownRepository !== null
+        ? wokeAtOf(row.snoozedUntil ?? null, now)
+        : null;
+    return {
+      id: row.id,
+      repositoryId: row.repositoryId,
+      repositoryName: row.repositoryName ?? row.repositoryId,
+      subject: row.subject,
+      subjectType: row.subjectType ?? null,
+      subjectState: row.subjectState ?? null,
+      reason: row.reason,
+      prMerged: row.prMerged === 1,
+      createdAt: row.createdAt,
+      isRead: row.isRead,
+      isDone: row.isDone,
+      localUnread: row.localUnread === 1,
+      sourceUrl: row.sourceUrl,
+      due: true,
+      dueLabel:
+        row.isDone === 0 &&
+        row.knownRepository !== null &&
+        (row.rhythm !== "immediate" || justPromoted)
+          ? "Digest due"
+          : null,
+      isWoke: wokeAt !== null,
+      wokeAt,
+    };
+  });
+
+  return {
+    totalCount,
+    hasMore,
+    nextCursor: hasMore && last ? encodeCursor({ createdAt: last.createdAt, id: last.id }) : null,
+    mainFlow,
+    collapsedSection,
+    facets,
+  };
+}
+
+/**
  * Benchmarks skewed-history workloads (90% done rows, mostly quiet open rows
  * across weekly repos): scoped bulk `read`, queue health summary, partial
  * failed-depth count, type-unfiltered quiet-digest ordering, `age=7d` facets,
@@ -383,8 +549,8 @@ export async function benchSkewed(
     })
   );
 
-  // 4. 7-repo multi-select inbox read: current snapshot + join-free path vs
-  // legacy non-transactional LEFT JOIN path on the exact same 25k/40-repo fixture.
+  // 4. 7-repo multi-select inbox read: complete readInboxPage (snapshot + join-free)
+  // vs complete legacy non-transactional LEFT JOIN inbox read on the exact same fixture.
   const sevenRepoFilters = {
     repos: sevenRepos,
     states: ["unread" as const],
@@ -394,16 +560,13 @@ export async function benchSkewed(
   const sevenRepoInbox = await measureMedian(async () =>
     readInboxPage(db, { filters: sevenRepoFilters, now: PERF_NOW }, { limit: 200, cursor: null })
   );
-  const legacySevenRepoInbox = await measureMedian(async () => {
-    const allRepos = await db.select().from(repositories);
-    const facets = await inboxFacetQuery(db, { filters: sevenRepoFilters, now: PERF_NOW });
-    const page = await inboxPageQuery(
+  const legacySevenRepoInbox = await measureMedian(async () =>
+    readLegacyInboxPage(
       db,
       { filters: sevenRepoFilters, now: PERF_NOW },
       { limit: 200, cursor: null }
-    );
-    return { repos: allRepos.length, facets: facets.length, page: page.length };
-  });
+    )
+  );
 
   // 5. Queue health summary + partial failed depth on 400 queued rows.
   const drainIds = Array.from({ length: drainCount }, (_, i) => `wb_${String(i).padStart(4, "0")}`);
