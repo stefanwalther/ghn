@@ -327,3 +327,111 @@ export function removeItemFromCache(data: NotificationsCache, id: string): Notif
     totalCount: Math.max(0, page.totalCount - 1),
   }));
 }
+
+/** Per-repository Woke fields captured from one cached notifications entry for safe rollback. */
+export interface RepoWokeSnapshot {
+  rows: Map<string, number | null>;
+  digest: { wokeAt: number | null } | null;
+  facet: { wokeAt: number | null; snoozedUntil: number | null | undefined } | null;
+}
+
+/** Captures a repository's current Woke fields across every loaded page, or null if none are set. */
+export function snapshotRepoWokeInCache(
+  data: NotificationsCache,
+  repositoryId: string
+): RepoWokeSnapshot | null {
+  const pages = isPaged(data) ? data.pages : [data];
+  const rows = new Map<string, number | null>();
+  let digest: RepoWokeSnapshot["digest"] = null;
+  let facet: RepoWokeSnapshot["facet"] = null;
+
+  for (const page of pages) {
+    for (const row of page.mainFlow) {
+      if (row.repositoryId === repositoryId && row.isWoke && !rows.has(row.id)) {
+        rows.set(row.id, row.wokeAt ?? null);
+      }
+    }
+    for (const group of page.collapsedSection) {
+      if (group.repositoryId === repositoryId && group.isWoke) {
+        digest = { wokeAt: group.wokeAt ?? null };
+      }
+    }
+    for (const repo of page.facets.repos) {
+      if (repo.id === repositoryId && repo.isWoke) {
+        facet = { wokeAt: repo.wokeAt ?? null, snoozedUntil: repo.snoozedUntil };
+      }
+    }
+  }
+
+  if (rows.size === 0 && !digest && !facet) return null;
+  return { rows, digest, facet };
+}
+
+/** Optimistically clears a repository's Woke state across every cached page. */
+export function clearRepoWokeInCache(
+  data: NotificationsCache,
+  repositoryId: string
+): NotificationsCache {
+  return mapResponses(data, (page) => ({
+    ...page,
+    mainFlow: page.mainFlow.map((row) =>
+      row.repositoryId === repositoryId && row.isWoke
+        ? { ...row, isWoke: false, wokeAt: null }
+        : row
+    ),
+    collapsedSection: page.collapsedSection.map((group) =>
+      group.repositoryId === repositoryId && group.isWoke
+        ? { ...group, isWoke: false, wokeAt: null }
+        : group
+    ),
+    facets: {
+      ...page.facets,
+      repos: page.facets.repos.map((repo) =>
+        repo.id === repositoryId && repo.isWoke
+          ? { ...repo, isWoke: false, wokeAt: null, snoozedUntil: null }
+          : repo
+      ),
+    },
+  }));
+}
+
+/** Restores only one repository's Woke state so concurrent sibling mutations stay intact. */
+export function restoreRepoWokeInCache(
+  data: NotificationsCache,
+  repositoryId: string,
+  snapshot: RepoWokeSnapshot
+): NotificationsCache {
+  return mapResponses(data, (page) => ({
+    ...page,
+    mainFlow:
+      snapshot.rows.size === 0
+        ? page.mainFlow
+        : page.mainFlow.map((row) =>
+            row.repositoryId === repositoryId && row.isDone === 0 && snapshot.rows.has(row.id)
+              ? { ...row, isWoke: true, wokeAt: snapshot.rows.get(row.id) ?? null }
+              : row
+          ),
+    collapsedSection: !snapshot.digest
+      ? page.collapsedSection
+      : page.collapsedSection.map((group) =>
+          group.repositoryId === repositoryId && !group.isSnoozed
+            ? { ...group, isWoke: true, wokeAt: snapshot.digest!.wokeAt }
+            : group
+        ),
+    facets: !snapshot.facet
+      ? page.facets
+      : {
+          ...page.facets,
+          repos: page.facets.repos.map((repo) =>
+            repo.id === repositoryId && !repo.isSnoozed && repo.snoozedUntil == null
+              ? {
+                  ...repo,
+                  isWoke: true,
+                  wokeAt: snapshot.facet!.wokeAt,
+                  snoozedUntil: snapshot.facet!.snoozedUntil,
+                }
+              : repo
+          ),
+        },
+  }));
+}

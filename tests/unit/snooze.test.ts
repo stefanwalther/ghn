@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { formatSnoozeUntil, isSnoozed, snoozePresets } from "@/lib/snooze";
+import {
+  formatSnoozeUntil,
+  formatWokeSince,
+  isSnoozed,
+  isWoke,
+  nextSnoozeWakeAt,
+  snoozePresets,
+  wokeAtOf,
+} from "@/lib/snooze";
 
 describe("snooze presets", () => {
   test("presets are ordered and in the future", () => {
@@ -31,7 +39,41 @@ describe("snooze presets", () => {
     const now = 1000;
     expect(isSnoozed(null, now)).toBe(false);
     expect(isSnoozed(now + 1, now)).toBe(true);
+    expect(isSnoozed(now, now)).toBe(false);
     expect(isSnoozed(now - 1, now)).toBe(false);
+  });
+
+  test("isWoke and wokeAtOf flip once snoozedUntil elapses", () => {
+    const now = 1000;
+    expect(isWoke(null, now)).toBe(false);
+    expect(isWoke(now + 1, now)).toBe(false);
+    expect(isWoke(now, now)).toBe(true);
+    expect(isWoke(now - 1, now)).toBe(true);
+    expect(wokeAtOf(null, now)).toBeNull();
+    expect(wokeAtOf(now + 1, now)).toBeNull();
+    expect(wokeAtOf(now, now)).toBe(now);
+    expect(wokeAtOf(now - 50, now)).toBe(now - 50);
+  });
+
+  test("nextSnoozeWakeAt picks the earliest future wake time", () => {
+    const now = 1000;
+    expect(nextSnoozeWakeAt([], now)).toBeNull();
+    expect(nextSnoozeWakeAt([null, undefined, now - 10, now], now)).toBeNull();
+    expect(nextSnoozeWakeAt([null, now + 500, now + 100, now - 5, now + 300], now)).toBe(
+      now + 100
+    );
+  });
+
+  test("formatWokeSince formats today, yesterday, and earlier wakes", () => {
+    const now = new Date(2026, 5, 15, 14, 0, 0).getTime();
+    expect(formatWokeSince(null, now)).toBeNull();
+    expect(formatWokeSince(new Date(2026, 5, 15, 9, 0, 0).getTime(), now)).toContain("Today");
+    expect(formatWokeSince(new Date(2026, 5, 14, 18, 0, 0).getTime(), now)).toContain("Yesterday");
+    const earlier = new Date(2026, 5, 10, 9, 0, 0).getTime();
+    const label = formatWokeSince(earlier, now);
+    expect(label).not.toBeNull();
+    expect(label).not.toContain("Today");
+    expect(label).not.toContain("Yesterday");
   });
 
   test("formatSnoozeUntil labels", () => {
@@ -84,6 +126,7 @@ describe("cached date formatting", () => {
     const now = new Date(2026, 5, 15, 10, 0, 0).getTime();
     for (let i = 0; i < 50; i++) snoozePresets(now + i * 60_000);
     formatSnoozeUntil(new Date(2026, 5, 22, 9, 0, 0).getTime(), now);
+    formatWokeSince(new Date(2026, 5, 10, 9, 0, 0).getTime(), now);
     expect(timeSpy).not.toHaveBeenCalled();
     expect(dateSpy).not.toHaveBeenCalled();
   });

@@ -28,6 +28,7 @@
   /* App-local semantic token: GitHub-parity purple for merged PRs.
      w5r has no purple; scoped to status badges and dots only. */
   --merged: oklch(0.52 0.22 292);
+  --woke: oklch(0.55 0.16 55);
   --radius: 1rem;
   --font-sans: Inter, system-ui, sans-serif;
   --font-mono: JetBrains Mono, monospace;
@@ -58,6 +59,7 @@
   --destructive: oklch(0.577 0.245 27.325);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 @theme inline {
@@ -82,6 +84,7 @@
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-merged: var(--merged);
+  --color-woke: var(--woke);
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
 }
@@ -120,6 +123,7 @@ body {
   --destructive: oklch(0.577 0.245 27.325);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.52 0.22 292);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="github"].dark {
   --background: oklch(0.18 0.01 260);
@@ -143,6 +147,7 @@ body {
   --destructive: oklch(0.65 0.2 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* Dracula: dark-first purple and pink. */
@@ -168,6 +173,7 @@ body {
   --destructive: oklch(0.577 0.245 27.325);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.52 0.22 292);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="dracula"].dark {
   --background: oklch(0.24 0.03 300);
@@ -191,6 +197,7 @@ body {
   --destructive: oklch(0.65 0.2 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* Nord: cool arctic blue-gray. */
@@ -216,6 +223,7 @@ body {
   --destructive: oklch(0.6 0.18 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.52 0.22 292);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="nord"].dark {
   --background: oklch(0.25 0.025 260);
@@ -239,6 +247,7 @@ body {
   --destructive: oklch(0.65 0.18 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* Solarized: warm paper and teal. */
@@ -264,6 +273,7 @@ body {
   --destructive: oklch(0.58 0.2 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.52 0.22 292);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="solarized"].dark {
   --background: oklch(0.22 0.03 210);
@@ -287,6 +297,7 @@ body {
   --destructive: oklch(0.65 0.2 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* Tokyo Night: deep indigo night. */
@@ -312,6 +323,7 @@ body {
   --destructive: oklch(0.6 0.2 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.52 0.22 292);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="tokyo-night"].dark {
   --background: oklch(0.2 0.03 280);
@@ -335,6 +347,7 @@ body {
   --destructive: oklch(0.65 0.2 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* Catppuccin: pastel mauve and peach (Latte / Mocha). */
@@ -360,6 +373,7 @@ body {
   --destructive: oklch(0.6 0.2 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.52 0.22 292);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="catppuccin"].dark {
   --background: oklch(0.21 0.03 290);
@@ -383,6 +397,7 @@ body {
   --destructive: oklch(0.65 0.2 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* Gruvbox: retro warm contrast. */
@@ -408,6 +423,7 @@ body {
   --destructive: oklch(0.58 0.2 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.52 0.22 292);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="gruvbox"].dark {
   --background: oklch(0.23 0.02 60);
@@ -431,6 +447,7 @@ body {
   --destructive: oklch(0.65 0.2 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* One Dark: Atom-style blue gray. */
@@ -456,6 +473,7 @@ body {
   --destructive: oklch(0.58 0.2 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.52 0.22 292);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="one-dark"].dark {
   --background: oklch(0.24 0.025 270);
@@ -479,6 +497,7 @@ body {
   --destructive: oklch(0.65 0.2 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* Rose Pine: muted rose and pine (Dawn / Base). */
@@ -504,6 +523,7 @@ body {
   --destructive: oklch(0.58 0.2 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.55 0.2 295);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="rose-pine"].dark {
   --background: oklch(0.2 0.03 290);
@@ -527,6 +547,7 @@ body {
   --destructive: oklch(0.65 0.2 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.16 300);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* Monokai: classic yellow-pink editor on charcoal. */
@@ -552,6 +573,7 @@ body {
   --destructive: oklch(0.58 0.2 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.52 0.22 292);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="monokai"].dark {
   --background: oklch(0.24 0.02 95);
@@ -575,6 +597,7 @@ body {
   --destructive: oklch(0.65 0.2 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* Everforest: soft comfort greens. */
@@ -600,6 +623,7 @@ body {
   --destructive: oklch(0.58 0.18 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.52 0.22 292);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="everforest"].dark {
   --background: oklch(0.23 0.02 130);
@@ -623,6 +647,7 @@ body {
   --destructive: oklch(0.65 0.18 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* Kanagawa: wave blues and warm reds. */
@@ -648,6 +673,7 @@ body {
   --destructive: oklch(0.58 0.18 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.52 0.22 292);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="kanagawa"].dark {
   --background: oklch(0.2 0.02 280);
@@ -671,6 +697,7 @@ body {
   --destructive: oklch(0.65 0.18 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* Flexoki: paper and ink reading palette. */
@@ -696,6 +723,7 @@ body {
   --destructive: oklch(0.55 0.18 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.55 0.18 295);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="flexoki"].dark {
   --background: oklch(0.19 0.01 60);
@@ -719,6 +747,7 @@ body {
   --destructive: oklch(0.65 0.18 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.16 300);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* Claude: warm paper and terracotta. */
@@ -744,6 +773,7 @@ body {
   --destructive: oklch(0.58 0.2 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.55 0.2 295);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="claude"].dark {
   --background: oklch(0.21 0.02 70);
@@ -767,6 +797,7 @@ body {
   --destructive: oklch(0.65 0.2 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 295);
+  --woke: oklch(0.82 0.17 82);
 }
 
 /* t3.chat: hot pink on near-black. */
@@ -792,6 +823,7 @@ body {
   --destructive: oklch(0.58 0.2 25);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.55 0.2 300);
+  --woke: oklch(0.55 0.16 55);
 }
 :root[data-theme="t3chat"].dark {
   --background: oklch(0.17 0.015 350);
@@ -815,6 +847,7 @@ body {
   --destructive: oklch(0.65 0.2 20);
   --destructive-foreground: oklch(1 0 0);
   --merged: oklch(0.72 0.18 300);
+  --woke: oklch(0.82 0.17 82);
 }
 /* Plain CSS (not a Tailwind utility) so it applies without depending on
    utility generation. Keeps the filter sidebar at its content height on

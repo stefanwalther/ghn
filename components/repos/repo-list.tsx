@@ -15,6 +15,7 @@ type Props = {
   presets: SnoozePreset[];
   onRhythm: (id: string, rhythm: string) => void;
   onSnooze: (id: string, snoozedUntil: number | null) => void;
+  onDismissWoke?: (id: string) => void;
   onPin: (id: string, pinned: boolean) => void;
   busy: boolean;
   /** The repository whose Pin button should get focus once it renders. */
@@ -32,6 +33,7 @@ export function RepoList({
   presets,
   onRhythm,
   onSnooze,
+  onDismissWoke,
   onPin,
   busy,
   focusTarget,
@@ -68,6 +70,7 @@ export function RepoList({
       presets={presets}
       onRhythm={onRhythm}
       onSnooze={onSnooze}
+      onDismissWoke={onDismissWoke}
       onPin={onPin}
       busy={busy}
     />
