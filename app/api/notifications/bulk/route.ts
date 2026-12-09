@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
-import { and, eq, inArray, isNotNull, lte, sql } from "drizzle-orm";
+import { and, inArray, isNotNull, lte, sql } from "drizzle-orm";
 import { mutedSubjects, notifications, repositories } from "@/db/schema";
 import {
   validateBulkInput,
@@ -10,7 +10,7 @@ import {
 } from "@/lib/bulk";
 import { scheduleBackgroundDrain } from "@/lib/background-drain";
 import { chunkIds } from "@/lib/batch";
-import { matchAnyAge, matchesAnyTypeFilter } from "@/lib/filters";
+import { actionableIdsQuery } from "@/lib/notifications-query";
 import {
   clearQueuedWritebacksSync,
   enqueueWritebacksSync,
@@ -18,7 +18,7 @@ import {
 } from "@/lib/queue";
 import { notifyQueueChanged } from "@/lib/queue-events";
 import type { Db } from "@/db/client";
-import { writeTransaction } from "@/db/tx";
+import { writeTransaction, type Tx } from "@/db/tx";
 
 export const dynamic = "force-dynamic";
 
@@ -44,6 +44,59 @@ function updateChunked(
   }
 }
 
+function readExistingSync(
+  tx: Tx,
+  ids: string[]
+): Array<{ id: string; repositoryId: string; subject: string }> {
+  const existing: Array<{ id: string; repositoryId: string; subject: string }> = [];
+  for (const chunk of chunkIds(ids)) {
+    const rows = tx
+      .select({
+        id: notifications.id,
+        repositoryId: notifications.repositoryId,
+        subject: notifications.subject,
+      })
+      .from(notifications)
+      .where(inArray(notifications.id, chunk))
+      .all();
+    existing.push(...rows);
+  }
+  return existing;
+}
+
+function commitRemoteBackedSync(
+  tx: Tx,
+  ids: string[],
+  action: WritebackAction,
+  now: number,
+  mutes: Array<{ repositoryId: string; subject: string }> = [],
+  affectedRepoIds: string[] = []
+): void {
+  updateChunked(tx, ids, LOCAL_CHANGE[action]);
+  for (const mute of mutes) {
+    tx.insert(mutedSubjects).values(mute).onConflictDoNothing().run();
+  }
+  // Once a repository's last open notification is finished, clear any
+  // expired snooze so future activity days later does not revive a stale
+  // Woke indicator. Active future snoozes stay untouched.
+  if ((action === "done" || action === "unsubscribe") && affectedRepoIds.length > 0) {
+    for (const chunk of chunkIds(affectedRepoIds)) {
+      tx.update(repositories)
+        .set({ snoozedUntil: null })
+        .where(
+          and(
+            inArray(repositories.id, chunk),
+            isNotNull(repositories.snoozedUntil),
+            lte(repositories.snoozedUntil, now),
+            sql`NOT EXISTS (SELECT 1 FROM ${notifications} WHERE ${notifications.repositoryId} = ${repositories.id} AND ${notifications.isDone} = 0)`
+          )
+        )
+        .run();
+    }
+  }
+  enqueueWritebacksSync(tx, ids, action, null, now);
+}
+
 /**
  * Commits a remote-backed action locally and hands the GitHub push to the
  * background, for every batch size.
@@ -63,29 +116,7 @@ async function commitAndPushLater(
 ) {
   const now = nowMs();
   writeTransaction(db, (tx) => {
-    updateChunked(tx, ids, LOCAL_CHANGE[action]);
-    for (const mute of mutes) {
-      tx.insert(mutedSubjects).values(mute).onConflictDoNothing().run();
-    }
-    // Once a repository's last open notification is finished, clear any
-    // expired snooze so future activity days later does not revive a stale
-    // Woke indicator. Active future snoozes stay untouched.
-    if ((action === "done" || action === "unsubscribe") && affectedRepoIds.length > 0) {
-      for (const chunk of chunkIds(affectedRepoIds)) {
-        tx.update(repositories)
-          .set({ snoozedUntil: null })
-          .where(
-            and(
-              inArray(repositories.id, chunk),
-              isNotNull(repositories.snoozedUntil),
-              lte(repositories.snoozedUntil, now),
-              sql`NOT EXISTS (SELECT 1 FROM ${notifications} WHERE ${notifications.repositoryId} = ${repositories.id} AND ${notifications.isDone} = 0)`
-            )
-          )
-          .run();
-      }
-    }
-    enqueueWritebacksSync(tx, ids, action, null, now);
+    commitRemoteBackedSync(tx, ids, action, now, mutes, affectedRepoIds);
   });
   notifyQueueChanged();
   scheduleBackgroundDrain(ids, action);
@@ -112,44 +143,8 @@ async function actionableIds(
   action: "done" | "read",
   scope: BulkRepoScope
 ): Promise<string[]> {
-  const rows = await db
-    .select({
-      id: notifications.id,
-      isDone: notifications.isDone,
-      reason: notifications.reason,
-      subjectType: notifications.subjectType,
-      subjectState: notifications.subjectState,
-      prMerged: notifications.prMerged,
-      createdAt: notifications.createdAt,
-    })
-    .from(notifications)
-    .where(
-      and(
-        inArray(notifications.repositoryId, repositoryIds),
-        action === "read" ? eq(notifications.isRead, 0) : eq(notifications.isDone, 0)
-      )
-    );
-  const { states, types, ages } = scope;
-  const hasUnread = states ? states.includes("unread") : true;
-  const hasDone = states ? states.includes("done") : true;
-  const isAllStates = hasUnread && hasDone;
-  const isDoneOnly = hasDone && !hasUnread;
-  const now = nowMs();
-  return rows
-    .filter((n) => {
-      if (!isAllStates && (isDoneOnly ? n.isDone !== 1 : n.isDone !== 0)) return false;
-      if (
-        types &&
-        !matchesAnyTypeFilter(n.reason, n.subjectType, types, {
-          prMerged: (n.prMerged ?? 0) === 1,
-          subjectState: n.subjectState ?? null,
-        })
-      ) {
-        return false;
-      }
-      return !ages || matchAnyAge(n.createdAt, now, ages);
-    })
-    .map((n) => n.id);
+  const rows = await actionableIdsQuery(db, repositoryIds, action, scope, nowMs());
+  return rows.map((row) => row.id);
 }
 
 async function repoWide(
@@ -217,41 +212,50 @@ export async function POST(request: Request) {
   }
   const { ids, action } = checked;
 
-  const existing = await db
-    .select({
-      id: notifications.id,
-      repositoryId: notifications.repositoryId,
-      subject: notifications.subject,
-    })
-    .from(notifications)
-    .where(inArray(notifications.id, ids));
-  if (existing.length !== ids.length) {
-    return NextResponse.json({ error: "unknown notification id" }, { status: 422 });
-  }
-
   if (action === "unread") {
-    // Local only. The user's latest intent wins: drop superseded retries in
-    // the same transaction so a queued done or read cannot resurrect the
-    // row on the next drain.
-    const cleared = writeTransaction(db, (tx) => {
+    // Validate all ID chunks and apply the local mutation in one transaction so
+    // a concurrent table reset cannot split validation across snapshots.
+    const result = writeTransaction(db, (tx) => {
+      const existing = readExistingSync(tx, ids);
+      if (existing.length !== ids.length) return { missing: true as const };
       updateChunked(tx, ids, { isDone: 0, isRead: 0, localUnread: 1 });
-      return clearQueuedWritebacksSync(tx, ids);
+      return { missing: false as const, cleared: clearQueuedWritebacksSync(tx, ids) };
     });
-    if (cleared > 0) notifyQueueChanged();
+    if (result.missing) {
+      return NextResponse.json({ error: "unknown notification id" }, { status: 422 });
+    }
+    if (result.cleared > 0) notifyQueueChanged();
     return NextResponse.json({ updated: ids.length, action });
   }
 
-  const affectedRepoIds = [...new Set(existing.map((n) => n.repositoryId))];
-
-  if (action === "unsubscribe") {
-    const mutes = new Map(
-      existing.map((n) => [
-        `${n.repositoryId}::${n.subject}`,
-        { repositoryId: n.repositoryId, subject: n.subject },
-      ])
-    );
-    return commitAndPushLater(db, ids, "unsubscribe", {}, [...mutes.values()], affectedRepoIds);
+  const now = nowMs();
+  const foundAll = writeTransaction(db, (tx) => {
+    const existing = readExistingSync(tx, ids);
+    if (existing.length !== ids.length) return false;
+    const affectedRepoIds = [...new Set(existing.map((n) => n.repositoryId))];
+    const mutes =
+      action === "unsubscribe"
+        ? [
+            ...new Map(
+              existing.map((n) => [
+                `${n.repositoryId}::${n.subject}`,
+                { repositoryId: n.repositoryId, subject: n.subject },
+              ])
+            ).values(),
+          ]
+        : [];
+    commitRemoteBackedSync(tx, ids, action as WritebackAction, now, mutes, affectedRepoIds);
+    return true;
+  });
+  if (!foundAll) {
+    return NextResponse.json({ error: "unknown notification id" }, { status: 422 });
   }
-
-  return commitAndPushLater(db, ids, action as "done" | "read", {}, [], affectedRepoIds);
+  notifyQueueChanged();
+  scheduleBackgroundDrain(ids, action as WritebackAction);
+  return NextResponse.json({
+    updated: ids.length,
+    action,
+    remote: "background",
+    queued: ids.length,
+  });
 }

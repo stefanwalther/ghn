@@ -1,6 +1,6 @@
-import { and, asc, count, eq, gt, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, count, eq, inArray, lt, sql } from "drizzle-orm";
 import { writebackQueue } from "@/db/schema";
-import { writeTransaction } from "@/db/tx";
+import { checkpointWalNonBlocking, writeTransaction } from "@/db/tx";
 import type { Db } from "@/db/client";
 import {
   markThreadDone,
@@ -8,13 +8,20 @@ import {
   setSubscriptionIgnored,
   type GhResult,
 } from "@/lib/github";
-import { chunkIds, mapWithLimit } from "@/lib/batch";
+import { chunkIds } from "@/lib/batch";
 import { notifyQueueChanged } from "@/lib/queue-events";
 
 export type WritebackAction = "done" | "read" | "unsubscribe";
 
 /** Retryable rows stop being retried once attempts reach this cap. */
 export const MAX_WRITEBACK_ATTEMPTS = 10;
+
+/**
+ * Outcomes buffered before `drainWritebacks` commits a batch to SQLite.
+ * Keeps 400-item WAL growth well under 100 KB while still updating queue
+ * health incrementally during multi-hundred-item background drains.
+ */
+export const DRAIN_COMMIT_BATCH = 200;
 
 /** Capped snapshot limit: the queue is a retry buffer, not an archive. */
 export const QUEUE_LIST_LIMIT = 500;
@@ -85,22 +92,9 @@ export async function enqueueWritebacks(
   now: number
 ): Promise<void> {
   if (ids.length === 0) return;
-  for (const chunk of chunkIds(ids)) {
-    await db
-      .delete(writebackQueue)
-      .where(inArray(writebackQueue.threadId, chunk));
-  }
-  for (const chunk of chunkIds(ids)) {
-    await db.insert(writebackQueue).values(
-      chunk.map((threadId) => ({
-        threadId,
-        action,
-        attempts: 0,
-        lastError,
-        createdAt: now,
-      }))
-    );
-  }
+  writeTransaction(db, (tx) => {
+    enqueueWritebacksSync(tx, ids, action, lastError, now);
+  });
   notifyQueueChanged();
 }
 
@@ -178,10 +172,13 @@ export async function queueDepth(db: Db): Promise<number> {
  * anything, so only these count as pushes the user should hear about.
  */
 export async function failedWritebackDepth(db: Db): Promise<number> {
+  // Literal `0` matches the partial index `writeback_queue_failed_idx`
+  // (`WHERE attempts > 0 OR last_error IS NOT NULL`); a bound parameter would
+  // prevent SQLite from proving the partial-index predicate at prepare time.
   const rows = await db
     .select({ value: count() })
     .from(writebackQueue)
-    .where(or(gt(writebackQueue.attempts, 0), isNotNull(writebackQueue.lastError)));
+    .where(sql`${writebackQueue.attempts} > 0 OR ${writebackQueue.lastError} IS NOT NULL`);
   return rows[0]?.value ?? 0;
 }
 
@@ -206,6 +203,31 @@ export async function markWritebacksFailed(
   notifyQueueChanged();
 }
 
+export interface QueueHealthSummary {
+  depth: number;
+  oldestAgeMs: number;
+}
+
+/**
+ * Lightweight queue health for high-frequency polling (`/api/queue/health`):
+ * computes depth and oldest wait in one covering pass over
+ * `writeback_queue_created_idx` without computing a reason breakdown.
+ */
+export async function queueHealthSummary(db: Db, now: number): Promise<QueueHealthSummary> {
+  const rows = await db
+    .select({
+      depth: count(),
+      oldest: sql<number | null>`min(${writebackQueue.createdAt})`,
+    })
+    .from(writebackQueue);
+  const depth = rows[0]?.depth ?? 0;
+  const oldest = rows[0]?.oldest;
+  if (depth === 0 || oldest === null || oldest === undefined) {
+    return { depth: 0, oldestAgeMs: 0 };
+  }
+  return { depth, oldestAgeMs: Math.max(0, now - Number(oldest)) };
+}
+
 export interface QueueHealth {
   depth: number;
   oldestAgeMs: number;
@@ -227,22 +249,29 @@ export interface QueueSnapshot {
   fetchedAt: number;
 }
 
-/** Health snapshot for diagnosis: depth plus oldest age and failure mix. */
+/** Health snapshot for diagnosis: depth plus oldest age and failure mix in one pass. */
 export async function queueHealth(db: Db, now: number): Promise<QueueHealth> {
-  const depth = await queueDepth(db);
-  if (depth === 0) return { depth: 0, oldestAgeMs: 0, reasonBreakdown: {} };
-  const oldest = await db
-    .select({ createdAt: writebackQueue.createdAt })
-    .from(writebackQueue)
-    .orderBy(asc(writebackQueue.createdAt))
-    .limit(1);
   const groups = await db
-    .select({ lastError: writebackQueue.lastError, value: count() })
+    .select({
+      lastError: writebackQueue.lastError,
+      value: count(),
+      oldest: sql<number | null>`min(${writebackQueue.createdAt})`,
+    })
     .from(writebackQueue)
     .groupBy(writebackQueue.lastError);
+  if (groups.length === 0) return { depth: 0, oldestAgeMs: 0, reasonBreakdown: {} };
+  let depth = 0;
+  let minOldest: number | null = null;
   const reasonBreakdown: Record<string, number> = {};
-  for (const g of groups) reasonBreakdown[g.lastError ?? "unknown"] = g.value;
-  const oldestAgeMs = oldest[0] ? Math.max(0, now - oldest[0].createdAt) : 0;
+  for (const g of groups) {
+    depth += g.value;
+    reasonBreakdown[g.lastError ?? "unknown"] = g.value;
+    if (g.oldest !== null && g.oldest !== undefined) {
+      const ts = Number(g.oldest);
+      if (minOldest === null || ts < minOldest) minOldest = ts;
+    }
+  }
+  const oldestAgeMs = minOldest === null ? 0 : Math.max(0, now - minOldest);
   return { depth, oldestAgeMs, reasonBreakdown };
 }
 
@@ -290,63 +319,126 @@ export async function drainWritebacks(
   token: string,
   ids: string[],
   action: WritebackAction,
-  concurrency = 4
+  concurrency = 4,
+  opts?: { onBeforeCheckpoint?: () => void }
 ): Promise<{ succeeded: number; failed: number; skipped: number }> {
   return withDrainLock(async () => {
     let succeeded = 0;
     let failed = 0;
     let skipped = 0;
-  await mapWithLimit(ids, concurrency, async (id) => {
-    const pending = await db
-      .select({ id: writebackQueue.id })
-      .from(writebackQueue)
-      .where(
-        and(
-          eq(writebackQueue.threadId, id),
-          eq(writebackQueue.action, action),
-          lt(writebackQueue.attempts, MAX_WRITEBACK_ATTEMPTS)
-        )
-      );
-    if (pending.length === 0) {
-      skipped += 1;
-      return;
-    }
-    const remote: GhResult<void> =
-      action === "done"
-        ? await markThreadDone(token, id)
-        : action === "read"
-          ? await markThreadRead(token, id)
-          : await setSubscriptionIgnored(token, id, true);
-    if (remote.ok) {
-      // Delete only the rows this drain selected: a second request may
-      // have replaced the row while the remote call was in flight, and
-      // that replacement still needs its own retry.
-      await db
-        .delete(writebackQueue)
-        .where(inArray(writebackQueue.id, pending.map((r) => r.id)));
-      succeeded += 1;
-      notifyQueueChanged();
-    } else if (isTerminalStatus(remote.status)) {
-      // The thread is gone and will never drain: drop the row so it
-      // stops inflating every later sync.
-      await db
-        .delete(writebackQueue)
-        .where(inArray(writebackQueue.id, pending.map((r) => r.id)));
-      notifyQueueChanged();
-    } else {
-      for (const r of pending) {
-        await db
+    if (ids.length === 0) return { succeeded, failed, skipped };
+
+    type DrainOutcome =
+      | { kind: "delete"; rowIds: number[] }
+      | { kind: "retry"; rowIds: number[]; reason: string };
+    const pendingOutcomes: DrainOutcome[] = [];
+    let flushedAny = false;
+
+    function flush(): void {
+      if (pendingOutcomes.length === 0) return;
+      writeTransaction(db, (tx) => {
+        const remove = tx
+          .delete(writebackQueue)
+          .where(eq(writebackQueue.id, sql.placeholder("id")))
+          .prepare();
+        const retry = tx
           .update(writebackQueue)
           .set({
             attempts: sql`${writebackQueue.attempts} + 1`,
-            lastError: remote.reason ?? "unknown",
+            lastError: sql`${sql.placeholder("lastError")}`,
           })
-          .where(eq(writebackQueue.id, r.id));
-      }
-      failed += 1;
+          .where(eq(writebackQueue.id, sql.placeholder("id")))
+          .prepare();
+        for (const outcome of pendingOutcomes) {
+          if (outcome.kind === "delete") {
+            for (const rowId of outcome.rowIds) {
+              remove.run({ id: rowId });
+            }
+          } else {
+            for (const rowId of outcome.rowIds) {
+              retry.run({ id: rowId, lastError: outcome.reason });
+            }
+          }
+        }
+      });
+      pendingOutcomes.length = 0;
+      flushedAny = true;
       notifyQueueChanged();
     }
-    });
+
+    let next = 0;
+    let rateLimited = false;
+    let stopClaiming = false;
+    async function worker(): Promise<void> {
+      try {
+        while (!rateLimited && !stopClaiming && next < ids.length) {
+          const id = ids[next++]!;
+          const pending = await db
+            .select({ id: writebackQueue.id })
+            .from(writebackQueue)
+            .where(
+              and(
+                eq(writebackQueue.threadId, id),
+                eq(writebackQueue.action, action),
+                lt(writebackQueue.attempts, MAX_WRITEBACK_ATTEMPTS)
+              )
+            );
+          if (pending.length === 0) {
+            skipped += 1;
+            continue;
+          }
+          const rowIds = pending.map((r) => r.id);
+          const remote: GhResult<void> =
+            action === "done"
+              ? await markThreadDone(token, id)
+              : action === "read"
+                ? await markThreadRead(token, id)
+                : await setSubscriptionIgnored(token, id, true);
+          if (remote.ok) {
+            // Delete only the rows this drain selected: a second request may
+            // have replaced the row while the remote call was in flight, and
+            // that replacement still needs its own retry.
+            pendingOutcomes.push({ kind: "delete", rowIds });
+            succeeded += 1;
+          } else if (isTerminalStatus(remote.status)) {
+            // The thread is gone and will never drain: drop the row so it
+            // stops inflating every later sync.
+            pendingOutcomes.push({ kind: "delete", rowIds });
+          } else {
+            const reason = remote.reason ?? "unknown";
+            pendingOutcomes.push({ kind: "retry", rowIds, reason });
+            failed += 1;
+            if (reason === "rate_limited") {
+              rateLimited = true;
+            }
+          }
+          if (!stopClaiming && pendingOutcomes.length >= DRAIN_COMMIT_BATCH) {
+            flush();
+          }
+        }
+      } catch (err) {
+        stopClaiming = true;
+        throw err;
+      }
+    }
+
+    const workerCount = Math.max(1, Math.min(concurrency, ids.length));
+    const settled = await Promise.allSettled(Array.from({ length: workerCount }, worker));
+    let flushError: unknown = null;
+    try {
+      flush();
+      if (flushedAny) {
+        opts?.onBeforeCheckpoint?.();
+        checkpointWalNonBlocking(db);
+      }
+    } catch (err) {
+      flushError = err;
+    }
+    const firstRejected = settled.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected"
+    );
+    if (firstRejected) throw firstRejected.reason;
+    if (flushError !== null) throw flushError;
     return { succeeded, failed, skipped };
   });
 }
@@ -448,7 +540,10 @@ export async function drainQueue(
       }
     }
   });
-  if (processed > 0) notifyQueueChanged();
+  if (processed > 0) {
+    notifyQueueChanged();
+    checkpointWalNonBlocking(db);
+  }
   return { processed, succeeded, failed, succeededItems };
   });
 }

@@ -1,4 +1,4 @@
-import { and, eq, inArray, like, or } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { notifications, syncState } from "@/db/schema";
 import type { Db } from "@/db/client";
 import { writeTransaction, type Tx } from "@/db/tx";
@@ -361,17 +361,25 @@ async function readPendingThreadChecks(
   const rows = await db
     .select()
     .from(syncState)
-    .where(like(syncState.key, `${THREAD_CHECK_PREFIX}%`));
+    .where(sql`${syncState.key} GLOB ${`${THREAD_CHECK_PREFIX}*`}`);
   const pending = new Map<string, PendingThreadCheck>();
+  const corrupt: Array<{ key: string; value: string }> = [];
   for (const row of rows) {
     const entry = parsePendingThreadCheck(row.value);
     if (entry && row.key === `${THREAD_CHECK_PREFIX}${entry.id}`) {
       pending.set(entry.id, entry);
     } else {
-      await db
-        .delete(syncState)
-        .where(and(eq(syncState.key, row.key), eq(syncState.value, row.value)));
+      corrupt.push({ key: row.key, value: row.value });
     }
+  }
+  if (corrupt.length > 0) {
+    writeTransaction(db, (tx) => {
+      for (const row of corrupt) {
+        tx.delete(syncState)
+          .where(and(eq(syncState.key, row.key), eq(syncState.value, row.value)))
+          .run();
+      }
+    });
   }
   return pending;
 }

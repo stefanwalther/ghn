@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import {
   notifications,
   repositories,
@@ -25,11 +25,31 @@ export async function readSyncState(db: Db, key: string): Promise<string | null>
   return rows[0]?.value ?? null;
 }
 
+export async function readSyncStates(db: Db, keys: string[]): Promise<Map<string, string>> {
+  if (keys.length === 0) return new Map();
+  const rows = await db.select().from(syncState).where(inArray(syncState.key, keys));
+  return new Map(rows.map((row) => [row.key, row.value]));
+}
+
 export async function writeSyncState(db: Db, key: string, value: string): Promise<void> {
   await db
     .insert(syncState)
     .values({ key, value })
     .onConflictDoUpdate({ target: syncState.key, set: { value } });
+}
+
+export async function writeSyncStates(
+  db: Db,
+  entries: ReadonlyArray<readonly [string, string]>
+): Promise<void> {
+  if (entries.length === 0) return;
+  const deduped = [...new Map(entries).entries()].map(([key, value]) => ({ key, value }));
+  writeTransaction(db, (tx) => {
+    tx.insert(syncState)
+      .values(deduped)
+      .onConflictDoUpdate({ target: syncState.key, set: { value: sql`excluded.value` } })
+      .run();
+  });
 }
 
 export interface SyncStatus {
@@ -40,8 +60,9 @@ export interface SyncStatus {
 
 /** Single source for last-sync bookkeeping shared by the API routes. */
 export async function readSyncStatus(db: Db, nowMs = Date.now()): Promise<SyncStatus> {
-  const lastSyncRaw = await readSyncState(db, "lastSyncAt");
-  const pollRaw = await readSyncState(db, "pollIntervalSecs");
+  const states = await readSyncStates(db, ["lastSyncAt", "pollIntervalSecs"]);
+  const lastSyncRaw = states.get("lastSyncAt") ?? null;
+  const pollRaw = states.get("pollIntervalSecs") ?? null;
   const lastSyncAt = lastSyncRaw ? Number.parseInt(lastSyncRaw, 10) : null;
   const pollIntervalSecs = Number.parseInt(pollRaw ?? "60", 10) || 60;
   const stale = isSyncStale(lastSyncAt, pollIntervalSecs, nowMs);
@@ -99,38 +120,38 @@ function planRepository(
 }
 
 export async function backfillDueDates(db: Db, now: number): Promise<{ backfilled: number }> {
-  const rows = await db.select().from(repositories);
-  let backfilled = 0;
-  for (const repo of rows) {
-    if (repo.rhythm !== "immediate" && repo.nextDueAt == null) {
-      await db
-        .update(repositories)
+  const rows = await db
+    .select({ id: repositories.id, rhythm: repositories.rhythm })
+    .from(repositories)
+    .where(and(ne(repositories.rhythm, "immediate"), isNull(repositories.nextDueAt)));
+  if (rows.length === 0) return { backfilled: 0 };
+  writeTransaction(db, (tx) => {
+    for (const repo of rows) {
+      tx.update(repositories)
         .set({ nextDueAt: computeNextDueAt(repo.rhythm, now) })
-        .where(eq(repositories.id, repo.id));
-      backfilled += 1;
+        .where(eq(repositories.id, repo.id))
+        .run();
     }
-  }
-  return { backfilled };
+  });
+  return { backfilled: rows.length };
 }
 
 export async function migrateSeedToLive(db: Db): Promise<{ deletedSeed: number }> {
-  const rows = await db.select({ id: notifications.id }).from(notifications);
-  const seedIds = rows.map((r) => r.id).filter((id) => id.startsWith("n_"));
-  if (seedIds.length > 0) {
-    await db.delete(notifications).where(inArray(notifications.id, seedIds));
-  }
-  return { deletedSeed: seedIds.length };
+  const deleted = await db
+    .delete(notifications)
+    .where(sql`${notifications.id} GLOB 'n_*'`)
+    .returning({ id: notifications.id });
+  return { deletedSeed: deleted.length };
 }
 
 export async function pruneEmptyRepositories(db: Db): Promise<{ pruned: number }> {
-  const repos = await db.select({ id: repositories.id }).from(repositories);
-  const used = await db.select({ repositoryId: notifications.repositoryId }).from(notifications);
-  const usedIds = new Set(used.map((r) => r.repositoryId));
-  const emptyIds = repos.map((r) => r.id).filter((id) => !usedIds.has(id));
-  if (emptyIds.length > 0) {
-    await db.delete(repositories).where(inArray(repositories.id, emptyIds));
-  }
-  return { pruned: emptyIds.length };
+  const deleted = await db
+    .delete(repositories)
+    .where(
+      sql`NOT EXISTS (SELECT 1 FROM ${notifications} WHERE ${notifications.repositoryId} = ${repositories.id})`
+    )
+    .returning({ id: repositories.id });
+  return { pruned: deleted.length };
 }
 
 export interface UpsertSummary {
@@ -406,23 +427,28 @@ export async function applyRemoteDone(
   opts?: { repositoryId?: string }
 ): Promise<{ markedDone: number }> {
   const where = opts?.repositoryId
-    ? and(eq(notifications.isDone, 0), eq(notifications.repositoryId, opts.repositoryId))
-    : sql`${notifications.isDone} = 0`;
+    ? and(
+        eq(notifications.isDone, 0),
+        eq(notifications.localUnread, 0),
+        eq(notifications.repositoryId, opts.repositoryId)
+      )
+    : and(eq(notifications.isDone, 0), eq(notifications.localUnread, 0));
   const rows = await db
-    .select({ id: notifications.id, localUnread: notifications.localUnread })
+    .select({ id: notifications.id })
     .from(notifications)
     .where(where);
   const missing = rows
-    .filter((r) => (r.localUnread ?? 0) === 0)
     .map((r) => r.id)
     .filter((id) => !id.startsWith("n_") && !seenIds.has(id) && !queuedThreadIds.has(id));
   if (missing.length > 0) {
-    for (const chunk of chunkIds(missing)) {
-      await db
-        .update(notifications)
-        .set({ isDone: 1 })
-        .where(inArray(notifications.id, chunk));
-    }
+    writeTransaction(db, (tx) => {
+      for (const chunk of chunkIds(missing)) {
+        tx.update(notifications)
+          .set({ isDone: 1 })
+          .where(inArray(notifications.id, chunk))
+          .run();
+      }
+    });
   }
   return { markedDone: missing.length };
 }
@@ -450,29 +476,37 @@ export async function healDrainedWritebacks(
   const readIds = succeededItems
     .filter((i) => i.action === "read")
     .map((i) => i.threadId);
-  for (const chunk of chunkIds(doneIds)) {
-    await db
-      .update(notifications)
-      .set({ isDone: 1, localUnread: 0 })
-      .where(inArray(notifications.id, chunk));
-  }
-  for (const chunk of chunkIds(readIds)) {
-    await db
-      .update(notifications)
-      .set({ isRead: 1, localUnread: 0 })
-      .where(inArray(notifications.id, chunk));
-  }
+  if (doneIds.length === 0 && readIds.length === 0) return;
+  writeTransaction(db, (tx) => {
+    for (const chunk of chunkIds(doneIds)) {
+      tx.update(notifications)
+        .set({ isDone: 1, localUnread: 0 })
+        .where(inArray(notifications.id, chunk))
+        .run();
+    }
+    for (const chunk of chunkIds(readIds)) {
+      tx.update(notifications)
+        .set({ isRead: 1, localUnread: 0 })
+        .where(inArray(notifications.id, chunk))
+        .run();
+    }
+  });
 }
 
 export async function reapplyPendingReads(db: Db): Promise<{ restored: number }> {
   const queued = await db
-    .select({ threadId: writebackQueue.threadId, action: writebackQueue.action })
-    .from(writebackQueue);
-  const readIds = queued.filter((r) => r.action === "read").map((r) => r.threadId);
+    .select({ threadId: writebackQueue.threadId })
+    .from(writebackQueue)
+    .where(eq(writebackQueue.action, "read"));
+  const readIds = queued.map((r) => r.threadId);
   if (readIds.length === 0) return { restored: 0 };
-  await db
-    .update(notifications)
-    .set({ isRead: 1 })
-    .where(and(inArray(notifications.id, readIds), eq(notifications.localUnread, 0)));
+  writeTransaction(db, (tx) => {
+    for (const chunk of chunkIds(readIds)) {
+      tx.update(notifications)
+        .set({ isRead: 1 })
+        .where(and(inArray(notifications.id, chunk), eq(notifications.localUnread, 0)))
+        .run();
+    }
+  });
   return { restored: readIds.length };
 }

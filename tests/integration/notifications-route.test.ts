@@ -8,6 +8,7 @@ import { writeSyncState } from "@/lib/sync";
 import { buildSeedNotifications } from "@/lib/seed-data";
 import {
   inboxFacetQuery,
+  inboxOpenPageQuery,
   inboxPageQuery,
   inboxQuietOrderQuery,
 } from "@/lib/notifications-query";
@@ -790,21 +791,59 @@ describe("the facet query plan", () => {
     expect(detail).not.toContain("TEMP B-TREE");
   });
 
-  // A recent age range can seek the created index instead, which SQLite
-  // picks when the range is narrow. Either way it never joins.
-  test("an age counts without the repositories", () => {
-    const detail = plan("type=pull_request&age=7d");
-    expect(detail).toMatch(/notifications USING (COVERING )?INDEX notifications_(facets|done_created)_idx/);
-    expect(detail).not.toContain("repositories");
+  // Age-filtered facets must stay on the covering facet index rather than
+  // falling back to non-covering done_created_idx + TEMP B-TREE FOR GROUP BY.
+  test("an age counts from the covering facet index without TEMP B-TREE or repositories", () => {
+    for (const query of ["age=7d", "type=pull_request&age=7d"]) {
+      const detail = plan(query);
+      expect(detail).toMatch(/notifications USING COVERING INDEX notifications_facets_idx/);
+      expect(detail).not.toContain("repositories");
+      expect(detail).not.toContain("TEMP B-TREE");
+    }
   });
 });
 
 describe("the quiet order query plan", () => {
-  test("it reads only the quiet repositories' rows from the facet index", () => {
+  function quietPlan(query: string): string {
     const built = inboxQuietOrderQuery(
       db,
-      { filters: parseInboxFilters(new URLSearchParams("")), now: NOW },
+      { filters: parseInboxFilters(new URLSearchParams(query)), now: NOW },
       ["acme--web", "acme--api"]
+    ).toSQL();
+    return (
+      sqlite
+        .prepare(`EXPLAIN QUERY PLAN ${built.sql}`)
+        .all(...(built.params as never[])) as Array<{ detail: string }>
+    )
+      .map((row) => row.detail)
+      .join("\n");
+  }
+
+  test("without a type filter it seeks one newest entry per quiet repository via the repo index", () => {
+    const detail = quietPlan("");
+    expect(detail).toContain("CORRELATED SCALAR SUBQUERY");
+    expect(detail).toMatch(
+      /notifications USING COVERING INDEX notifications_repo_done_created_idx \(repository_id=\? AND is_done=\?\)/
+    );
+    expect(detail).not.toContain("TEMP B-TREE");
+  });
+
+  test("with a type filter it falls back to the covering facet index", () => {
+    const detail = quietPlan("type=pull_request");
+    expect(detail).toMatch(
+      /notifications USING COVERING INDEX notifications_facets_idx \(is_done=\? AND repository_id=\?\)/
+    );
+    expect(detail).not.toContain("repositories");
+  });
+});
+
+describe("the open page fast path and zero-match skip", () => {
+  test("open-only page query omits the repositories join when quiet repositories are precomputed", () => {
+    const built = inboxOpenPageQuery(
+      db,
+      { filters: parseInboxFilters(new URLSearchParams("")), now: NOW },
+      { limit: 200, cursor: { createdAt: NOW, id: "n_100" } },
+      ["quiet--repo"]
     ).toSQL();
     const detail = (
       sqlite
@@ -813,7 +852,130 @@ describe("the quiet order query plan", () => {
     )
       .map((row) => row.detail)
       .join("\n");
-    expect(detail).toMatch(/notifications USING COVERING INDEX notifications_facets_idx \(is_done=\? AND repository_id=\?\)/);
+    expect(detail).toMatch(
+      /notifications USING (COVERING )?INDEX notifications_done_created_idx \(is_done=\? AND \(created_at,id\)<\(\?,\?\)\)/
+    );
     expect(detail).not.toContain("repositories");
+    expect(detail).not.toContain("TEMP B-TREE");
+  });
+
+  function captureSqlTimeline() {
+    const events: Array<{ kind: "exec" | "prepare"; sql: string }> = [];
+    const origExec = sqlite.exec.bind(sqlite);
+    const origPrepare = sqlite.prepare.bind(sqlite);
+    const execSpy = vi.spyOn(sqlite, "exec").mockImplementation((sqlText: string) => {
+      events.push({ kind: "exec", sql: sqlText });
+      return origExec(sqlText);
+    });
+    const prepareSpy = vi.spyOn(sqlite, "prepare").mockImplementation((sqlText: string) => {
+      events.push({ kind: "prepare", sql: sqlText });
+      return origPrepare(sqlText);
+    });
+    return {
+      events,
+      restore() {
+        execSpy.mockRestore();
+        prepareSpy.mockRestore();
+      },
+    };
+  }
+
+  test("all inbox reads on a nonempty view share one deferred read transaction", async () => {
+    const trace = captureSqlTimeline();
+    try {
+      const body = await load("");
+      expect(body.totalCount).toBeGreaterThan(0);
+      expect(body.mainFlow.length).toBeGreaterThan(0);
+      expect(body.collapsedSection.length).toBeGreaterThan(0);
+
+      const begins = trace.events
+        .map((e, idx) => (e.kind === "exec" && e.sql === "BEGIN DEFERRED" ? idx : -1))
+        .filter((idx) => idx >= 0);
+      const commits = trace.events
+        .map((e, idx) => (e.kind === "exec" && e.sql === "COMMIT" ? idx : -1))
+        .filter((idx) => idx >= 0);
+      expect(begins).toHaveLength(1);
+      expect(commits).toHaveLength(1);
+
+      const [beginIdx] = begins;
+      const [commitIdx] = commits;
+      expect(beginIdx!).toBeLessThan(commitIdx!);
+
+      const insideTx = trace.events
+        .slice(beginIdx! + 1, commitIdx!)
+        .filter((e) => e.kind === "prepare")
+        .map((e) => e.sql.toLowerCase());
+
+      // Repositories lookup, facet aggregation, quiet-digest order, and main-flow page
+      // read must all execute inside that single deferred transaction.
+      expect(
+        insideTx.some((s) => s.includes('from "repositories"') && !s.includes("printf("))
+      ).toBe(true);
+      expect(insideTx.some((s) => s.includes('from "notifications"') && s.includes("group by"))).toBe(
+        true
+      );
+      expect(insideTx.some((s) => s.includes("printf('%020d'"))).toBe(true);
+      expect(
+        insideTx.some(
+          (s) =>
+            s.includes('from "notifications"') &&
+            s.includes("source_url") &&
+            s.includes("order by") &&
+            s.includes("limit")
+        )
+      ).toBe(true);
+    } finally {
+      trace.restore();
+    }
+  });
+
+  test("zero-match views run inside one deferred read transaction and skip the main-flow page query", async () => {
+    // Seeded quiet repo has 0 main-flow items and >0 quiet items.
+    const trace = captureSqlTimeline();
+    try {
+      const body = await load("?repo=vendor--slow-dep");
+      expect(body.totalCount).toBe(0);
+      expect(body.mainFlow).toEqual([]);
+      expect(body.collapsedSection.length).toBeGreaterThan(0);
+
+      const begins = trace.events
+        .map((e, idx) => (e.kind === "exec" && e.sql === "BEGIN DEFERRED" ? idx : -1))
+        .filter((idx) => idx >= 0);
+      const commits = trace.events
+        .map((e, idx) => (e.kind === "exec" && e.sql === "COMMIT" ? idx : -1))
+        .filter((idx) => idx >= 0);
+      expect(begins).toHaveLength(1);
+      expect(commits).toHaveLength(1);
+
+      const [beginIdx] = begins;
+      const [commitIdx] = commits;
+      expect(beginIdx!).toBeLessThan(commitIdx!);
+
+      const insideTx = trace.events
+        .slice(beginIdx! + 1, commitIdx!)
+        .filter((e) => e.kind === "prepare")
+        .map((e) => e.sql.toLowerCase());
+      expect(
+        insideTx.some((s) => s.includes('from "repositories"') && !s.includes("printf("))
+      ).toBe(true);
+      expect(insideTx.some((s) => s.includes('from "notifications"') && s.includes("group by"))).toBe(
+        true
+      );
+      expect(insideTx.some((s) => s.includes("printf('%020d'"))).toBe(true);
+
+      const mainFlowPageQueries = trace.events.filter((e) => {
+        if (e.kind !== "prepare") return false;
+        const lower = e.sql.toLowerCase();
+        return (
+          lower.includes('from "notifications"') &&
+          lower.includes("source_url") &&
+          lower.includes("order by") &&
+          lower.includes("limit")
+        );
+      });
+      expect(mainFlowPageQueries).toHaveLength(0);
+    } finally {
+      trace.restore();
+    }
   });
 });

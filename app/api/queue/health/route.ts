@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
-import { queueHealth } from "@/lib/queue";
+import { queueHealthSummary } from "@/lib/queue";
 
 export const dynamic = "force-dynamic";
 
@@ -12,7 +12,7 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   const { db } = await import("@/db/client");
   const now = nowMs();
-  const health = await queueHealth(db, now);
+  const health = await queueHealthSummary(db, now);
   return NextResponse.json(
     { depth: health.depth, oldestAgeMs: health.oldestAgeMs, fetchedAt: now },
     { headers: { "Cache-Control": "no-store" } }

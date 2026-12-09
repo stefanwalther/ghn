@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { notifications, repositories } from "@/db/schema";
+import { checkpointWalNonBlocking } from "@/db/tx";
 import {
   checkRepoExists,
   clearConnectionCache,
@@ -14,7 +15,7 @@ import {
   resolveSubject,
   setSubscriptionIgnored,
 } from "@/lib/github";
-import { mapWithLimit } from "@/lib/batch";
+import { chunkIds, mapWithLimit } from "@/lib/batch";
 import {
   applyRemoteDone,
   backfillDueDates,
@@ -23,9 +24,11 @@ import {
   migrateSeedToLive,
   pruneEmptyRepositories,
   readSyncState,
+  readSyncStates,
   reapplyPendingReads,
   upsertThreads,
   writeSyncState,
+  writeSyncStates,
 } from "@/lib/sync";
 import { drainQueue, getQueuedThreadIds, queueHealthJson } from "@/lib/queue";
 import { retryPendingSubjects } from "@/lib/subject-retries";
@@ -47,24 +50,22 @@ async function refreshUnreachableFlags(
 ): Promise<void> {
   const { db } = await import("@/db/client");
   const rows = await db
-    .select({ id: notifications.id, repositoryId: notifications.repositoryId })
+    .selectDistinct({ repositoryId: notifications.repositoryId })
     .from(notifications)
-    .where(eq(notifications.isDone, 0));
-  const liveByRepo = new Map<string, boolean>();
-  for (const row of rows) {
-    if (row.id.startsWith("n_")) continue;
-    if (seenRepoIds.has(row.repositoryId)) continue;
-    liveByRepo.set(row.repositoryId, true);
-  }
-  const repoIds = [...liveByRepo.keys()];
+    .where(and(eq(notifications.isDone, 0), sql`${notifications.id} NOT GLOB 'n_*'`));
+  const repoIds = rows
+    .map((row) => row.repositoryId)
+    .filter((repositoryId) => !seenRepoIds.has(repositoryId));
   if (repoIds.length === 0) return;
-  const repoRows = await db
-    .select({ id: repositories.id, fullName: repositories.fullName })
-    .from(repositories)
-    .where(inArray(repositories.id, repoIds));
   const fullNames = new Map<string, string>();
-  for (const repo of repoRows) {
-    if (repo.fullName) fullNames.set(repo.id, repo.fullName);
+  for (const chunk of chunkIds(repoIds)) {
+    const repoRows = await db
+      .select({ id: repositories.id, fullName: repositories.fullName })
+      .from(repositories)
+      .where(inArray(repositories.id, chunk));
+    for (const repo of repoRows) {
+      if (repo.fullName) fullNames.set(repo.id, repo.fullName);
+    }
   }
   await mapWithLimit([...fullNames.entries()], 8, async ([repoId, fullName]) => {
     const exists = await checkRepoExists(token, fullName);
@@ -110,10 +111,17 @@ export async function POST(request: Request) {
     await healDrainedWritebacks(db, drained.succeededItems);
   }
 
-  const lastSyncRaw = await readSyncState(db, "lastSyncAt");
+  const syncStates = await readSyncStates(db, [
+    "lastSyncAt",
+    "lastModified",
+    "pollIntervalSecs",
+    "seedReposPruned",
+  ]);
+  const lastSyncRaw = syncStates.get("lastSyncAt") ?? null;
   const lastSyncAt = lastSyncRaw ? Number.parseInt(lastSyncRaw, 10) : null;
-  const lastModified = await readSyncState(db, "lastModified");
-  const pollIntervalSecs = Number.parseInt((await readSyncState(db, "pollIntervalSecs")) ?? "60", 10) || 60;
+  const lastModified = syncStates.get("lastModified") ?? null;
+  const pollIntervalSecs =
+    Number.parseInt(syncStates.get("pollIntervalSecs") ?? "60", 10) || 60;
   const isFirstSync = lastSyncAt === null;
 
   if (!isFirstSync && !forceFull && now - lastSyncAt < pollIntervalSecs * 1000) {
@@ -134,7 +142,7 @@ export async function POST(request: Request) {
     await migrateSeedToLive(db);
   }
   await backfillDueDates(db, now);
-  if ((await readSyncState(db, "seedReposPruned")) !== "1") {
+  if (syncStates.get("seedReposPruned") !== "1") {
     await pruneEmptyRepositories(db);
     await writeSyncState(db, "seedReposPruned", "1");
   }
@@ -177,13 +185,14 @@ export async function POST(request: Request) {
   }
 
   const { threads, notModified, lastModified: nextModified, pollIntervalSecs: nextPoll } = listed.data;
-  await writeSyncState(db, "pollIntervalSecs", String(nextPoll));
+  const nextStates: Array<[string, string]> = [["pollIntervalSecs", String(nextPoll)]];
   if (nextModified) {
-    await writeSyncState(db, "lastModified", nextModified);
+    nextStates.push(["lastModified", nextModified]);
   }
   if (probe.viewerLogin) {
-    await writeSyncState(db, "viewerLogin", probe.viewerLogin);
+    nextStates.push(["viewerLogin", probe.viewerLogin]);
   }
+  await writeSyncStates(db, nextStates);
 
   if (notModified) {
     const retried = await retryPendingSubjects(db, now, (thread) => resolveSubject(token, thread));
@@ -206,6 +215,7 @@ export async function POST(request: Request) {
     }
     await reapplyPendingReads(db);
     await writeSyncState(db, "lastSyncAt", String(now));
+    checkpointWalNonBlocking(db);
     return NextResponse.json({
       now,
       lastSyncAt: now,
@@ -253,6 +263,7 @@ export async function POST(request: Request) {
   // (localUnread=1) are left alone.
   await reapplyPendingReads(db);
   await writeSyncState(db, "lastSyncAt", String(now));
+  checkpointWalNonBlocking(db);
 
   return NextResponse.json({
     now,

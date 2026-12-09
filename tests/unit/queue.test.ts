@@ -6,6 +6,7 @@ import { notifications, repositories, writebackQueue } from "@/db/schema";
 import { writeTransaction } from "@/db/tx";
 import { CHUNK_SIZE as QUEUE_CHUNK_SIZE, chunkIds } from "@/lib/batch";
 import {
+  DRAIN_COMMIT_BATCH,
   QUEUE_LIST_LIMIT,
   clearQueuedWritebacksSync,
   drainQueue,
@@ -60,6 +61,18 @@ describe("enqueueWritebacks", () => {
     expect(rows.every((r) => r.action === "done")).toBe(true);
     expect(rows.every((r) => r.attempts === 0)).toBe(true);
     expect(rows.every((r) => r.createdAt === NOW)).toBe(true);
+  });
+
+  test("commits all chunks in one write transaction", async () => {
+    const ids = Array.from({ length: QUEUE_CHUNK_SIZE + 30 }, (_, i) => `tx_${i}`);
+    const txSpy = vi.spyOn(db, "transaction");
+    try {
+      await enqueueWritebacks(db, ids, "done", null, NOW);
+      expect(txSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      txSpy.mockRestore();
+    }
+    expect(await queueFor(ids)).toHaveLength(ids.length);
   });
 
   test("replaces superseded retries instead of duplicating them", async () => {
@@ -143,6 +156,12 @@ describe("drainWritebacks", () => {
       if (req.method === "DELETE" && url.pathname.startsWith("/notifications/threads/")) {
         const id = url.pathname.split("/").pop() ?? "";
         if (id === "w_003") return new Response("boom", { status: 500 });
+        if (id === "w_404") return new Response("gone", { status: 404 });
+        if (id === "w_410") return new Response("gone", { status: 410 });
+        if (id.startsWith("rl_")) {
+          requested.push(id);
+          return new Response("too many requests", { status: 429 });
+        }
         requested.push(id);
         if (gate) await gate;
         deletedThreads.push(id);
@@ -215,6 +234,51 @@ describe("drainWritebacks", () => {
     const rows = await queueFor(["w_003"]);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.attempts).toBe(1);
+  });
+
+  test("drops terminal 404 and 410 threads cleanly inside batched commits", async () => {
+    await enqueueWritebacks(db, ["w_404", "w_410", "w_ok"], "done", null, NOW);
+    const result = await drainWritebacks(db, "test-token", ["w_404", "w_410", "w_ok"], "done", 2);
+
+    expect(result).toEqual({ succeeded: 1, failed: 0, skipped: 0 });
+    expect(await db.select().from(writebackQueue)).toHaveLength(0);
+  });
+
+  test("stops claiming queued items immediately on rate_limited", async () => {
+    const ids = Array.from({ length: 40 }, (_, i) => `rl_${String(i).padStart(3, "0")}`);
+    await enqueueWritebacks(db, ids, "done", null, NOW);
+
+    const result = await drainWritebacks(db, "test-token", ids, "done", 2);
+
+    // At most concurrency (2) in-flight calls run before the shared cutoff stops claims.
+    expect(requested.length).toBeLessThanOrEqual(2);
+    expect(result.failed).toBe(requested.length);
+    expect(result.succeeded).toBe(0);
+
+    const rows = await queueFor(ids);
+    expect(rows).toHaveLength(ids.length);
+    const touched = rows.filter((r) => r.attempts > 0);
+    const untouched = rows.filter((r) => r.attempts === 0 && r.lastError === null);
+    expect(touched).toHaveLength(requested.length);
+    expect(untouched).toHaveLength(ids.length - requested.length);
+  });
+
+  test("commits outcomes in bounded batches of DRAIN_COMMIT_BATCH", async () => {
+    expect(DRAIN_COMMIT_BATCH).toBe(200);
+    const ids = Array.from({ length: 450 }, (_, i) => `batch_${String(i).padStart(3, "0")}`);
+    await enqueueWritebacks(db, ids, "done", null, NOW);
+
+    const txSpy = vi.spyOn(db, "transaction");
+    try {
+      const result = await drainWritebacks(db, "test-token", ids, "done", 4);
+      expect(result).toEqual({ succeeded: 450, failed: 0, skipped: 0 });
+      // 450 items flushed in batches of 200 take at most 3 write transactions.
+      expect(txSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(txSpy.mock.calls.length).toBeLessThanOrEqual(Math.ceil(450 / DRAIN_COMMIT_BATCH));
+    } finally {
+      txSpy.mockRestore();
+    }
+    expect(await db.select().from(writebackQueue)).toHaveLength(0);
   });
 
   test("notifies on row completion or failure but not when every id was skipped", async () => {
@@ -337,5 +401,57 @@ describe("readQueueSnapshot, clearQueuedWritebacksSync, and mutation notificatio
     const emptyDrain = await drainQueue(db, async () => ({ ok: true as const }), 2);
     expect(emptyDrain.processed).toBe(0);
     expect(listener).not.toHaveBeenCalled();
+  });
+
+  test("waits for in-flight workers and flushes their outcomes when a mid-batch flush throws", async () => {
+    const total = DRAIN_COMMIT_BATCH + 10;
+    const ids = Array.from({ length: total }, (_, i) => `wb_err_${String(i).padStart(4, "0")}`);
+    await enqueueWritebacks(db, ids, "done", null, NOW);
+
+    let inFlightFinished = false;
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let requestCount = 0;
+
+    const server = await serve(async (req) => {
+      if (req.method === "DELETE") {
+        requestCount += 1;
+        // Hold the sibling worker's request in flight until after the 200-item
+        // flush throws on the other worker.
+        if (requestCount === DRAIN_COMMIT_BATCH) {
+          await slowGate;
+          inFlightFinished = true;
+        }
+        return new Response(null, { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const prevBase = process.env.GHN_API_BASE;
+    process.env.GHN_API_BASE = server.url;
+    const txSpy = vi.spyOn(db, "transaction").mockImplementationOnce(() => {
+      // Release the sibling worker only after the mid-batch flush has failed.
+      setTimeout(() => releaseSlow(), 10);
+      throw new Error("transient sqlite busy");
+    });
+
+    try {
+      await expect(drainWritebacks(db, "tok", ids, "done", 2)).rejects.toThrow(
+        "transient sqlite busy"
+      );
+      expect(inFlightFinished).toBe(true);
+      expect(requestCount).toBe(DRAIN_COMMIT_BATCH + 1);
+
+      const remaining = await queueFor(ids);
+      expect(remaining).toHaveLength(total - (DRAIN_COMMIT_BATCH + 1));
+      expect(remaining.every((r) => r.attempts === 0)).toBe(true);
+    } finally {
+      txSpy.mockRestore();
+      if (prevBase === undefined) delete process.env.GHN_API_BASE;
+      else process.env.GHN_API_BASE = prevBase;
+      await server.stop(true);
+    }
   });
 });
