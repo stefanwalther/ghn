@@ -451,10 +451,10 @@ test.describe("palette search scopes", () => {
     expect(geometry.handle.left).toBeGreaterThanOrEqual(geometry.aside.right - 0.5);
     expect(geometry.handle.right).toBeLessThanOrEqual(geometry.mainLeft + 0.5);
     expect(geometry.pageOverflowX).toBe(false);
-    // Scoped subtle scrollbar stays thin (<= 8px vs ~15px OS default) and never clips input.
+    // Scoped subtle scrollbar stays slimmer than the ~15px OS default while remaining grabbable.
     expect(geometry.scroller.hasSubtleClass).toBe(true);
     expect(geometry.scrollbarRuleCount).toBeGreaterThanOrEqual(4);
-    expect(geometry.scroller.scrollbarWidthPx).toBeLessThanOrEqual(8);
+    expect(geometry.scroller.scrollbarWidthPx).toBeLessThanOrEqual(12);
     expect(geometry.scroller.scrollWidth).toBeLessThanOrEqual(geometry.scroller.clientWidth);
     expect(geometry.inputRight).not.toBeNull();
     expect(geometry.scroller.right - geometry.inputRight!).toBeGreaterThanOrEqual(2);

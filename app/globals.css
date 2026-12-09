@@ -830,8 +830,8 @@ body {
    selector(::-webkit-scrollbar)` keeps Chromium 121+ on the rounded WebKit
    pill thumb instead of disabling the pseudo-elements. */
 .subtle-scrollbar::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 12px;
+  height: 12px;
 }
 
 .subtle-scrollbar::-webkit-scrollbar-track,
@@ -840,11 +840,11 @@ body {
 }
 
 .subtle-scrollbar::-webkit-scrollbar-thumb {
-  background-color: color-mix(in oklch, var(--muted-foreground) 14%, transparent);
-  border: 2px solid transparent;
+  background-color: color-mix(in oklch, var(--muted-foreground) 16%, transparent);
+  border: 3px solid transparent;
   background-clip: content-box;
   border-radius: 9999px;
-  min-height: 28px;
+  min-height: 32px;
 }
 
 .subtle-scrollbar:hover::-webkit-scrollbar-thumb,
@@ -854,10 +854,12 @@ body {
 
 .subtle-scrollbar::-webkit-scrollbar-thumb:hover {
   background-color: color-mix(in oklch, var(--muted-foreground) 52%, transparent);
+  border: 2px solid transparent;
 }
 
 .subtle-scrollbar::-webkit-scrollbar-thumb:active {
   background-color: color-mix(in oklch, var(--muted-foreground) 68%, transparent);
+  border: 2px solid transparent;
 }
 
 @supports not selector(::-webkit-scrollbar) {
