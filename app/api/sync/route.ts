@@ -194,6 +194,15 @@ export async function POST(request: Request) {
     } else if (shouldRefreshSubjectsOnNotModified) {
       await refreshActiveSubjects(db, token, { skipIds, now });
       await writeSyncState(db, "lastSubjectRefreshAt", String(now));
+    } else {
+      // GraphQL subject refreshes stay throttled on quiet automatic 304 syncs,
+      // while due pending REST thread checks from earlier state changes still drain.
+      await applyActiveSubjectUpdates(
+        db,
+        token,
+        { checked: 0, states: new Map(), rowsById: new Map() },
+        { skipIds, now }
+      );
     }
     await reapplyPendingReads(db);
     await writeSyncState(db, "lastSyncAt", String(now));

@@ -1138,4 +1138,33 @@ describe("US2 subject freshness in one server process (SC-006)", () => {
     const auto2Paths = standIn.requests.slice(beforeAuto2).map((r) => r.path);
     expect(auto2Paths).toContain("/graphql");
   });
+
+  test("throttled automatic 304 syncs still drain due pending thread checks without GraphQL", async () => {
+    await sync();
+    expect(await row("t_001")).toMatchObject({ isRead: 0 });
+    expect(await syncStateValue("lastSubjectRefreshAt")).toBe(String(NOW));
+
+    // Queue a retryable REST thread check due after 1 minute, and mark the remote thread read.
+    await db.insert(syncState).values({
+      key: "threadCheck:t_001",
+      value: JSON.stringify({ id: "t_001", attempts: 1, nextAttemptAt: NOW + 60_000 }),
+    });
+    standIn.setThreads(
+      buildThreads(standIn.url).map((t) => (t.id === "t_001" ? { ...t, unread: false } : t))
+    );
+    standIn.setScenario("/notifications", { status: 304 });
+
+    const tAuto = NOW + 5 * 60_000;
+    process.env.GHN_NOW = String(tAuto);
+    const beforeAuto = standIn.requests.length;
+    await sync({ auto: true });
+
+    const autoPaths = standIn.requests.slice(beforeAuto).map((r) => r.path);
+    expect(autoPaths).not.toContain("/graphql");
+    expect(autoPaths).toContain("/notifications/threads/t_001");
+    expect(await row("t_001")).toMatchObject({ isRead: 1 });
+    expect(await syncStateValue("threadCheck:t_001")).toBeNull();
+    // Draining pending REST checks does not bump the GraphQL throttle timestamp.
+    expect(await syncStateValue("lastSubjectRefreshAt")).toBe(String(NOW));
+  });
 });
