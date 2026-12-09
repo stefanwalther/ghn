@@ -302,4 +302,40 @@ describe("GET /api/queue/stream", () => {
       spy.mockRestore();
     }
   });
+
+  test("bounds buffered frames for stalled readers and flushes only the latest snapshot on resume", async () => {
+    vi.useFakeTimers();
+    const { controller, reader } = await openStream();
+
+    try {
+      const initial = await reader.nextSnapshot();
+      expect(initial.id).toBe("1");
+
+      // Reader stalls here; fire 4 separate notifications past the coalescing window.
+      await enqueueWriteback(db, "stall_1", "done", null, NOW - 4_000);
+      await vi.advanceTimersByTimeAsync(250);
+      await enqueueWriteback(db, "stall_2", "done", null, NOW - 3_000);
+      await vi.advanceTimersByTimeAsync(250);
+      await enqueueWriteback(db, "stall_3", "done", null, NOW - 2_000);
+      await vi.advanceTimersByTimeAsync(250);
+      await enqueueWriteback(db, "stall_4", "done", null, NOW - 1_000);
+      await vi.advanceTimersByTimeAsync(QUEUE_STREAM_HEARTBEAT_MS);
+
+      // Only the single buffered frame (id: 2) was queued during the stall,
+      // and resuming triggers one fresh snapshot (id: 3) containing all 4 rows
+      // without replaying intermediate snapshots or stale keepalives.
+      const buffered = await reader.nextSnapshot();
+      expect(buffered.id).toBe("2");
+      const resumed = await reader.nextSnapshot();
+      expect(resumed.id).toBe("3");
+      expect((resumed.payload.items as Array<{ threadId: string }>).map((i) => i.threadId)).toEqual([
+        "stall_1",
+        "stall_2",
+        "stall_3",
+        "stall_4",
+      ]);
+    } finally {
+      controller.abort();
+    }
+  });
 });
