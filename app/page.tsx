@@ -262,7 +262,7 @@ function InboxView() {
   const sync = useSyncFlow(filters);
   const {
     lastSyncAt,
-    serverNow,
+    serverNow: syncServerNow,
     fetchedAt,
     syncError,
     conn,
@@ -1571,7 +1571,7 @@ function InboxView() {
         <div className="flex items-center gap-2">
           <SyncStatusControls
             lastSyncAt={lastSyncAt}
-            serverNow={serverNow}
+            serverNow={syncServerNow}
             fetchedAt={fetchedAt}
             connected={conn?.connected ?? null}
             pollSecs={pollSecs}
