@@ -623,4 +623,50 @@ describe("bounded WAL footprint under bulk drain", () => {
     expect(checkpointWalNonBlocking(fakeDb as never)).toBe(true);
     expect(calls).toHaveLength(2);
   });
+
+  test("non-blocking WAL checkpoint treats busy=1 with negative counters as blocked and busy=0 with negative counters as inactive", async () => {
+    // Checkpoint-lock contention: { busy: 1, log: -1, checkpointed: -1 } must retry.
+    let busyCalls = 0;
+    const contendedDb = {
+      get: () => {
+        busyCalls += 1;
+        return busyCalls === 1
+          ? { busy: 1, log: -1, checkpointed: -1 }
+          : { busy: 0, log: 0, checkpointed: 0 };
+      },
+      run: () => undefined,
+    };
+    expect(
+      checkpointWalNonBlocking(contendedDb as never, { retryDelayMs: 5, maxRetryDelayMs: 10 })
+    ).toBe(false);
+    await vi.waitFor(() => expect(busyCalls).toBe(2), { timeout: 1_000, interval: 5 });
+
+    // Non-WAL database: { busy: 0, log: -1, checkpointed: -1 } is inactive and schedules no retry.
+    let inactiveCalls = 0;
+    const nonWalDb = {
+      get: () => {
+        inactiveCalls += 1;
+        return { busy: 0, log: -1, checkpointed: -1 };
+      },
+      run: () => undefined,
+    };
+    expect(
+      checkpointWalNonBlocking(nonWalDb as never, { retryDelayMs: 5, maxRetryDelayMs: 10 })
+    ).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(inactiveCalls).toBe(1);
+
+    // opts.retry = false suppresses scheduling a retry even when blocked.
+    let noRetryCalls = 0;
+    const noRetryDb = {
+      get: () => {
+        noRetryCalls += 1;
+        return { busy: 1, log: -1, checkpointed: -1 };
+      },
+      run: () => undefined,
+    };
+    expect(checkpointWalNonBlocking(noRetryDb as never, { retry: false })).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(noRetryCalls).toBe(1);
+  });
 });

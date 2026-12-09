@@ -118,13 +118,22 @@ export interface WalCheckpointOptions {
 
 function tryCheckpointWalOnce(db: Db): "truncated" | "blocked" | "inactive" {
   const passive = parseWalCheckpointRow(db.get(sql`PRAGMA wal_checkpoint(PASSIVE)`));
-  if (!passive || passive.log < 0) {
+  if (!passive) {
+    return "inactive";
+  }
+  // Check `busy` before negative counters: checkpoint-lock contention can
+  // return `{ busy: 1, log: -1, checkpointed: -1 }`, which must keep retrying
+  // rather than being mistaken for non-WAL mode (`{ busy: 0, log: -1, checkpointed: -1 }`).
+  if (passive.busy !== 0) {
+    return "blocked";
+  }
+  if (passive.log < 0 || passive.checkpointed < 0) {
     return "inactive";
   }
   if (passive.log === 0) {
     return "truncated";
   }
-  if (passive.busy !== 0 || passive.checkpointed < passive.log) {
+  if (passive.checkpointed < passive.log) {
     return "blocked";
   }
   db.run(sql`PRAGMA busy_timeout = 0`);
