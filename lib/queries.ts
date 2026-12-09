@@ -979,7 +979,7 @@ export function useLiveQueue(options?: { enabled?: boolean }) {
       needsFallbackRefetchRef.current = true;
       void client.cancelQueries(
         { queryKey: queryKeys.queue(), exact: true },
-        { revert: false, silent: true }
+        { revert: true, silent: true }
       );
       client.setQueryData<QueueResponse>(queryKeys.queue(), parsed);
       setMode("live");

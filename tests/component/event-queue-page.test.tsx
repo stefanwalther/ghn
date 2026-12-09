@@ -307,6 +307,7 @@ describe("event queue page", () => {
     });
 
     expect(await screen.findByText("thread-fresh-sse")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh event queue" })).toBeEnabled();
 
     // Even if the slow initial GET resolves afterwards with older stale rows,
     // the SSE snapshot must not be overwritten.
@@ -332,6 +333,7 @@ describe("event queue page", () => {
 
     expect(screen.getByText("thread-fresh-sse")).toBeInTheDocument();
     expect(screen.queryByText("thread-stale-http")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh event queue" })).toBeEnabled();
   });
 
   test("does not cancel an independent in-flight queue health query when an SSE snapshot arrives", async () => {
