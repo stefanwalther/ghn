@@ -956,16 +956,40 @@ describe("SQL-scoped bulk candidate resolution and chunked validation", () => {
     const missingRes = await bulk({ ids: [...ids, "does_not_exist"], action: "unread" });
     expect(missingRes.status).toBe(422);
 
-    const prepareSpy = vi.spyOn(sqlite, "prepare");
+    const events: Array<{ kind: "exec" | "prepare"; sql: string }> = [];
+    const origExec = sqlite.exec.bind(sqlite);
+    const origPrepare = sqlite.prepare.bind(sqlite);
+    const execSpy = vi.spyOn(sqlite, "exec").mockImplementation((sqlText: string) => {
+      events.push({ kind: "exec", sql: sqlText });
+      return origExec(sqlText);
+    });
+    const prepareSpy = vi.spyOn(sqlite, "prepare").mockImplementation((sqlText: string) => {
+      events.push({ kind: "prepare", sql: sqlText });
+      return origPrepare(sqlText);
+    });
     try {
       const okRes = await bulk({ ids, action: "unread" });
       expect(okRes.status).toBe(200);
       expect(okRes.body.updated).toBe(260);
-      const selectChunks = prepareSpy.mock.calls.filter(([sqlText]) =>
-        String(sqlText).startsWith('select "id", "repository_id", "subject" from "notifications"')
+      const begins = events
+        .map((e, idx) => (e.kind === "exec" && e.sql === "BEGIN IMMEDIATE" ? idx : -1))
+        .filter((idx) => idx >= 0);
+      const commits = events
+        .map((e, idx) => (e.kind === "exec" && e.sql === "COMMIT" ? idx : -1))
+        .filter((idx) => idx >= 0);
+      expect(begins).toHaveLength(1);
+      expect(commits).toHaveLength(1);
+      const insideTx = events
+        .slice(begins[0]! + 1, commits[0]!)
+        .filter((e) => e.kind === "prepare")
+        .map((e) => e.sql);
+      const selectChunks = insideTx.filter((sqlText) =>
+        sqlText.startsWith('select "id", "repository_id", "subject" from "notifications"')
       );
       expect(selectChunks).toHaveLength(2);
+      expect(insideTx.some((sqlText) => sqlText.startsWith('update "notifications"'))).toBe(true);
     } finally {
+      execSpy.mockRestore();
       prepareSpy.mockRestore();
     }
   });
