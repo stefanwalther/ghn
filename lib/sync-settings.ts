@@ -211,7 +211,7 @@ export function nextAutoSyncDelayMs(input: AutoSyncDecisionInput): number | null
       : 0;
   const completedDelayMs =
     input.lastCompletedAt != null
-      ? Math.max(0, requiredAgeMs - Math.max(0, input.nowMs - input.lastCompletedAt))
+      ? Math.max(0, requiredAgeMs - (input.nowMs - input.lastCompletedAt))
       : 0;
   return Math.max(ageDelayMs, backoffDelayMs, completedDelayMs);
 }

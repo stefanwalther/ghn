@@ -244,6 +244,14 @@ describe("nextAutoSyncDelayMs", () => {
         lastCompletedAt: NOW - 1_000,
       })
     ).toBe(5 * 60_000 - 1_000);
+    // If the local clock moves backward after completion, delay matches shouldTriggerAutoSync.
+    expect(
+      nextAutoSyncDelayMs({
+        ...base,
+        lastSyncAt: NOW - 10 * 60_000,
+        lastCompletedAt: NOW + 60_000,
+      })
+    ).toBe(6 * 60_000);
     // Overdue but inside a failure backoff waits until backoff ends.
     expect(
       nextAutoSyncDelayMs({
