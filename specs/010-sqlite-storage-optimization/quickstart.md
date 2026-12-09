@@ -19,6 +19,7 @@ Run all five mandatory local gates plus the merge-base coverage ratchet:
 
 ```bash
 make check
+make test-coverage
 make coverage-check
 ```
 
