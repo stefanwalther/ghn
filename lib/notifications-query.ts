@@ -15,6 +15,7 @@ import {
 import type { Db } from "@/db/client";
 import { notifications, repositories, type Repository } from "@/db/schema";
 import { readTransaction, type Tx } from "@/db/tx";
+import { chunkIds } from "@/lib/batch";
 import { formatDueDate, isDue } from "@/lib/digest";
 import { ageBounds, TYPE_FILTERS, type AgeFilter } from "@/lib/filters";
 import { formatSnoozeUntil, isSnoozed, isWoke, wokeAtOf } from "@/lib/snooze";
@@ -110,9 +111,41 @@ export function typePredicate(filter: string): SQL {
   return eq(n.reason, filter);
 }
 
-/** Any of the type filters. None means every type. */
+const SPECIAL_TYPE_FILTERS = new Set(["all", "pull_request", "merged", "closed"]);
+
+/**
+ * Any of the type filters. None means every type.
+ *
+ * Ordinary reason strings are deduplicated and grouped into chunked `IN`
+ * predicates so large type lists stay well inside SQLite's expression-depth
+ * and bind-parameter limits, while special composite filters stay separate.
+ */
 export function typeCondition(types: string[]): SQL | undefined {
-  return types.length === 0 ? undefined : or(...types.map(typePredicate));
+  if (types.length === 0) return undefined;
+  if (types.includes("all")) return sql`1`;
+
+  const predicates: SQL[] = [];
+  const seenSpecial = new Set<string>();
+  const reasons: string[] = [];
+  const seenReasons = new Set<string>();
+
+  for (const filter of types) {
+    if (SPECIAL_TYPE_FILTERS.has(filter)) {
+      if (!seenSpecial.has(filter)) {
+        seenSpecial.add(filter);
+        predicates.push(typePredicate(filter));
+      }
+    } else if (!seenReasons.has(filter)) {
+      seenReasons.add(filter);
+      reasons.push(filter);
+    }
+  }
+
+  for (const chunk of chunkIds(reasons)) {
+    predicates.push(chunk.length === 1 ? eq(n.reason, chunk[0]!) : inArray(n.reason, chunk));
+  }
+
+  return predicates.length === 1 ? predicates[0] : or(...predicates);
 }
 
 /** Any of the age buckets. None means all time. */

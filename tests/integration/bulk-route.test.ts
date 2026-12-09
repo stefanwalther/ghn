@@ -969,6 +969,47 @@ describe("SQL-scoped bulk candidate resolution and chunked validation", () => {
       prepareSpy.mockRestore();
     }
   });
+
+  test("scoped bulk action handles 1,050 distinct reason filters without exceeding SQLite expression depth", async () => {
+    await db.insert(notifications).values([
+      {
+        id: "deep_reason_row",
+        repositoryId: "acme--web",
+        subject: "Deep reason",
+        reason: "custom_reason_1048",
+        createdAt: NOW - 1_000,
+        isRead: 0,
+        isDone: 0,
+        localUnread: 0,
+        sourceUrl: "https://github.com/acme/web/issues/1048",
+      },
+      {
+        id: "deep_merged_row",
+        repositoryId: "acme--web",
+        subject: "Merged PR",
+        reason: "subscribed",
+        subjectType: "PullRequest",
+        prMerged: 1,
+        createdAt: NOW - 2_000,
+        isRead: 0,
+        isDone: 0,
+        localUnread: 0,
+        sourceUrl: "https://github.com/acme/web/pull/1049",
+      },
+    ]);
+    const manyTypes = [
+      ...Array.from({ length: 1_049 }, (_, i) => `custom_reason_${i}`),
+      "merged",
+    ];
+    const { status, body } = await bulk({
+      repositoryId: "acme--web",
+      action: "read",
+      states: ["unread"],
+      types: manyTypes,
+    });
+    expect(status).toBe(200);
+    expect(body.updated).toBe(2);
+  });
 });
 
 describe("queue change notifications", () => {
