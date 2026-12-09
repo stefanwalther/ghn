@@ -312,7 +312,9 @@ export async function benchSkewed(
       reason: reasons[i % reasons.length]!,
       createdAt: PERF_NOW - ageOffset,
       githubUpdatedAt: PERF_NOW - ageOffset,
-      isRead: i % 3 === 0 ? 0 : 1,
+      // Keep 2/3 of done rows unread (60% of total rows) to match the >= 50%
+      // completed-but-unread skew specified in SC-003.
+      isRead: i % 3 === 0 ? 1 : 0,
       isDone,
       localUnread: 0,
       prMerged: isPr && isDone ? 1 : 0,

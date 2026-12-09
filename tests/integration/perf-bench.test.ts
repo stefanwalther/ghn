@@ -1,4 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
+import { and, eq } from "drizzle-orm";
+import { notifications } from "@/db/schema";
 import { db } from "../support/db-client.node";
 import {
   benchSize,
@@ -54,6 +56,16 @@ describe("one benchmark size", () => {
   test("skewed benchmark measures bulk read, queue health, quiet order, age facets, and rate-limit stop", async () => {
     const skewed = await benchSkewed(db, { totalRows: 400, drainCount: 40 });
     expect(skewed.totalRows).toBe(400);
+    const doneRows = await db
+      .select({ id: notifications.id })
+      .from(notifications)
+      .where(eq(notifications.isDone, 1));
+    const doneUnreadRows = await db
+      .select({ id: notifications.id })
+      .from(notifications)
+      .where(and(eq(notifications.isDone, 1), eq(notifications.isRead, 0)));
+    expect(doneRows.length / skewed.totalRows).toBeGreaterThanOrEqual(0.85);
+    expect(doneUnreadRows.length / skewed.totalRows).toBeGreaterThanOrEqual(0.5);
     expect(skewed.scopedBulkReadMs).toBeGreaterThanOrEqual(0);
     expect(skewed.queueHealthSummaryMs).toBeGreaterThanOrEqual(0);
     expect(skewed.failedDepthMs).toBeGreaterThanOrEqual(0);
