@@ -335,7 +335,6 @@ export async function drainWritebacks(
 
     function flush(): void {
       if (pendingOutcomes.length === 0) return;
-      const batch = pendingOutcomes.splice(0, pendingOutcomes.length);
       writeTransaction(db, (tx) => {
         const remove = tx
           .delete(writebackQueue)
@@ -349,7 +348,7 @@ export async function drainWritebacks(
           })
           .where(eq(writebackQueue.id, sql.placeholder("id")))
           .prepare();
-        for (const outcome of batch) {
+        for (const outcome of pendingOutcomes) {
           if (outcome.kind === "delete") {
             for (const rowId of outcome.rowIds) {
               remove.run({ id: rowId });
@@ -361,67 +360,81 @@ export async function drainWritebacks(
           }
         }
       });
+      pendingOutcomes.length = 0;
       flushedAny = true;
       notifyQueueChanged();
     }
 
     let next = 0;
     let rateLimited = false;
+    let stopClaiming = false;
     async function worker(): Promise<void> {
-      while (!rateLimited && next < ids.length) {
-        const id = ids[next++]!;
-        const pending = await db
-          .select({ id: writebackQueue.id })
-          .from(writebackQueue)
-          .where(
-            and(
-              eq(writebackQueue.threadId, id),
-              eq(writebackQueue.action, action),
-              lt(writebackQueue.attempts, MAX_WRITEBACK_ATTEMPTS)
-            )
-          );
-        if (pending.length === 0) {
-          skipped += 1;
-          continue;
-        }
-        const rowIds = pending.map((r) => r.id);
-        const remote: GhResult<void> =
-          action === "done"
-            ? await markThreadDone(token, id)
-            : action === "read"
-              ? await markThreadRead(token, id)
-              : await setSubscriptionIgnored(token, id, true);
-        if (remote.ok) {
-          // Delete only the rows this drain selected: a second request may
-          // have replaced the row while the remote call was in flight, and
-          // that replacement still needs its own retry.
-          pendingOutcomes.push({ kind: "delete", rowIds });
-          succeeded += 1;
-        } else if (isTerminalStatus(remote.status)) {
-          // The thread is gone and will never drain: drop the row so it
-          // stops inflating every later sync.
-          pendingOutcomes.push({ kind: "delete", rowIds });
-        } else {
-          const reason = remote.reason ?? "unknown";
-          pendingOutcomes.push({ kind: "retry", rowIds, reason });
-          failed += 1;
-          if (reason === "rate_limited") {
-            rateLimited = true;
+      try {
+        while (!rateLimited && !stopClaiming && next < ids.length) {
+          const id = ids[next++]!;
+          const pending = await db
+            .select({ id: writebackQueue.id })
+            .from(writebackQueue)
+            .where(
+              and(
+                eq(writebackQueue.threadId, id),
+                eq(writebackQueue.action, action),
+                lt(writebackQueue.attempts, MAX_WRITEBACK_ATTEMPTS)
+              )
+            );
+          if (pending.length === 0) {
+            skipped += 1;
+            continue;
+          }
+          const rowIds = pending.map((r) => r.id);
+          const remote: GhResult<void> =
+            action === "done"
+              ? await markThreadDone(token, id)
+              : action === "read"
+                ? await markThreadRead(token, id)
+                : await setSubscriptionIgnored(token, id, true);
+          if (remote.ok) {
+            // Delete only the rows this drain selected: a second request may
+            // have replaced the row while the remote call was in flight, and
+            // that replacement still needs its own retry.
+            pendingOutcomes.push({ kind: "delete", rowIds });
+            succeeded += 1;
+          } else if (isTerminalStatus(remote.status)) {
+            // The thread is gone and will never drain: drop the row so it
+            // stops inflating every later sync.
+            pendingOutcomes.push({ kind: "delete", rowIds });
+          } else {
+            const reason = remote.reason ?? "unknown";
+            pendingOutcomes.push({ kind: "retry", rowIds, reason });
+            failed += 1;
+            if (reason === "rate_limited") {
+              rateLimited = true;
+            }
+          }
+          if (!stopClaiming && pendingOutcomes.length >= DRAIN_COMMIT_BATCH) {
+            flush();
           }
         }
-        if (pendingOutcomes.length >= DRAIN_COMMIT_BATCH) {
-          flush();
-        }
+      } catch (err) {
+        stopClaiming = true;
+        throw err;
       }
     }
 
     const workerCount = Math.max(1, Math.min(concurrency, ids.length));
+    const settled = await Promise.allSettled(Array.from({ length: workerCount }, worker));
+    let flushError: unknown = null;
     try {
-      await Promise.all(Array.from({ length: workerCount }, worker));
-    } finally {
       flush();
       if (flushedAny) checkpointWalNonBlocking(db);
+    } catch (err) {
+      flushError = err;
     }
+    const firstRejected = settled.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected"
+    );
+    if (firstRejected) throw firstRejected.reason;
+    if (flushError !== null) throw flushError;
     return { succeeded, failed, skipped };
   });
 }

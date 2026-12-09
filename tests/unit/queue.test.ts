@@ -402,4 +402,56 @@ describe("readQueueSnapshot, clearQueuedWritebacksSync, and mutation notificatio
     expect(emptyDrain.processed).toBe(0);
     expect(listener).not.toHaveBeenCalled();
   });
+
+  test("waits for in-flight workers and flushes their outcomes when a mid-batch flush throws", async () => {
+    const total = DRAIN_COMMIT_BATCH + 10;
+    const ids = Array.from({ length: total }, (_, i) => `wb_err_${String(i).padStart(4, "0")}`);
+    await enqueueWritebacks(db, ids, "done", null, NOW);
+
+    let inFlightFinished = false;
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let requestCount = 0;
+
+    const server = await serve(async (req) => {
+      if (req.method === "DELETE") {
+        requestCount += 1;
+        // Hold the sibling worker's request in flight until after the 200-item
+        // flush throws on the other worker.
+        if (requestCount === DRAIN_COMMIT_BATCH) {
+          await slowGate;
+          inFlightFinished = true;
+        }
+        return new Response(null, { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const prevBase = process.env.GHN_API_BASE;
+    process.env.GHN_API_BASE = server.url;
+    const txSpy = vi.spyOn(db, "transaction").mockImplementationOnce(() => {
+      // Release the sibling worker only after the mid-batch flush has failed.
+      setTimeout(() => releaseSlow(), 10);
+      throw new Error("transient sqlite busy");
+    });
+
+    try {
+      await expect(drainWritebacks(db, "tok", ids, "done", 2)).rejects.toThrow(
+        "transient sqlite busy"
+      );
+      expect(inFlightFinished).toBe(true);
+      expect(requestCount).toBe(DRAIN_COMMIT_BATCH + 1);
+
+      const remaining = await queueFor(ids);
+      expect(remaining).toHaveLength(total - (DRAIN_COMMIT_BATCH + 1));
+      expect(remaining.every((r) => r.attempts === 0)).toBe(true);
+    } finally {
+      txSpy.mockRestore();
+      if (prevBase === undefined) delete process.env.GHN_API_BASE;
+      else process.env.GHN_API_BASE = prevBase;
+      await server.stop(true);
+    }
+  });
 });
