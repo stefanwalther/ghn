@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import * as React from "react";
 import { renderWithQuery } from "./support/render-with-query";
 import { resetUIStore, useUIStore } from "@/lib/ui-store";
 import { saveAutoSyncMode } from "@/lib/sync-settings";
+import { applyBulkToCache, type NotificationsCache } from "@/lib/notifications-cache";
+import { useSyncFlow } from "@/lib/queries";
+import { queryKeys } from "@/lib/query-keys";
+import type { InboxFilters } from "@/lib/view-state";
 import type { InboxItem } from "@/components/inbox/notification-list";
 
 /**
@@ -54,12 +58,13 @@ const item: InboxItem = {
   dueLabel: null,
 };
 
-function installFetch(lastSyncAt: number) {
+function installFetch(lastSyncAt: number, now?: number) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     void init;
     const url = String(input);
     if (url.includes("/api/notifications")) {
       return Response.json({
+        ...(now !== undefined ? { now } : {}),
         lastSyncAt,
         stale: false,
         mainFlow: [item],
@@ -68,6 +73,9 @@ function installFetch(lastSyncAt: number) {
           types: [],
           repos: [{ id: "acme--web", fullName: "acme/web", main: 1, quiet: 0, isSnoozed: false }],
         },
+        totalCount: 1,
+        hasMore: false,
+        nextCursor: null,
       });
     }
     if (url.includes("/api/connection")) return Response.json({ connected: true });
@@ -449,5 +457,47 @@ describe("the sync status controls", () => {
     vi.setSystemTime(NOW + 10_000);
     const { container: inWindow } = render(<SyncStatusControls {...base} lastSyncAt={NOW} />);
     expect(inWindow.querySelector(".min-w-\\[5ch\\]")).toHaveTextContent("· 50s");
+  });
+
+  test("useSyncFlow keeps fetchedAt paired with serverNow across optimistic cache updates", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(NOW);
+    installFetch(NOW - 60_000, NOW);
+
+    const filters: InboxFilters = { repos: [], states: ["unread"], types: [], ages: [] };
+    let observed: { serverNow: number | null; fetchedAt: number | null } = {
+      serverNow: null,
+      fetchedAt: null,
+    };
+
+    function Probe() {
+      const flow = useSyncFlow(filters);
+      observed = { serverNow: flow.serverNow, fetchedAt: flow.fetchedAt };
+      return null;
+    }
+
+    const { client } = renderWithQuery(<Probe />);
+    await waitFor(() => {
+      expect(observed.serverNow).toBe(NOW);
+      expect(observed.fetchedAt).toBe(NOW);
+    });
+
+    // Simulate an optimistic triage cache write 4m59s later without a fresh server response.
+    const triageAt = NOW + 4 * 60_000 + 59_000;
+    vi.setSystemTime(triageAt);
+    const key = queryKeys.notifications(filters);
+    act(() => {
+      const prev = client.getQueryData<NotificationsCache>(key);
+      expect(prev).toBeDefined();
+      client.setQueryData<NotificationsCache>(
+        key,
+        applyBulkToCache(prev!, filters, [item.id], "done")
+      );
+    });
+
+    // React Query's dataUpdatedAt moved to triageAt, but fetchedAt stays paired with serverNow.
+    expect(client.getQueryState(key)?.dataUpdatedAt).toBe(triageAt);
+    expect(observed.serverNow).toBe(NOW);
+    expect(observed.fetchedAt).toBe(NOW);
   });
 });

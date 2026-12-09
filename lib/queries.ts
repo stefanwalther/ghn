@@ -110,6 +110,8 @@ export async function fetchJson<T>(
 
 export interface NotificationsResponse {
   now?: number;
+  /** Client-side wall-clock time when this response arrived, paired with `now`. */
+  receivedAt?: number;
   mainFlow: InboxItem[];
   collapsedSection: DigestGroup[];
   facets: { types: TypeFacet[]; repos: RepoFacet[] };
@@ -162,6 +164,11 @@ export function notificationsUrl(
 /** Rows the inbox loads ahead: the next page starts once you come this close to the end. */
 export const LOAD_MORE_WITHIN = 30;
 
+async function fetchNotificationsPage(url: string): Promise<NotificationsResponse> {
+  const data = await fetchJson<NotificationsResponse>(url, { cache: "no-store" });
+  return { ...data, receivedAt: Date.now() };
+}
+
 /**
  * One page of up to `limit` rows, for views that need the first rows only.
  * The command palette asks for 400.
@@ -173,9 +180,7 @@ export function useNotifications(
   return useQuery({
     queryKey: queryKeys.notifications(filters, options.limit),
     queryFn: () =>
-      fetchJson<NotificationsResponse>(notificationsUrl(filters, { limit: options.limit }), {
-        cache: "no-store",
-      }),
+      fetchNotificationsPage(notificationsUrl(filters, { limit: options.limit })),
     placeholderData: keepPreviousData,
     enabled: options.enabled,
   });
@@ -194,9 +199,7 @@ export function useInfiniteNotifications(filters: InboxFilters) {
   return useInfiniteQuery({
     queryKey: queryKeys.notifications(filters),
     queryFn: ({ pageParam }) =>
-      fetchJson<NotificationsResponse>(notificationsUrl(filters, { cursor: pageParam }), {
-        cache: "no-store",
-      }),
+      fetchNotificationsPage(notificationsUrl(filters, { cursor: pageParam })),
     initialPageParam: null as string | null,
     getNextPageParam: nextPageCursor,
     select: flattenPages,
@@ -710,7 +713,11 @@ export function useSyncFlow(filters: InboxFilters) {
   const serverNow =
     typeof notifQuery.data?.now === "number" ? notifQuery.data.now : null;
   const fetchedAt =
-    notifQuery.dataUpdatedAt > 0 ? notifQuery.dataUpdatedAt : null;
+    typeof notifQuery.data?.receivedAt === "number"
+      ? notifQuery.data.receivedAt
+      : notifQuery.dataUpdatedAt > 0
+        ? notifQuery.dataUpdatedAt
+        : null;
   const stale = notifQuery.data?.stale === true;
   const connData = connectionQuery.data;
   const conn: ConnectionState | null = connData
