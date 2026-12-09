@@ -18,6 +18,7 @@ import {
   type ItemMenuRequest,
 } from "@/components/inbox/item-menu";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
+import { formatSubjectWithPrNumber, parsePullNumber } from "@/lib/subject-number";
 import { useWindowRows } from "@/lib/use-window-rows";
 
 export interface InboxItem {
@@ -376,6 +377,10 @@ const NotificationRow = React.memo(function NotificationRow({
     subjectState: item.subjectState ?? null,
   });
   const tone = merged ? "merged" : closed ? "secondary" : reasonTone(item.reason);
+  const { title, numberSuffix } = formatSubjectWithPrNumber(
+    item.subject,
+    parsePullNumber(item)
+  );
   const virtual = start !== undefined;
   return (
     <li
@@ -468,7 +473,14 @@ const NotificationRow = React.memo(function NotificationRow({
             {ageLabel(item.createdAt)}
           </span>
         </div>
-        <p className="mt-1 truncate text-sm font-medium">{item.subject}</p>
+        <p className="mt-1 flex min-w-0 items-baseline gap-1.5 text-sm font-medium">
+          <span className="min-w-0 truncate">{title}</span>
+          {numberSuffix ? (
+            <span className="shrink-0 font-mono text-xs font-normal tabular-nums text-muted-foreground">
+              {numberSuffix}
+            </span>
+          ) : null}
+        </p>
       </div>
       <div className="flex shrink-0 items-start" onClick={(e) => e.stopPropagation()}>
         {syncing ? (
