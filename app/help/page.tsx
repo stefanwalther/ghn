@@ -62,7 +62,7 @@ function FilteringHelp() {
       <Tip>Show all / All repositories (or Clear, or <Kbd>Esc</Kbd> on a row) goes back to everything, and your last set is remembered for the next visit. When a change drops two or more checked rows, the bar offers Undo for ten seconds; <Kbd>Cmd</Kbd>/<Kbd>Ctrl</Kbd>+<Kbd>Z</Kbd> does the same while focus is in the sidebar.</Tip>
       <Tip>With two or more repositories checked, use Actions in the bar above the list, or right-click any checked row, to snooze, set the rhythm, force sync, or mark them all done or read in one go.</Tip>
       <Tip>Right-click a repository that is not checked (or open its <Kbd>···</Kbd> menu) to act on just that one, for example to force sync it from GitHub or snooze it for an hour, a day, or a week. Unsnooze any time to bring it back.</Tip>
-      <Tip>Snoozed repositories sit in their own section until the snooze ends.</Tip>
+      <Tip>Snoozed repositories sit in their own section until the snooze ends. When one wakes up on its own, it carries a Woke indicator until you dismiss it, re-snooze it, or clear its open items.</Tip>
     </TipsList>
   );
 }
@@ -105,6 +105,7 @@ function DigestHelp() {
       <Tip>Anything not due yet stays collapsed under “Quiet until due”, with its pending count beside it.</Tip>
       <Tip>The moment a digest comes due, its items show up in the main flow.</Tip>
       <Tip>Snooze hides a repository until the snooze ends, no matter its rhythm. Unsnooze and it is back immediately.</Tip>
+      <Tip>When a snooze expires on its own, the repository and its open notifications show a Woke indicator. Click Woke to dismiss it, or finish the repository’s open items to clear it automatically.</Tip>
     </TipsList>
   );
 }

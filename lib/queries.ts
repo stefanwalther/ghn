@@ -22,11 +22,15 @@ import {
   applyBulkToCache,
   applyRepoDoneToCache,
   applyRepoReadToCache,
+  clearRepoWokeInCache,
   filtersOfKey,
   flattenPages,
   mergeItemInCache,
   removeItemFromCache,
+  restoreRepoWokeInCache,
+  snapshotRepoWokeInCache,
   type NotificationsCache,
+  type RepoWokeSnapshot,
 } from "./notifications-cache";
 import { buildRepoBulkBody, type RepoBulkFilterScope } from "./repo-bulk-scope";
 import { syncErrorMessage } from "./sync-errors";
@@ -120,6 +124,7 @@ export interface NotificationsResponse {
 }
 
 export interface RepositoriesResponse {
+  now?: number;
   repositories: RepoRowData[];
 }
 
@@ -716,6 +721,7 @@ export interface RepositoryPatch {
   rhythm?: string;
   snoozedUntil?: number | null;
   pinned?: boolean;
+  dismissWoke?: boolean;
 }
 
 /**
@@ -748,26 +754,58 @@ export function useUpdateRepository() {
       if (previous) {
         client.setQueryData<RepositoriesResponse>(key, {
           ...previous,
-          repositories: previous.repositories.map((repo) =>
-            repo.id === vars.id ? { ...repo, ...vars.patch } : repo
-          ),
+          repositories: previous.repositories.map((repo) => {
+            if (repo.id !== vars.id) return repo;
+            const { dismissWoke, ...fields } = vars.patch;
+            const next = { ...repo, ...fields };
+            if (dismissWoke === true && repo.isWoke) {
+              next.isWoke = false;
+              next.wokeAt = null;
+              next.snoozedUntil = null;
+            } else if (vars.patch.snoozedUntil !== undefined) {
+              next.isWoke = false;
+              next.wokeAt = null;
+            }
+            return next;
+          }),
         });
       }
-      return { before };
+      let previousWoke: Array<[QueryKey, RepoWokeSnapshot]> | undefined;
+      if (vars.patch.dismissWoke === true) {
+        await client.cancelQueries({ queryKey: ["notifications"] });
+        previousWoke = [];
+        for (const [notifKey, data] of client.getQueriesData<NotificationsCache>({
+          queryKey: ["notifications"],
+        })) {
+          if (!data || !filtersOfKey(notifKey)) continue;
+          const snap = snapshotRepoWokeInCache(data, vars.id);
+          if (snap) {
+            previousWoke.push([notifKey, snap]);
+            client.setQueryData<NotificationsCache>(notifKey, clearRepoWokeInCache(data, vars.id));
+          }
+        }
+      }
+      return { before, previousWoke };
     },
     onError: (_error, vars, context) => {
       // Restore only this repository, so a failure cannot undo the
       // optimistic change of a sibling updated at the same time.
       const before = context?.before;
-      if (!before) return;
-      client.setQueryData<RepositoriesResponse>(key, (old) =>
-        old
-          ? {
-              ...old,
-              repositories: old.repositories.map((repo) => (repo.id === vars.id ? before : repo)),
-            }
-          : old
-      );
+      if (before) {
+        client.setQueryData<RepositoriesResponse>(key, (old) =>
+          old
+            ? {
+                ...old,
+                repositories: old.repositories.map((repo) => (repo.id === vars.id ? before : repo)),
+              }
+            : old
+        );
+      }
+      for (const [notifKey, snap] of context?.previousWoke ?? []) {
+        client.setQueryData<NotificationsCache>(notifKey, (old) =>
+          old ? restoreRepoWokeInCache(old, vars.id, snap) : old
+        );
+      }
     },
     onSettled: (_data, _error, vars) => {
       if (vars.deferRefresh) return;

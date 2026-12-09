@@ -30,6 +30,7 @@ import {
 import { reasonTone, type InboxItem } from "@/components/inbox/notification-list";
 import type { ItemMenuAction } from "@/components/inbox/item-menu";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
+import { WokeIndicator } from "@/components/woke-indicator";
 
 function TitleLink({ item }: { item: InboxItem }) {
   const [active, setActive] = React.useState(false);
@@ -75,6 +76,7 @@ export const ItemDrawer = React.memo(function ItemDrawer({
   syncing,
   onClose,
   onAction,
+  onDismissWoke,
   onPrev,
   onNext,
   hasPrev,
@@ -87,6 +89,7 @@ export const ItemDrawer = React.memo(function ItemDrawer({
   syncing?: boolean;
   onClose: () => void;
   onAction: (item: InboxItem, action: ItemMenuAction) => void;
+  onDismissWoke?: (repositoryId: string) => void;
   onPrev?: () => void;
   onNext?: () => void;
   hasPrev?: boolean;
@@ -291,6 +294,14 @@ export const ItemDrawer = React.memo(function ItemDrawer({
             );
           })()}
           {content?.draft === true ? <Badge variant="secondary">draft</Badge> : null}
+          {item.isWoke ? (
+            <WokeIndicator
+              variant="badge"
+              repoName={item.repositoryName}
+              wokeAt={item.wokeAt}
+              onDismiss={onDismissWoke ? () => onDismissWoke(item.repositoryId) : undefined}
+            />
+          ) : null}
           {content?.checks ? (
             <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <span

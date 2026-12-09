@@ -25,6 +25,8 @@ import {
 import { isAltHintKey, isEditableTarget } from "@/lib/shortcuts";
 import { useDialogFocus } from "@/lib/dialog-focus";
 import { hasOpenOverlay } from "@/lib/open-overlays";
+import { nextSnoozeWakeAt } from "@/lib/snooze";
+import { useSnoozeWakeTimer } from "@/lib/use-snooze-wake";
 import { useStableCallback } from "@/lib/use-stable-callback";
 import { replaceInboxUrl } from "@/lib/url-sync";
 import { copyText } from "@/lib/clipboard";
@@ -89,6 +91,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/query-keys";
 import { selectionKey } from "@/lib/list-selection";
+import { cn } from "@/lib/utils";
 
 /** Max concurrent per-repo force syncs in a bulk selection, keeping below the browser socket cap and GitHub secondary rate limits. */
 const BULK_FORCE_SYNC_CONCURRENCY = 3;
@@ -155,14 +158,27 @@ function InboxView() {
   const [sidebarReady, setSidebarReady] = React.useState(false);
   const [resizingSidebar, setResizingSidebar] = React.useState(false);
   const [handleVisible, setHandleVisible] = React.useState(false);
-  const sidebarRef = React.useRef<HTMLElement>(null);
+  const handleHoveredRef = React.useRef(false);
+  const handleFocusedRef = React.useRef(false);
   const listHandle = React.useRef<NotificationListHandle>(null);
-  const sidebarDraggingRef = React.useRef(false);
+  const sidebarDragStartRef = React.useRef<{ clientX: number; width: number } | null>(null);
 
   useIsomorphicLayoutEffect(() => {
     setSidebarWidth(loadFilterWidth());
     setSidebarReady(true);
   }, []);
+
+  React.useEffect(() => {
+    if (!resizingSidebar) return;
+    const prevUserSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "ew-resize";
+    return () => {
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.cursor = prevCursor;
+    };
+  }, [resizingSidebar]);
 
   // Remembered filters: a bare entry (empty query) restores the last
   // explicit set via replace so shared links keep working. Every explicit
@@ -201,16 +217,31 @@ function InboxView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
 
-  function resizeSidebarTo(clientX: number): void {
-    const left = sidebarRef.current?.getBoundingClientRect().left ?? 0;
-    setSidebarWidth(clampFilterWidth(clientX - left));
+  function resizeSidebarByDelta(clientX: number): void {
+    const start = sidebarDragStartRef.current;
+    if (!start) return;
+    setSidebarWidth(clampFilterWidth(start.width + (clientX - start.clientX)));
   }
 
-  function endSidebarResize(): void {
-    if (!sidebarDraggingRef.current) return;
-    sidebarDraggingRef.current = false;
+  function endSidebarResize(e: React.PointerEvent<HTMLDivElement>): void {
+    if (!sidebarDragStartRef.current) return;
+    sidebarDragStartRef.current = null;
     setResizingSidebar(false);
-    setHandleVisible(false);
+    if (e.type === "pointercancel") {
+      handleHoveredRef.current = false;
+    } else {
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        handleHoveredRef.current =
+          e.clientX >= rect.left &&
+          e.clientX <= rect.right &&
+          e.clientY >= rect.top &&
+          e.clientY <= rect.bottom;
+      }
+    }
+    if (!handleHoveredRef.current && !handleFocusedRef.current) {
+      setHandleVisible(false);
+    }
     setSidebarWidth((current) => {
       saveFilterWidth(current);
       return current;
@@ -260,7 +291,19 @@ function InboxView() {
     collapsed.length > 0 &&
     (filters.repos.length === 0 || matchingQuiet.length > 0);
   const typeFacets = notifQuery.data?.facets?.types ?? [];
-  const repoFacets = notifQuery.data?.facets?.repos ?? [];
+  const repoFacets = React.useMemo(
+    () => notifQuery.data?.facets?.repos ?? [],
+    [notifQuery.data]
+  );
+  const serverNow = notifQuery.data?.now;
+  const nextWakeAt = React.useMemo(
+    () => nextSnoozeWakeAt(repoFacets.map((r) => r.snoozedUntil), serverNow ?? Date.now()),
+    [repoFacets, serverNow]
+  );
+  useSnoozeWakeTimer(nextWakeAt, serverNow, () => {
+    void notifQuery.refetch();
+    void client.invalidateQueries({ queryKey: queryKeys.repositories() });
+  });
   const refreshing = notifQuery.isFetching && !notifQuery.isPending;
   const queuedBanner = queuedBannerText(notifQuery.data?.queueDepth ?? 0);
   // Loading means the very first fetch, with nothing to show yet. A filter
@@ -598,6 +641,16 @@ function InboxView() {
     }
   }
 
+  async function dismissWoke(id: string) {
+    setNotice(null);
+    try {
+      await updateRepo.mutateAsync({ id, patch: { dismissWoke: true } });
+      await notifQuery.refetch();
+    } catch {
+      say("Dismiss Woke failed. Previous state restored.");
+    }
+  }
+
   /**
    * Sets a repo rhythm from any repo menu. The server recomputes
    * nextDueAt/lastPromotedAt and the inbox placement, so the refetch
@@ -635,7 +688,7 @@ function InboxView() {
    */
   async function updateReposTogether(
     ids: string[],
-    patch: { snoozedUntil?: number | null; rhythm?: string }
+    patch: { snoozedUntil?: number | null; rhythm?: string; dismissWoke?: boolean }
   ): Promise<{ succeeded: string[]; failed: string[] }> {
     const results = await Promise.allSettled(
       ids.map((id) => updateRepo.mutateAsync({ id, patch, deferRefresh: true }))
@@ -673,6 +726,38 @@ function InboxView() {
         );
       } else {
         say("Snooze failed. Previous setting restored.");
+      }
+    } finally {
+      setPendingRepos((prev) => {
+        const next = new Set(prev);
+        for (const id of fresh) next.delete(id);
+        return next;
+      });
+    }
+  }
+
+  async function bulkDismissWoke(ids: string[]) {
+    const fresh = ids.filter((id) => !pendingRepos.has(id));
+    if (fresh.length === 0) return;
+    setNotice(null);
+    setPendingRepos((prev) => new Set([...prev, ...fresh]));
+    const { succeeded, failed } = await updateReposTogether(fresh, { dismissWoke: true });
+    try {
+      if (succeeded.length > 0) {
+        const okNotice =
+          succeeded.length === 1
+            ? "Woke indicator dismissed."
+            : `Woke indicator dismissed for ${succeeded.length} repositories.`;
+        say(
+          failed.length === 0
+            ? okNotice
+            : `${okNotice} Failed for ${failed
+                .map((id) => repoFacets.find((r) => r.id === id)?.fullName ?? id)
+                .join(", ")}.`,
+          failed.length === 0 ? "info" : "error"
+        );
+      } else {
+        say("Dismiss Woke failed. Previous state restored.");
       }
     } finally {
       setPendingRepos((prev) => {
@@ -1229,6 +1314,7 @@ function InboxView() {
   const onQuickSelect = useStableCallback(quickSelect);
   const onRowMenuAction = useStableCallback(menuAction);
   const onRowOpen = useStableCallback(openDrawer);
+  const onDismissWoke = useStableCallback(dismissWoke);
 
   // Stable handlers so the memoized drawer skips unrelated inbox renders.
   const closeDrawer = useStableCallback(() => setDrawerItem(null));
@@ -1248,7 +1334,8 @@ function InboxView() {
       (fresh.isRead !== drawerItem.isRead ||
         fresh.subject !== drawerItem.subject ||
         fresh.subjectState !== drawerItem.subjectState ||
-        fresh.prMerged !== drawerItem.prMerged)
+        fresh.prMerged !== drawerItem.prMerged ||
+        fresh.isWoke !== drawerItem.isWoke)
     ) {
       setDrawerItem(fresh);
     }
@@ -1493,9 +1580,8 @@ function InboxView() {
       </div>
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
         <aside
-          ref={sidebarRef}
           aria-label="Inbox filters"
-          className="filter-aside relative w-full shrink-0 overflow-x-hidden lg:sticky lg:top-2 lg:max-h-[calc(100vh-1rem)] lg:w-[var(--filter-w)] lg:self-start lg:overflow-y-auto"
+          className="filter-aside relative w-full shrink-0 lg:sticky lg:top-2 lg:w-[var(--filter-w)] lg:self-start"
           style={
             {
               "--filter-w": `${sidebarWidth}px`,
@@ -1503,37 +1589,44 @@ function InboxView() {
             } as React.CSSProperties
           }
         >
-          <FilterSidebar
-            types={typeFacets}
-            activeType={filters.types}
-            repos={repoFacets}
-            activeRepo={filters.repos}
-            onTypesChange={setTypeSelection}
-            onReposChange={setRepoSelection}
-            repoFilter={repoListFilter}
-            onRepoFilterChange={setRepoListFilter}
-            onSnooze={snoozeRepo}
-            snoozeDisabled={updateRepo.isPending}
-            onRhythm={setRhythm}
-            rhythmDisabled={updateRepo.isPending}
-            onMarkAllDone={markRepoDone}
-            markAllDoneBusy={markAllDoneBusy}
-            busyRepoIds={pendingRepos}
-            onMarkAllRead={markRepoRead}
-            markAllReadBusy={markAllReadBusy}
-            onForceSync={forceSyncRepo}
-            syncingRepoIds={syncingRepoIds}
-            onCopied={handleRepoCopied}
-            onBulkSnooze={bulkSnooze}
-            onBulkRhythm={bulkRhythm}
-            onBulkDone={bulkDone}
-            onBulkRead={bulkRead}
-            onBulkForceSync={bulkForceSync}
-            onBulkCopied={handleBulkCopied}
-            quietGroups={collapsed}
-            quietActive={quietView}
-            onQuietView={showQuietDigests}
-          />
+          <div
+            data-sidebar-scroll
+            className="subtle-scrollbar overflow-x-hidden lg:max-h-[calc(100vh-1rem)] lg:overflow-y-auto"
+          >
+            <FilterSidebar
+              types={typeFacets}
+              activeType={filters.types}
+              repos={repoFacets}
+              activeRepo={filters.repos}
+              onTypesChange={setTypeSelection}
+              onReposChange={setRepoSelection}
+              repoFilter={repoListFilter}
+              onRepoFilterChange={setRepoListFilter}
+              onSnooze={snoozeRepo}
+              onDismissWoke={onDismissWoke}
+              snoozeDisabled={updateRepo.isPending}
+              onRhythm={setRhythm}
+              rhythmDisabled={updateRepo.isPending}
+              onMarkAllDone={markRepoDone}
+              markAllDoneBusy={markAllDoneBusy}
+              busyRepoIds={pendingRepos}
+              onMarkAllRead={markRepoRead}
+              markAllReadBusy={markAllReadBusy}
+              onForceSync={forceSyncRepo}
+              syncingRepoIds={syncingRepoIds}
+              onCopied={handleRepoCopied}
+              onBulkSnooze={bulkSnooze}
+              onBulkDismissWoke={bulkDismissWoke}
+              onBulkRhythm={bulkRhythm}
+              onBulkDone={bulkDone}
+              onBulkRead={bulkRead}
+              onBulkForceSync={bulkForceSync}
+              onBulkCopied={handleBulkCopied}
+              quietGroups={collapsed}
+              quietActive={quietView}
+              onQuietView={showQuietDigests}
+            />
+          </div>
           <HintTooltip label="Drag to resize filters sidebar (double-click to reset)" side="right">
             <div
               role="separator"
@@ -1543,49 +1636,66 @@ function InboxView() {
               aria-valuemin={FILTER_MIN_WIDTH}
               aria-valuemax={FILTER_MAX_WIDTH}
               tabIndex={0}
-              className="absolute top-0 bottom-0 -right-2 hidden w-4 cursor-ew-resize touch-none focus-visible:outline-none lg:block"
-              onMouseEnter={() => setHandleVisible(true)}
-            onMouseLeave={() => {
-              if (!sidebarDraggingRef.current) setHandleVisible(false);
-            }}
-            onFocus={() => setHandleVisible(true)}
-            onBlur={() => {
-              if (!sidebarDraggingRef.current) setHandleVisible(false);
-            }}
-            onPointerDown={(e) => {
-              sidebarDraggingRef.current = true;
-              setResizingSidebar(true);
-              e.currentTarget.setPointerCapture(e.pointerId);
-              resizeSidebarTo(e.clientX);
-            }}
-            onPointerMove={(e) => {
-              if (sidebarDraggingRef.current) resizeSidebarTo(e.clientX);
-            }}
-            onPointerUp={endSidebarResize}
-            onPointerCancel={endSidebarResize}
-            onDoubleClick={() => {
-              setSidebarWidth(FILTER_DEFAULT_WIDTH);
-              saveFilterWidth(FILTER_DEFAULT_WIDTH);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-                e.preventDefault();
-                const next = clampFilterWidth(
-                  sidebarWidth + (e.key === "ArrowRight" ? 16 : -16)
-                );
-                setSidebarWidth(next);
-                saveFilterWidth(next);
-              }
-            }}
-          >
-            <span
-              aria-hidden
-              style={{
-                opacity: resizingSidebar || handleVisible ? 1 : 0,
-                transition: "opacity 150ms",
+              data-resizing={resizingSidebar ? "true" : undefined}
+              className="absolute inset-y-0 left-full z-10 hidden w-4 cursor-ew-resize touch-none select-none focus-visible:outline-none lg:flex lg:items-center lg:justify-center"
+              onMouseEnter={() => {
+                handleHoveredRef.current = true;
+                setHandleVisible(true);
               }}
-              className="absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 bg-ring"
-            />
+              onMouseLeave={() => {
+                handleHoveredRef.current = false;
+                if (!sidebarDragStartRef.current && !handleFocusedRef.current) {
+                  setHandleVisible(false);
+                }
+              }}
+              onFocus={() => {
+                handleFocusedRef.current = true;
+                setHandleVisible(true);
+              }}
+              onBlur={() => {
+                handleFocusedRef.current = false;
+                if (!sidebarDragStartRef.current && !handleHoveredRef.current) {
+                  setHandleVisible(false);
+                }
+              }}
+              onMouseDown={(e) => e.preventDefault()}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                sidebarDragStartRef.current = { clientX: e.clientX, width: sidebarWidth };
+                setResizingSidebar(true);
+                e.currentTarget.setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                if (sidebarDragStartRef.current) resizeSidebarByDelta(e.clientX);
+              }}
+              onPointerUp={endSidebarResize}
+              onPointerCancel={endSidebarResize}
+              onDoubleClick={() => {
+                setSidebarWidth(FILTER_DEFAULT_WIDTH);
+                saveFilterWidth(FILTER_DEFAULT_WIDTH);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                  e.preventDefault();
+                  const next = clampFilterWidth(
+                    sidebarWidth + (e.key === "ArrowRight" ? 16 : -16)
+                  );
+                  setSidebarWidth(next);
+                  saveFilterWidth(next);
+                }
+              }}
+            >
+              <span
+                aria-hidden
+                style={{
+                  opacity: resizingSidebar || handleVisible ? 1 : 0,
+                  transition: "opacity 150ms, background-color 150ms",
+                }}
+                className={cn(
+                  "pointer-events-none h-full rounded-full",
+                  resizingSidebar ? "w-[3px] bg-ring" : "w-0.5 bg-ring/75"
+                )}
+              />
             </div>
           </HintTooltip>
         </aside>
@@ -1733,6 +1843,7 @@ function InboxView() {
           onQuickSelect={onQuickSelect}
           onMenuAction={onRowMenuAction}
           onOpen={onRowOpen}
+          onDismissWoke={onDismissWoke}
           onReachRow={loadMoreNear}
           hideToolbar
         />
@@ -1741,6 +1852,7 @@ function InboxView() {
             <DigestSection
               groups={collapsed}
               onSnooze={snoozeRepo}
+              onDismissWoke={onDismissWoke}
               snoozeDisabled={updateRepo.isPending}
               onRhythm={setRhythm}
               rhythmDisabled={updateRepo.isPending}
@@ -1879,6 +1991,7 @@ function InboxView() {
           syncing={syncingIds.has(drawerItem.id)}
           onClose={closeDrawer}
           onAction={onDrawerAction}
+          onDismissWoke={onDismissWoke}
           onPrev={drawerPrev}
           onNext={drawerNext}
           hasPrev={drawerIdx > 0}

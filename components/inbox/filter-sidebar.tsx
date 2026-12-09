@@ -5,6 +5,7 @@ import { flushSync } from "react-dom";
 import { Check, ChevronDown, Minus, Plus, Undo2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { SyncSpinner } from "@/components/ui/sync-spinner";
+import { WokeIndicator } from "@/components/woke-indicator";
 import { RepoBulkMenu, RepoSnoozeMenu } from "@/components/inbox/repo-snooze-menu";
 import type { RepoBulkTarget } from "@/components/inbox/repo-snooze-menu";
 import type { DigestGroup } from "@/components/inbox/digest-section";
@@ -41,7 +42,10 @@ export interface RepoFacet {
   pending?: number;
   /** Unread rows among the current filter; drives the read button. */
   unread?: number;
+  snoozedUntil?: number | null;
   isSnoozed: boolean;
+  isWoke?: boolean;
+  wokeAt?: number | null;
   rhythm?: string;
 }
 
@@ -52,6 +56,7 @@ export interface RepoBulkContext {
   memberIds: string[];
   summary: RepoSelectionSummary;
   onSnooze: (ids: string[], snoozedUntil: number | null) => void;
+  onDismissWoke?: (ids: string[]) => void;
   onRhythm: (ids: string[], rhythm: string) => void;
   rhythmDisabled?: boolean;
   onMarkAllDone: (ids: string[]) => void;
@@ -389,6 +394,7 @@ function SelectableRow({
   onGesture,
   onContextMenu,
   children,
+  indicator,
   trailing,
   menu,
   preview = null,
@@ -410,6 +416,8 @@ function SelectableRow({
   /** Plain right-click; macOS Ctrl+click is turned into a toggle first. */
   onContextMenu?: (e: React.MouseEvent) => void;
   children: React.ReactNode;
+  /** Interactive status marker rendered beside the label, outside the main button. */
+  indicator?: React.ReactNode;
   trailing?: React.ReactNode;
   menu?: React.ReactNode;
 }) {
@@ -526,7 +534,10 @@ function SelectableRow({
             );
           }
         }}
-        className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 py-1.5 pr-3 text-left focus-visible:outline-none"
+        className={cn(
+          "flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 py-1.5 text-left focus-visible:outline-none",
+          indicator ? "pr-1.5" : "pr-3"
+        )}
       >
         <span
           className={cn(
@@ -537,8 +548,14 @@ function SelectableRow({
         >
           {children}
         </span>
-        {trailing}
+        {!indicator ? trailing : null}
       </button>
+      {indicator ? (
+        <span className="flex shrink-0 items-center gap-1.5 pr-3">
+          {indicator}
+          {trailing}
+        </span>
+      ) : null}
       {menu}
     </div>
   );
@@ -850,6 +867,7 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
   bulk,
   onGesture,
   onSnooze,
+  onDismissWoke,
   snoozeDisabled,
   onRhythm,
   rhythmDisabled,
@@ -875,6 +893,7 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
   bulk: RepoBulkContext | null;
   onGesture: (id: string, gesture: SelectionGesture) => void;
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
+  onDismissWoke?: (id: string) => void;
   snoozeDisabled?: boolean;
   onRhythm?: (id: string, rhythm: string) => void;
   rhythmDisabled?: boolean;
@@ -932,6 +951,17 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
             }
           : undefined
       }
+      indicator={
+        r.isWoke && !snoozedSection ? (
+          <WokeIndicator
+            variant="inline"
+            repoName={r.fullName}
+            wokeAt={r.wokeAt}
+            disabled={snoozeDisabled}
+            onDismiss={onDismissWoke ? () => onDismissWoke(r.id) : undefined}
+          />
+        ) : undefined
+      }
       trailing={
         <span
           className={cn(
@@ -964,6 +994,7 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
             anchorId={r.id}
             disabled={snoozeDisabled}
             onSnooze={bulk.onSnooze}
+            onDismissWoke={bulk.onDismissWoke}
             onRhythm={bulk.onRhythm}
             rhythmDisabled={bulk.rhythmDisabled ?? snoozeDisabled}
             bulkBusy={bulk.anyBusy}
@@ -985,8 +1016,10 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
             repoId={r.id}
             fullName={r.fullName}
             isSnoozed={r.isSnoozed}
+            isWoke={r.isWoke}
             disabled={snoozeDisabled}
             onSnooze={onSnooze}
+            onDismissWoke={onDismissWoke}
             currentRhythm={r.rhythm}
             onRhythm={onRhythm}
             rhythmDisabled={rhythmDisabled ?? snoozeDisabled}
@@ -1118,6 +1151,7 @@ export function FilterSidebar({
   onTypesChange,
   onReposChange,
   onSnooze,
+  onDismissWoke,
   snoozeDisabled,
   onRhythm,
   rhythmDisabled,
@@ -1130,6 +1164,7 @@ export function FilterSidebar({
   syncingRepoIds,
   onCopied,
   onBulkSnooze,
+  onBulkDismissWoke,
   onBulkRhythm,
   onBulkDone,
   onBulkRead,
@@ -1152,6 +1187,7 @@ export function FilterSidebar({
   /** Receives the full next repository selection; empty means all. */
   onReposChange: (next: string[]) => void;
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
+  onDismissWoke?: (id: string) => void;
   snoozeDisabled?: boolean;
   onRhythm?: (id: string, rhythm: string) => void;
   rhythmDisabled?: boolean;
@@ -1167,6 +1203,7 @@ export function FilterSidebar({
   onCopied?: (id: string, ok: boolean) => void;
   /** Group intents; all four enable actions for a multi-repo selection. */
   onBulkSnooze?: (ids: string[], snoozedUntil: number | null) => void;
+  onBulkDismissWoke?: (ids: string[]) => void;
   onBulkRhythm?: (ids: string[], rhythm: string) => void;
   onBulkDone?: (ids: string[]) => void;
   onBulkRead?: (ids: string[]) => void;
@@ -1527,7 +1564,15 @@ export function FilterSidebar({
       sharedMemberIds.flatMap((id) => {
         const facet = repoById.get(id);
         return facet
-          ? [{ id, fullName: facet.fullName, isSnoozed: facet.isSnoozed, rhythm: facet.rhythm }]
+          ? [
+              {
+                id,
+                fullName: facet.fullName,
+                isSnoozed: facet.isSnoozed,
+                isWoke: facet.isWoke,
+                rhythm: facet.rhythm,
+              },
+            ]
           : [];
       }),
     [sharedMemberIds, repoById]
@@ -1539,6 +1584,7 @@ export function FilterSidebar({
   // Stable handlers and a memoized group context, so the memoized rows only
   // re-render when their own repository, selection or busy state changes.
   const bulkSnooze = useOptionalStableCallback(onBulkSnooze);
+  const bulkDismissWoke = useOptionalStableCallback(onBulkDismissWoke);
   const bulkRhythm = useOptionalStableCallback(onBulkRhythm);
   const bulkDone = useOptionalStableCallback(onBulkDone);
   const bulkRead = useOptionalStableCallback(onBulkRead);
@@ -1554,6 +1600,7 @@ export function FilterSidebar({
             memberIds: sharedMemberIds,
             summary: bulkSummary,
             onSnooze: bulkSnooze,
+            onDismissWoke: bulkDismissWoke,
             onRhythm: bulkRhythm,
             rhythmDisabled,
             onMarkAllDone: bulkDone,
@@ -1566,6 +1613,7 @@ export function FilterSidebar({
         : null,
     [
       bulkSnooze,
+      bulkDismissWoke,
       bulkRhythm,
       bulkDone,
       bulkRead,
@@ -1582,6 +1630,7 @@ export function FilterSidebar({
   const quietTotal = quietGroups.reduce((n, g) => n + g.pendingCount, 0);
 
   const rowSnooze = useOptionalStableCallback(onSnooze);
+  const rowDismissWoke = useOptionalStableCallback(onDismissWoke);
   const rowRhythm = useOptionalStableCallback(onRhythm);
   const rowMarkAllDone = useOptionalStableCallback(onMarkAllDone);
   const rowMarkAllRead = useOptionalStableCallback(onMarkAllRead);
@@ -1591,6 +1640,7 @@ export function FilterSidebar({
     bulk,
     onGesture: onRepoGesture,
     onSnooze: rowSnooze,
+    onDismissWoke: rowDismissWoke,
     snoozeDisabled,
     onRhythm: rowRhythm,
     rhythmDisabled,
@@ -1709,6 +1759,7 @@ export function FilterSidebar({
                 anchorId={memberIds[0] as string}
                 disabled={snoozeDisabled}
                 onSnooze={bulk.onSnooze}
+                onDismissWoke={bulk.onDismissWoke}
                 onRhythm={bulk.onRhythm}
                 rhythmDisabled={bulk.rhythmDisabled ?? snoozeDisabled}
                 bulkBusy={bulk.anyBusy}

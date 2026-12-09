@@ -36,6 +36,8 @@ interface RepoView {
   snoozedUntil: number | null;
   isSnoozed: boolean;
   snoozeLabel: string;
+  isWoke: boolean;
+  wokeAt: number | null;
   pinned: boolean;
 }
 
@@ -346,5 +348,68 @@ describe("PATCH /api/repositories/[id] pin", () => {
       .from(repositories)
       .where(eq(repositories.id, "acme--web"));
     expect(rows[0]?.rhythm).toBe("monthly");
+  });
+});
+
+describe("woke from snooze", () => {
+  test("an expired snooze reports isWoke and wokeAt until dismissed", async () => {
+    const wokeAt = NOW - 30 * 60 * 1000;
+    await db
+      .update(repositories)
+      .set({ snoozedUntil: wokeAt })
+      .where(eq(repositories.id, "acme--web"));
+
+    const before = repoView(await list(), "acme--web");
+    expect(before.isSnoozed).toBe(false);
+    expect(before.isWoke).toBe(true);
+    expect(before.wokeAt).toBe(wokeAt);
+    expect(before.snoozedUntil).toBe(wokeAt);
+
+    const { status, body } = await patch("acme--web", { dismissWoke: true });
+    expect(status).toBe(200);
+    expect(body.isWoke).toBe(false);
+    expect(body.wokeAt).toBeNull();
+    expect(body.snoozedUntil).toBeNull();
+
+    const after = repoView(await list(), "acme--web");
+    expect(after.isWoke).toBe(false);
+    expect(after.wokeAt).toBeNull();
+    expect(after.snoozedUntil).toBeNull();
+  });
+
+  test("dismissWoke never clears an active future snooze", async () => {
+    const future = NOW + 2 * 60 * 60 * 1000;
+    await patch("acme--web", { snoozedUntil: future });
+
+    const { status, body } = await patch("acme--web", { dismissWoke: true });
+    expect(status).toBe(200);
+    expect(body.isSnoozed).toBe(true);
+    expect(body.isWoke).toBe(false);
+    expect(body.snoozedUntil).toBe(future);
+
+    const rows = await db
+      .select()
+      .from(repositories)
+      .where(eq(repositories.id, "acme--web"));
+    expect(rows[0]?.snoozedUntil).toBe(future);
+  });
+
+  test("dismissWoke validates type and refuses no-op false without other fields", async () => {
+    const badType = await patch("acme--web", { dismissWoke: "yes" });
+    expect(badType.status).toBe(400);
+    expect(badType.body.error).toBe("`dismissWoke` must be a boolean");
+
+    const noop = await patch("acme--web", { dismissWoke: false });
+    expect(noop.status).toBe(400);
+    expect(noop.body.error).toBe("nothing to update");
+  });
+
+  test("manual unsnooze clears snoozedUntil without marking woke", async () => {
+    await patch("acme--web", { snoozedUntil: NOW + 60 * 60 * 1000 });
+    const { status, body } = await patch("acme--web", { snoozedUntil: null });
+    expect(status).toBe(200);
+    expect(body.isSnoozed).toBe(false);
+    expect(body.isWoke).toBe(false);
+    expect(body.wokeAt).toBeNull();
   });
 });

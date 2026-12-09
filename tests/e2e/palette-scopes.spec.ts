@@ -344,33 +344,173 @@ test.describe("palette search scopes", () => {
     await input.click();
     const box = await page.evaluate(() => {
       const asideEl = document.querySelector("aside.filter-aside");
+      const scrollEl = asideEl?.querySelector("[data-sidebar-scroll]");
       const inputEl = document.querySelector('input[aria-label="Filter repositories"]');
-      if (!asideEl || !inputEl) throw new Error("sidebar filter not rendered");
+      if (!asideEl || !scrollEl || !inputEl) throw new Error("sidebar filter not rendered");
       const rows = [
         ...asideEl.querySelectorAll("section[aria-label='Repository filters'] button"),
       ];
       const ar = asideEl.getBoundingClientRect();
+      const sr = scrollEl.getBoundingClientRect();
       const ir = inputEl.getBoundingClientRect();
       return {
         aside: { left: ar.left, right: ar.right },
+        scroller: {
+          left: sr.left,
+          right: sr.right,
+          clientWidth: scrollEl.clientWidth,
+          scrollWidth: scrollEl.scrollWidth,
+          overflowX: getComputedStyle(scrollEl).overflowX,
+        },
+        asideOverflowX: getComputedStyle(asideEl).overflowX,
         input: { left: ir.left, right: ir.right },
         rowLefts: rows.map((el) => el.getBoundingClientRect().left),
         rowRights: rows.map((el) => el.getBoundingClientRect().right),
-        overflowX: getComputedStyle(asideEl).overflowX,
       };
     });
     // Border plus the 2px focus-visible ring need room on both sides.
-    expect(box.input.left - box.aside.left).toBeGreaterThanOrEqual(2);
-    expect(box.aside.right - box.input.right).toBeGreaterThanOrEqual(2);
-    // Rows are full-bleed by design but must never cross the aside edge.
+    expect(box.input.left - box.scroller.left).toBeGreaterThanOrEqual(2);
+    expect(box.scroller.right - box.input.right).toBeGreaterThanOrEqual(2);
+    // Rows are full-bleed by design but must never cross the scroll container edge.
     for (const left of box.rowLefts) {
-      expect(left).toBeGreaterThanOrEqual(box.aside.left - 0.5);
+      expect(left).toBeGreaterThanOrEqual(box.scroller.left - 0.5);
     }
     for (const right of box.rowRights) {
-      expect(right).toBeLessThanOrEqual(box.aside.right + 0.5);
+      expect(right).toBeLessThanOrEqual(box.scroller.right + 0.5);
     }
-    // The resize handle protrudes past the edge; it must be clipped, never
-    // a horizontal scroll region.
-    expect(box.overflowX).toBe("hidden");
+    // The inner scroll wrapper hides horizontal overflow while the outer aside
+    // stays unclipped so the gutter resize handle is fully grabbable.
+    expect(box.scroller.overflowX).toBe("hidden");
+    expect(box.scroller.scrollWidth).toBeLessThanOrEqual(box.scroller.clientWidth);
+    expect(box.asideOverflowX).toBe("visible");
+  });
+
+  test("sidebar resize handle sits unclipped in the gutter and stays pinned when scrolling", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 360 });
+    await page.goto("/");
+    const handle = page.getByRole("separator", { name: "Resize filters sidebar" });
+    await expect(handle).toBeVisible();
+
+    const geometry = await page.evaluate(() => {
+      const asideEl = document.querySelector("aside.filter-aside");
+      const scrollEl = asideEl?.querySelector("[data-sidebar-scroll]");
+      const handleEl = document.querySelector('[role="separator"][aria-label="Resize filters sidebar"]');
+      const mainCol = asideEl?.nextElementSibling;
+      if (!asideEl || !scrollEl || !handleEl || !mainCol) {
+        throw new Error("sidebar resize layout not rendered");
+      }
+      // Scroll the repository list all the way down to confirm the handle stays pinned.
+      scrollEl.scrollTop = scrollEl.scrollHeight;
+      const ar = asideEl.getBoundingClientRect();
+      const sr = scrollEl.getBoundingClientRect();
+      const hr = handleEl.getBoundingClientRect();
+      const mr = mainCol.getBoundingClientRect();
+      const inputEl = asideEl.querySelector('input[aria-label="Filter repositories"]');
+      const ir = inputEl?.getBoundingClientRect();
+      const hit = document.elementFromPoint(hr.left + hr.width / 2, hr.top + hr.height / 2);
+      const scrollbarCss = [...document.styleSheets]
+        .flatMap((sheet) => {
+          try {
+            return [...sheet.cssRules];
+          } catch {
+            return [];
+          }
+        })
+        .map((rule) => rule.cssText)
+        .filter((text) => text.includes("subtle-scrollbar"));
+      return {
+        aside: { top: ar.top, bottom: ar.bottom, right: ar.right, width: ar.width },
+        scroller: {
+          hasSubtleClass: scrollEl.classList.contains("subtle-scrollbar"),
+          scrollbarWidthPx: (scrollEl as HTMLElement).offsetWidth - scrollEl.clientWidth,
+          scrollWidth: scrollEl.scrollWidth,
+          clientWidth: scrollEl.clientWidth,
+          right: sr.right,
+        },
+        inputRight: ir?.right ?? null,
+        scrollbarRuleCount: scrollbarCss.length,
+        handle: {
+          top: hr.top,
+          bottom: hr.bottom,
+          left: hr.left,
+          right: hr.right,
+          width: hr.width,
+          height: hr.height,
+        },
+        mainLeft: mr.left,
+        scrollTop: scrollEl.scrollTop,
+        hitIsHandle: hit === handleEl || handleEl.contains(hit),
+        pageOverflowX: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+
+    // Full 16px gutter hit area between the sidebar and inbox column, never clipped.
+    expect(geometry.handle.width).toBeGreaterThanOrEqual(14);
+    expect(geometry.handle.left).toBeGreaterThanOrEqual(geometry.aside.right - 0.5);
+    expect(geometry.handle.right).toBeLessThanOrEqual(geometry.mainLeft + 0.5);
+    expect(geometry.pageOverflowX).toBe(false);
+    // Scoped subtle scrollbar stays slimmer than the ~15px OS default while remaining grabbable.
+    expect(geometry.scroller.hasSubtleClass).toBe(true);
+    expect(geometry.scrollbarRuleCount).toBeGreaterThanOrEqual(4);
+    expect(geometry.scroller.scrollbarWidthPx).toBeLessThanOrEqual(12);
+    expect(geometry.scroller.scrollWidth).toBeLessThanOrEqual(geometry.scroller.clientWidth);
+    expect(geometry.inputRight).not.toBeNull();
+    expect(geometry.scroller.right - geometry.inputRight!).toBeGreaterThanOrEqual(2);
+    // Scrolling the sidebar must not scroll the resize handle away or block hit-testing.
+    expect(geometry.scrollTop).toBeGreaterThan(0);
+    expect(Math.abs(geometry.handle.top - geometry.aside.top)).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.handle.bottom - geometry.aside.bottom)).toBeLessThanOrEqual(1);
+    expect(geometry.hitIsHandle).toBe(true);
+
+    // Dragging from the center of the gutter resizes cleanly by delta without jumping.
+    const startX = geometry.handle.left + geometry.handle.width / 2;
+    const startY = geometry.handle.top + geometry.handle.height / 2;
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    const widthAfterDown = await page.evaluate(
+      () => document.querySelector("aside.filter-aside")!.getBoundingClientRect().width
+    );
+    expect(Math.abs(widthAfterDown - geometry.aside.width)).toBeLessThanOrEqual(1);
+
+    await page.mouse.move(startX + 64, startY, { steps: 4 });
+    await page.mouse.up();
+    const widthAfterDrag = await page.evaluate(
+      () => document.querySelector("aside.filter-aside")!.getBoundingClientRect().width
+    );
+    expect(Math.abs(widthAfterDrag - (geometry.aside.width + 64))).toBeLessThanOrEqual(2);
+
+    // Dragging past max width and releasing outside the gutter clears the highlight.
+    const clampedStart = await handle.boundingBox();
+    expect(clampedStart).not.toBeNull();
+    await page.mouse.move(
+      clampedStart!.x + clampedStart!.width / 2,
+      clampedStart!.y + clampedStart!.height / 2
+    );
+    await page.mouse.down();
+    await page.mouse.move(clampedStart!.x + 400, clampedStart!.y + clampedStart!.height / 2, {
+      steps: 4,
+    });
+    await page.mouse.up();
+    const afterClampedRelease = await page.evaluate(() => {
+      const asideEl = document.querySelector("aside.filter-aside")!;
+      const handleEl = document.querySelector(
+        '[role="separator"][aria-label="Resize filters sidebar"]'
+      )!;
+      return {
+        width: asideEl.getBoundingClientRect().width,
+        indicatorOpacity: (handleEl.querySelector("span") as HTMLElement | null)?.style.opacity,
+      };
+    });
+    expect(Math.abs(afterClampedRelease.width - 480)).toBeLessThanOrEqual(1);
+    expect(afterClampedRelease.indicatorOpacity).toBe("0");
+
+    // Double-click resets back to the default width.
+    await handle.dblclick();
+    const widthAfterReset = await page.evaluate(
+      () => document.querySelector("aside.filter-aside")!.getBoundingClientRect().width
+    );
+    expect(Math.abs(widthAfterReset - 256)).toBeLessThanOrEqual(1);
   });
 });

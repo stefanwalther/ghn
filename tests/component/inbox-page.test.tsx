@@ -1728,7 +1728,7 @@ describe("inbox screen", () => {
     expect(line()).toBe("0");
   });
 
-  test("dragging the separator resizes and double-click resets the width", async () => {
+  test("dragging the separator resizes by pointer delta without jumping and double-click resets the width", async () => {
     installFetch();
     const originalCapture = window.HTMLElement.prototype.setPointerCapture;
     window.HTMLElement.prototype.setPointerCapture = vi.fn();
@@ -1736,14 +1736,78 @@ describe("inbox screen", () => {
       renderWithQuery(<InboxPage />);
       await screen.findByText("Fix flaky login redirect");
 
+      const aside = screen.getByRole("complementary", { name: "Inbox filters" });
+      const scroller = aside.querySelector("[data-sidebar-scroll]");
       const handle = screen.getByRole("separator", { name: "Resize filters sidebar" });
-      // happy-dom reports a zero rect, so the width lands on the pointer x.
-      fireEvent.pointerDown(handle, { clientX: 300 });
-      fireEvent.pointerMove(handle, { clientX: 500 });
-      fireEvent.pointerUp(handle);
+      const line = () => handle.querySelector("span")?.style.opacity ?? null;
 
+      expect(scroller).not.toBeNull();
+      expect(scroller).toHaveClass("subtle-scrollbar");
+      expect(scroller?.contains(handle)).toBe(false);
+
+      fireEvent.mouseOver(handle);
+      expect(line()).toBe("1");
+
+      // Secondary button press does not start a resize drag.
+      fireEvent.pointerDown(handle, { button: 2, clientX: 300 });
+      expect(handle).not.toHaveAttribute("data-resizing");
+
+      // Grabbing anywhere in the gutter keeps the current width until moved.
+      fireEvent.pointerDown(handle, { button: 0, clientX: 300 });
+      expect(sidebarWidth()).toBe("256px");
+      expect(handle).toHaveAttribute("data-resizing", "true");
+      expect(document.body.style.userSelect).toBe("none");
+      expect(document.body.style.cursor).toBe("ew-resize");
+
+      fireEvent.pointerMove(handle, { clientX: 380 });
+      expect(sidebarWidth()).toBe("336px");
+
+      fireEvent.pointerMove(handle, { clientX: 600 });
+      expect(sidebarWidth()).toBe("480px");
+
+      fireEvent.pointerUp(handle);
       expect(sidebarWidth()).toBe("480px");
       expect(localStorage.getItem("ghn:filter-width")).toBe("480");
+      expect(handle).not.toHaveAttribute("data-resizing");
+      expect(document.body.style.userSelect).toBe("");
+      expect(document.body.style.cursor).toBe("");
+      // Still hovered after release, so the indicator remains visible.
+      expect(line()).toBe("1");
+
+      // Dragging off the handle keeps the line visible until release, then hides it.
+      fireEvent.pointerDown(handle, { button: 0, clientX: 480 });
+      fireEvent.mouseOut(handle);
+      expect(line()).toBe("1");
+      fireEvent.pointerMove(handle, { clientX: 400 });
+      expect(sidebarWidth()).toBe("400px");
+      fireEvent.pointerUp(handle);
+      expect(line()).toBe("0");
+
+      // Releasing outside a real layout rect or canceling clears hover state.
+      const rectSpy = vi.spyOn(handle, "getBoundingClientRect").mockReturnValue({
+        left: 400,
+        right: 416,
+        top: 0,
+        bottom: 400,
+        width: 16,
+        height: 400,
+        x: 400,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      try {
+        fireEvent.mouseOver(handle);
+        fireEvent.pointerDown(handle, { button: 0, clientX: 408, clientY: 100 });
+        fireEvent.pointerUp(handle, { clientX: 600, clientY: 100 });
+        expect(line()).toBe("0");
+
+        fireEvent.mouseOver(handle);
+        fireEvent.pointerDown(handle, { button: 0, clientX: 408, clientY: 100 });
+        fireEvent.pointerCancel(handle);
+        expect(line()).toBe("0");
+      } finally {
+        rectSpy.mockRestore();
+      }
 
       fireEvent.doubleClick(handle);
       expect(sidebarWidth()).toBe("256px");

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
-import { and, eq, inArray } from "drizzle-orm";
-import { mutedSubjects, notifications, writebackQueue } from "@/db/schema";
+import { and, eq, inArray, isNotNull, lte, sql } from "drizzle-orm";
+import { mutedSubjects, notifications, repositories, writebackQueue } from "@/db/schema";
 import {
   validateBulkInput,
   validateBulkRepoInput,
@@ -53,13 +53,32 @@ async function commitAndPushLater(
   ids: string[],
   action: WritebackAction,
   extra: Record<string, unknown>,
-  mutes: Array<{ repositoryId: string; subject: string }> = []
+  mutes: Array<{ repositoryId: string; subject: string }> = [],
+  affectedRepoIds: string[] = []
 ) {
   const now = nowMs();
   writeTransaction(db, (tx) => {
     updateChunked(tx, ids, LOCAL_CHANGE[action]);
     for (const mute of mutes) {
       tx.insert(mutedSubjects).values(mute).onConflictDoNothing().run();
+    }
+    // Once a repository's last open notification is finished, clear any
+    // expired snooze so future activity days later does not revive a stale
+    // Woke indicator. Active future snoozes stay untouched.
+    if ((action === "done" || action === "unsubscribe") && affectedRepoIds.length > 0) {
+      for (const chunk of chunkIds(affectedRepoIds)) {
+        tx.update(repositories)
+          .set({ snoozedUntil: null })
+          .where(
+            and(
+              inArray(repositories.id, chunk),
+              isNotNull(repositories.snoozedUntil),
+              lte(repositories.snoozedUntil, now),
+              sql`NOT EXISTS (SELECT 1 FROM ${notifications} WHERE ${notifications.repositoryId} = ${repositories.id} AND ${notifications.isDone} = 0)`
+            )
+          )
+          .run();
+      }
     }
     enqueueWritebacksSync(tx, ids, action, null, now);
   });
@@ -136,7 +155,7 @@ async function repoWide(
 ) {
   const ids = await actionableIds(db, repositoryIds, action, scope);
   if (ids.length === 0) return NextResponse.json({ updated: 0, action, ...extra });
-  return commitAndPushLater(db, ids, action, extra);
+  return commitAndPushLater(db, ids, action, extra, [], repositoryIds);
 }
 
 function hasKey(body: unknown, key: string): body is Record<string, unknown> {
@@ -217,6 +236,8 @@ export async function POST(request: Request) {
     return NextResponse.json({ updated: ids.length, action });
   }
 
+  const affectedRepoIds = [...new Set(existing.map((n) => n.repositoryId))];
+
   if (action === "unsubscribe") {
     const mutes = new Map(
       existing.map((n) => [
@@ -224,8 +245,8 @@ export async function POST(request: Request) {
         { repositoryId: n.repositoryId, subject: n.subject },
       ])
     );
-    return commitAndPushLater(db, ids, "unsubscribe", {}, [...mutes.values()]);
+    return commitAndPushLater(db, ids, "unsubscribe", {}, [...mutes.values()], affectedRepoIds);
   }
 
-  return commitAndPushLater(db, ids, action as "done" | "read", {});
+  return commitAndPushLater(db, ids, action as "done" | "read", {}, [], affectedRepoIds);
 }

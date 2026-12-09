@@ -5,7 +5,8 @@ import { ErrorRepositories, LoadingRepositories } from "@/components/inbox/empty
 import { Button } from "@/components/ui/button";
 import { RepoList } from "@/components/repos/repo-list";
 import { useRepositories, useUpdateRepository } from "@/lib/queries";
-import { snoozePresets } from "@/lib/snooze";
+import { nextSnoozeWakeAt, snoozePresets } from "@/lib/snooze";
+import { useSnoozeWakeTimer } from "@/lib/use-snooze-wake";
 import { useStableCallback } from "@/lib/use-stable-callback";
 
 export default function ReposPage() {
@@ -82,6 +83,15 @@ export default function ReposPage() {
     [reposQuery.data]
   );
 
+  const serverNow = reposQuery.data?.now;
+  const nextWakeAt = React.useMemo(
+    () => nextSnoozeWakeAt(repos.map((r) => r.snoozedUntil), serverNow ?? Date.now()),
+    [repos, serverNow]
+  );
+  useSnoozeWakeTimer(nextWakeAt, serverNow, () => {
+    void reposQuery.refetch();
+  });
+
   async function setRhythm(id: string, rhythm: string) {
     setNotice(null);
     try {
@@ -100,6 +110,15 @@ export default function ReposPage() {
     }
   }
 
+  async function dismissWoke(id: string) {
+    setNotice(null);
+    try {
+      await updateRepo.mutateAsync({ id, patch: { dismissWoke: true } });
+    } catch {
+      setNotice("Dismiss Woke failed. Previous setting restored.");
+    }
+  }
+
   async function setPinned(id: string, pinned: boolean) {
     const repoName = repos.find((r) => r.id === id)?.fullName ?? id;
     pendingFocusRef.current = { fullName: repoName };
@@ -114,6 +133,7 @@ export default function ReposPage() {
   // Stable handlers so the memoized rows skip unrelated page renders.
   const onRhythm = useStableCallback(setRhythm);
   const onSnooze = useStableCallback(setSnooze);
+  const onDismissWoke = useStableCallback(dismissWoke);
   const onPin = useStableCallback(setPinned);
 
   return (
@@ -177,6 +197,7 @@ export default function ReposPage() {
             presets={presets}
             onRhythm={onRhythm}
             onSnooze={onSnooze}
+            onDismissWoke={onDismissWoke}
             onPin={onPin}
             busy={busy}
             focusTarget={pendingFocusRef}
@@ -193,6 +214,7 @@ export default function ReposPage() {
           presets={presets}
           onRhythm={onRhythm}
           onSnooze={onSnooze}
+          onDismissWoke={onDismissWoke}
           onPin={onPin}
           busy={busy}
           focusTarget={pendingFocusRef}

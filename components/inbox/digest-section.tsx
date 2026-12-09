@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Collapsible } from "@/components/ui/collapsible";
 import { SyncSpinner } from "@/components/ui/sync-spinner";
 import { RepoSnoozeMenu } from "@/components/inbox/repo-snooze-menu";
+import { WokeIndicator } from "@/components/woke-indicator";
 
 export interface DigestGroup {
   repositoryId: string;
@@ -17,12 +18,15 @@ export interface DigestGroup {
   unreadCount?: number;
   isSnoozed?: boolean;
   snoozeLabel?: string;
+  isWoke?: boolean;
+  wokeAt?: number | null;
 }
 
 /** Collapsed quiet-digest repositories waiting for their due date. */
 export function DigestSection({
   groups,
   onSnooze,
+  onDismissWoke,
   snoozeDisabled,
   onRhythm,
   rhythmDisabled,
@@ -37,6 +41,7 @@ export function DigestSection({
 }: {
   groups: DigestGroup[];
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
+  onDismissWoke?: (id: string) => void;
   snoozeDisabled?: boolean;
   onRhythm?: (id: string, rhythm: string) => void;
   rhythmDisabled?: boolean;
@@ -63,6 +68,7 @@ export function DigestSection({
           key={g.repositoryId}
           group={g}
           onSnooze={onSnooze}
+          onDismissWoke={onDismissWoke}
           snoozeDisabled={snoozeDisabled}
           onRhythm={onRhythm}
           rhythmDisabled={rhythmDisabled}
@@ -84,6 +90,7 @@ export function DigestSection({
 function DigestRow({
   group: g,
   onSnooze,
+  onDismissWoke,
   snoozeDisabled,
   onRhythm,
   rhythmDisabled,
@@ -98,6 +105,7 @@ function DigestRow({
 }: {
   group: DigestGroup;
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
+  onDismissWoke?: (id: string) => void;
   snoozeDisabled?: boolean;
   onRhythm?: (id: string, rhythm: string) => void;
   rhythmDisabled?: boolean;
@@ -143,6 +151,13 @@ function DigestRow({
               ) : null}
               <Badge variant="muted">{g.pendingCount} pending</Badge>
               <Badge variant="muted">{g.rhythm}</Badge>
+              {g.isWoke ? (
+                <WokeIndicator
+                  variant="badge"
+                  repoName={g.repositoryName}
+                  wokeAt={g.wokeAt}
+                />
+              ) : null}
               <span className="text-xs text-muted-foreground">
                 {g.isSnoozed ? `snoozed until ${g.snoozeLabel}` : `due ${g.nextDueLabel}`}
               </span>
@@ -162,8 +177,10 @@ function DigestRow({
             repoId={g.repositoryId}
             fullName={g.repositoryName}
             isSnoozed={g.isSnoozed ?? false}
+            isWoke={g.isWoke}
             disabled={snoozeDisabled}
             onSnooze={onSnooze}
+            onDismissWoke={onDismissWoke}
             currentRhythm={g.rhythm}
             onRhythm={onRhythm}
             rhythmDisabled={rhythmDisabled ?? snoozeDisabled}

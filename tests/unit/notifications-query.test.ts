@@ -20,7 +20,7 @@ import {
   readInboxPage,
   type InboxPage,
 } from "@/lib/notifications-query";
-import { isSnoozed } from "@/lib/snooze";
+import { isSnoozed, isWoke, wokeAtOf } from "@/lib/snooze";
 import type { InboxFilters, StateFilter } from "@/lib/view-state";
 import { createMemoryDb, type TestDb } from "../support/db-client.node";
 
@@ -256,6 +256,8 @@ function reference(rows: Row[], filters: InboxFilters, now: number) {
       pending: visible.filter((r) => r.isDone === 0).length,
       unread: visible.filter((r) => r.isRead === 0).length,
       isSnoozed: isSnoozed(repo.snoozedUntil ?? null, now),
+      isWoke: isWoke(repo.snoozedUntil ?? null, now),
+      wokeAt: wokeAtOf(repo.snoozedUntil ?? null, now),
     };
   });
 
@@ -313,13 +315,15 @@ async function expectParity(filters: InboxFilters) {
   expect(first.totalCount).toBe(expected.totalCount);
   expect(first.facets.types.map((t) => ({ value: t.value, count: t.count }))).toEqual(expected.types);
   expect(
-    first.facets.repos.map(({ id, main, quiet, pending, unread, isSnoozed }) => ({
+    first.facets.repos.map(({ id, main, quiet, pending, unread, isSnoozed, isWoke, wokeAt }) => ({
       id,
       main,
       quiet,
       pending,
       unread,
       isSnoozed,
+      isWoke,
+      wokeAt,
     }))
   ).toEqual(expected.repos);
   expect(
@@ -427,6 +431,10 @@ describe("a main flow row", () => {
         repo !== undefined &&
         (repo.rhythm !== "immediate" || repo.id === "imm-promoted");
       expect(item.dueLabel).toBe(digest ? "Digest due" : null);
+      const expectedWokeAt =
+        item.isDone === 0 && repo !== undefined ? wokeAtOf(repo.snoozedUntil ?? null, NOW) : null;
+      expect(item.isWoke).toBe(expectedWokeAt !== null);
+      expect(item.wokeAt).toBe(expectedWokeAt);
       expect(item.repositoryName).toBe(repo ? repo.fullName : GHOST);
     }
   });
