@@ -27,7 +27,25 @@ Expected: all targeted tests pass with zero leaked timers or open listeners.
 
 ## Manual end-to-end validation scenarios
 
-Start the built app locally (`make build && make start`, or `make dev`) and open the browser:
+Start the offline GitHub stand-in and seed an isolated temporary SQLite database before launching the app so manual triage actions never touch real GitHub notifications or your live database (matching `playwright.config.ts`):
+
+```bash
+# Terminal 1: start the offline GitHub stand-in
+STANDIN_PORT=21221 STANDIN_TOKEN=e2e-stand-in-token GHN_NOW=2026-01-15T12:00:00Z \
+  bun run tests/support/stand-in-server.ts
+
+# Terminal 2: seed an isolated temp database and launch the app against the stand-in
+GHN_DB_PATH=/tmp/ghn-manual-e2e/e2e.db GHN_NOW=2026-01-15T12:00:00Z \
+  bun run scripts/e2e-reset.ts
+
+GHN_DB_PATH=/tmp/ghn-manual-e2e/e2e.db \
+GHN_TOKEN=e2e-stand-in-token \
+GHN_API_BASE=http://127.0.0.1:21221 \
+GHN_NOW=2026-01-15T12:00:00Z \
+  make dev
+```
+
+Or build first (`make build`) and run `bun run start` with the same `GHN_DB_PATH`, `GHN_TOKEN`, `GHN_API_BASE`, and `GHN_NOW` variables, then open the browser:
 
 1. **Dormant when disabled (US3 / SC-005)**:
    - Open DevTools Network tab on `/` and `/event-queue` while `Event queue` is off in `/settings`.
