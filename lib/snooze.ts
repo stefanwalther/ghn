@@ -97,6 +97,33 @@ export function isSnoozed(snoozedUntil: number | null, now: number): boolean {
   return snoozedUntil != null && now < snoozedUntil;
 }
 
+/**
+ * True when a repository was snoozed and its wake time has arrived without
+ * being manually unsnoozed or dismissed.
+ */
+export function isWoke(snoozedUntil: number | null, now: number): boolean {
+  return snoozedUntil != null && snoozedUntil <= now;
+}
+
+/** The timestamp when a snoozed repository woke up, or null if not woke. */
+export function wokeAtOf(snoozedUntil: number | null, now: number): number | null {
+  return isWoke(snoozedUntil, now) ? (snoozedUntil as number) : null;
+}
+
+/** Earliest future snooze deadline among the given timestamps, or null. */
+export function nextSnoozeWakeAt(
+  snoozedUntils: Iterable<number | null | undefined>,
+  now: number
+): number | null {
+  let earliest: number | null = null;
+  for (const ts of snoozedUntils) {
+    if (ts != null && ts > now && (earliest === null || ts < earliest)) {
+      earliest = ts;
+    }
+  }
+  return earliest;
+}
+
 export function formatSnoozeUntil(snoozedUntil: number | null, now: number): string {
   if (!isSnoozed(snoozedUntil, now)) return "Not snoozed";
   const ts = snoozedUntil as number;
@@ -107,4 +134,16 @@ export function formatSnoozeUntil(snoozedUntil: number | null, now: number): str
   if (dayDiff <= 0) return `Today ${time}`;
   if (dayDiff === 1) return `Tomorrow ${time}`;
   return `${formatWeekday(ts)} ${time}`;
+}
+
+/** Human-readable wake time for tooltips, e.g. "Today 09:00", "Yesterday 18:00". */
+export function formatWokeSince(wokeAt: number | null, now: number): string | null {
+  if (wokeAt == null) return null;
+  const time = formatTime(wokeAt);
+  const startOfToday = new Date(now).setHours(0, 0, 0, 0);
+  const startOfTs = new Date(wokeAt).setHours(0, 0, 0, 0);
+  const dayDiff = Math.round((startOfTs - startOfToday) / (24 * 3600 * 1000));
+  if (dayDiff === 0) return `Today ${time}`;
+  if (dayDiff === -1) return `Yesterday ${time}`;
+  return `${formatMonthDay(wokeAt)} ${time}`;
 }

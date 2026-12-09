@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
+import { WokeIndicator } from "@/components/woke-indicator";
 import type { SnoozePreset } from "@/lib/snooze";
 
 export interface RepoRowData {
@@ -18,6 +19,8 @@ export interface RepoRowData {
   snoozedUntil: number | null;
   isSnoozed: boolean;
   snoozeLabel: string;
+  isWoke?: boolean;
+  wokeAt?: number | null;
   pinned: boolean;
 }
 
@@ -37,6 +40,7 @@ export const RepoRow = React.memo(function RepoRow({
   presets,
   onRhythm,
   onSnooze,
+  onDismissWoke,
   onPin,
   busy,
 }: {
@@ -44,6 +48,7 @@ export const RepoRow = React.memo(function RepoRow({
   presets: SnoozePreset[];
   onRhythm: (id: string, rhythm: string) => void;
   onSnooze: (id: string, snoozedUntil: number | null) => void;
+  onDismissWoke?: (id: string) => void;
   onPin: (id: string, pinned: boolean) => void;
   busy: boolean;
 }) {
@@ -82,6 +87,15 @@ export const RepoRow = React.memo(function RepoRow({
           <Badge variant="muted">{repo.pendingCount} pending</Badge>
           {repo.pinned ? <Badge variant="accent">Pinned</Badge> : null}
           {repo.isSnoozed ? <Badge variant="accent">Snoozed until {repo.snoozeLabel}</Badge> : null}
+          {repo.isWoke ? (
+            <WokeIndicator
+              variant="badge"
+              repoName={repo.fullName}
+              wokeAt={repo.wokeAt}
+              disabled={busy}
+              onDismiss={onDismissWoke ? () => onDismissWoke(repo.id) : undefined}
+            />
+          ) : null}
           {repo.unreachable ? (
             <HintTooltip label="GitHub no longer returns this repository (renamed, deleted, or access lost). Cached items stay readable.">
               <span className="inline-flex">

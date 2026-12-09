@@ -30,9 +30,15 @@ import {
 import { reasonTone, type InboxItem } from "@/components/inbox/notification-list";
 import type { ItemMenuAction } from "@/components/inbox/item-menu";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
+import { WokeIndicator } from "@/components/woke-indicator";
+import { formatSubjectWithPrNumber, parsePullNumber } from "@/lib/subject-number";
 
 function TitleLink({ item }: { item: InboxItem }) {
   const [active, setActive] = React.useState(false);
+  const { title, numberSuffix } = formatSubjectWithPrNumber(
+    item.subject,
+    parsePullNumber(item)
+  );
   return (
     <HintTooltip label={`Open source for ${item.subject} in a new window`}>
       <a
@@ -41,18 +47,25 @@ function TitleLink({ item }: { item: InboxItem }) {
         rel="noopener noreferrer"
         aria-label={`Open source for ${item.subject}`}
         onClick={() => saveLastOpened(item.id)}
-      onMouseEnter={() => setActive(true)}
-      onMouseLeave={() => setActive(false)}
-      onFocus={() => setActive(true)}
-      onBlur={() => setActive(false)}
-      style={{ textDecoration: active ? "underline" : "none" }}
-      className="cursor-pointer rounded-sm transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      {item.subject}{" "}
-      <ExternalLink
-        aria-hidden
-        style={{ display: "inline-block", verticalAlign: "middle", width: "1rem", height: "1rem" }}
-      />
+        onMouseEnter={() => setActive(true)}
+        onMouseLeave={() => setActive(false)}
+        onFocus={() => setActive(true)}
+        onBlur={() => setActive(false)}
+        style={{ textDecoration: active ? "underline" : "none" }}
+        className="cursor-pointer rounded-sm transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {title}{" "}
+        <span className="whitespace-nowrap">
+          {numberSuffix ? (
+            <span className="mr-1.5 font-mono text-sm font-normal tabular-nums text-muted-foreground">
+              {numberSuffix}
+            </span>
+          ) : null}
+          <ExternalLink
+            aria-hidden
+            style={{ display: "inline-block", verticalAlign: "middle", width: "1rem", height: "1rem" }}
+          />
+        </span>
       </a>
     </HintTooltip>
   );
@@ -75,6 +88,7 @@ export const ItemDrawer = React.memo(function ItemDrawer({
   syncing,
   onClose,
   onAction,
+  onDismissWoke,
   onPrev,
   onNext,
   hasPrev,
@@ -87,6 +101,7 @@ export const ItemDrawer = React.memo(function ItemDrawer({
   syncing?: boolean;
   onClose: () => void;
   onAction: (item: InboxItem, action: ItemMenuAction) => void;
+  onDismissWoke?: (repositoryId: string) => void;
   onPrev?: () => void;
   onNext?: () => void;
   hasPrev?: boolean;
@@ -291,6 +306,14 @@ export const ItemDrawer = React.memo(function ItemDrawer({
             );
           })()}
           {content?.draft === true ? <Badge variant="secondary">draft</Badge> : null}
+          {item.isWoke ? (
+            <WokeIndicator
+              variant="badge"
+              repoName={item.repositoryName}
+              wokeAt={item.wokeAt}
+              onDismiss={onDismissWoke ? () => onDismissWoke(item.repositoryId) : undefined}
+            />
+          ) : null}
           {content?.checks ? (
             <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <span

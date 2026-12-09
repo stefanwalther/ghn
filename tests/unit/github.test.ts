@@ -661,3 +661,72 @@ describe("resolveSubject snapshots", () => {
     }
   });
 });
+
+describe("listRepoNotifications", () => {
+  test("lists every page for one repository without conditional headers or since", async () => {
+    const seen: Array<{ path: string; search: string; ifModifiedSince: string | null }> = [];
+    const server = await serve((req) => {
+      const url = new URL(req.url);
+      seen.push({
+        path: url.pathname,
+        search: url.search,
+        ifModifiedSince: req.headers.get("if-modified-since"),
+      });
+      const page = url.searchParams.get("page") ?? "1";
+      if (page === "1") {
+        return new Response(
+          JSON.stringify([
+            {
+              id: "r_1",
+              unread: true,
+              reason: "mention",
+              updated_at: "2026-10-18T10:00:00Z",
+              subject: { title: "First", type: "Issue", url: "" },
+              repository: { full_name: "acme/web", html_url: "https://github.com/acme/web", owner: { login: "acme" } },
+              url: "",
+            },
+          ]),
+          {
+            headers: {
+              "Content-Type": "application/json",
+              Link: `<${server.url}/repos/acme/web/notifications?all=true&per_page=50&page=2>; rel="next"`,
+            },
+          }
+        );
+      }
+      return Response.json([
+        {
+          id: "r_2",
+          unread: false,
+          reason: "subscribed",
+          updated_at: "2026-10-18T09:00:00Z",
+          subject: { title: "Second", type: "PullRequest", url: "" },
+          repository: { full_name: "acme/web", html_url: "https://github.com/acme/web", owner: { login: "acme" } },
+          url: "",
+        },
+      ]);
+    });
+    const prior = process.env.GHN_API_BASE;
+    process.env.GHN_API_BASE = server.url;
+    try {
+      const { listRepoNotifications } = await import("@/lib/github");
+      const result = await listRepoNotifications("token", "acme/web");
+      expect(result.ok).toBe(true);
+      expect(result.data?.threads.map((t) => t.id)).toEqual(["r_1", "r_2"]);
+      expect(seen).toEqual([
+        { path: "/repos/acme/web/notifications", search: "?all=true&per_page=50", ifModifiedSince: null },
+        { path: "/repos/acme/web/notifications", search: "?all=true&per_page=50&page=2", ifModifiedSince: null },
+      ]);
+    } finally {
+      if (prior === undefined) delete process.env.GHN_API_BASE;
+      else process.env.GHN_API_BASE = prior;
+      await server.stop(true);
+    }
+  });
+
+  test("rejects a malformed repository name without calling the network", async () => {
+    const { listRepoNotifications } = await import("@/lib/github");
+    const result = await listRepoNotifications("token", "not-a-repo");
+    expect(result).toEqual({ ok: false, reason: "unknown", status: 400 });
+  });
+});

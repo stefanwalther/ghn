@@ -309,25 +309,21 @@ export interface ListNotificationsResult {
   pollIntervalSecs: number;
 }
 
-export async function listNotifications(
+async function listNotificationsAt(
   token: string,
-  opts: { since?: string | null; ifModifiedSince?: string | null; full?: boolean }
+  initialUrl: string,
+  ifModifiedSince?: string | null
 ): Promise<GhResult<ListNotificationsResult>> {
   try {
-    const params = new URLSearchParams({
-      all: "true",
-      per_page: "50",
-    });
-    if (!opts.full && opts.since) params.set("since", opts.since);
-    let url: string | null = `${apiBase()}/notifications?${params.toString()}`;
+    let url: string | null = initialUrl;
     const threads: GhThread[] = [];
     let lastModified: string | null = null;
     let pollIntervalSecs = 60;
     let firstPage = true;
     while (url) {
       const headers: Record<string, string> = baseHeaders(token);
-      if (firstPage && opts.ifModifiedSince) {
-        headers["If-Modified-Since"] = opts.ifModifiedSince;
+      if (firstPage && ifModifiedSince) {
+        headers["If-Modified-Since"] = ifModifiedSince;
       }
       const res = await fetch(url, { headers, signal: readSignal() });
       if (res.status === 304) {
@@ -336,7 +332,7 @@ export async function listNotifications(
           data: {
             threads: [],
             notModified: true,
-            lastModified: opts.ifModifiedSince ?? null,
+            lastModified: ifModifiedSince ?? null,
             pollIntervalSecs,
           },
         };
@@ -364,6 +360,42 @@ export async function listNotifications(
   } catch {
     return { ok: false, reason: "network" };
   }
+}
+
+export async function listNotifications(
+  token: string,
+  opts: { since?: string | null; ifModifiedSince?: string | null; full?: boolean }
+): Promise<GhResult<ListNotificationsResult>> {
+  const params = new URLSearchParams({
+    all: "true",
+    per_page: "50",
+  });
+  if (!opts.full && opts.since) params.set("since", opts.since);
+  const initialUrl = `${apiBase()}/notifications?${params.toString()}`;
+  return listNotificationsAt(token, initialUrl, opts.full ? null : opts.ifModifiedSince);
+}
+
+/**
+ * Lists every notification thread (read and unread) for a single repository,
+ * omitting `since` and conditional headers so a force sync always reconciles
+ * that repository against GitHub's live state.
+ */
+export async function listRepoNotifications(
+  token: string,
+  fullName: string
+): Promise<GhResult<ListNotificationsResult>> {
+  const parts = fullName.split("/");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return { ok: false, reason: "unknown", status: 400 };
+  }
+  const params = new URLSearchParams({
+    all: "true",
+    per_page: "50",
+  });
+  const owner = encodeURIComponent(parts[0]);
+  const repo = encodeURIComponent(parts[1]);
+  const initialUrl = `${apiBase()}/repos/${owner}/${repo}/notifications?${params.toString()}`;
+  return listNotificationsAt(token, initialUrl, null);
 }
 
 export async function fetchThread(

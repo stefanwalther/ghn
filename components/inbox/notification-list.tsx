@@ -18,6 +18,8 @@ import {
   type ItemMenuRequest,
 } from "@/components/inbox/item-menu";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
+import { WokeIndicator } from "@/components/woke-indicator";
+import { formatSubjectWithPrNumber, parsePullNumber } from "@/lib/subject-number";
 import { useWindowRows } from "@/lib/use-window-rows";
 
 export interface InboxItem {
@@ -36,6 +38,8 @@ export interface InboxItem {
   sourceUrl: string;
   due: boolean;
   dueLabel: string | null;
+  isWoke?: boolean;
+  wokeAt?: number | null;
 }
 
 const FAILURE_REASONS = new Set(["action_failed", "ci_failed"]);
@@ -167,6 +171,7 @@ export function NotificationList({
   onQuickSelect,
   onMenuAction,
   onOpen,
+  onDismissWoke,
   onReachRow,
   hideToolbar,
   ref,
@@ -183,6 +188,7 @@ export function NotificationList({
   onQuickSelect: (reason: string) => void;
   onMenuAction: (item: InboxItem, action: ItemMenuAction) => void;
   onOpen: (item: InboxItem) => void;
+  onDismissWoke?: (repositoryId: string) => void;
   /** Reports the last row the list renders whenever it changes. */
   onReachRow?: (index: number) => void;
   hideToolbar?: boolean;
@@ -295,6 +301,7 @@ export function NotificationList({
       menuOpen={menu?.itemId === item.id}
       onToggle={onToggle}
       onOpen={onOpen}
+      onDismissWoke={onDismissWoke}
       onOpenMenu={openMenu}
       onToggleMenu={toggleMenu}
     />
@@ -351,6 +358,7 @@ const NotificationRow = React.memo(function NotificationRow({
   menuOpen,
   onToggle,
   onOpen,
+  onDismissWoke,
   onOpenMenu,
   onToggleMenu,
 }: {
@@ -365,6 +373,7 @@ const NotificationRow = React.memo(function NotificationRow({
   menuOpen: boolean;
   onToggle: (id: string) => void;
   onOpen: (item: InboxItem) => void;
+  onDismissWoke?: (repositoryId: string) => void;
   onOpenMenu: OpenMenu;
   onToggleMenu: (item: InboxItem, triggerEl: HTMLButtonElement) => void;
 }) {
@@ -376,6 +385,10 @@ const NotificationRow = React.memo(function NotificationRow({
     subjectState: item.subjectState ?? null,
   });
   const tone = merged ? "merged" : closed ? "secondary" : reasonTone(item.reason);
+  const { title, numberSuffix } = formatSubjectWithPrNumber(
+    item.subject,
+    parsePullNumber(item)
+  );
   const virtual = start !== undefined;
   return (
     <li
@@ -457,6 +470,14 @@ const NotificationRow = React.memo(function NotificationRow({
             {merged ? "merged" : closed ? "closed" : item.reason.replace("_", " ")}
           </Badge>
           {item.dueLabel ? <Badge variant="accent">{item.dueLabel}</Badge> : null}
+          {item.isWoke ? (
+            <WokeIndicator
+              variant="badge"
+              repoName={item.repositoryName}
+              wokeAt={item.wokeAt}
+              onDismiss={onDismissWoke ? () => onDismissWoke(item.repositoryId) : undefined}
+            />
+          ) : null}
           {item.localUnread ? (
             <HintTooltip label="Unread is local only; GitHub has no mark-unread endpoint">
               <span className="cursor-help text-xs text-muted-foreground underline decoration-dotted underline-offset-2">
@@ -468,7 +489,14 @@ const NotificationRow = React.memo(function NotificationRow({
             {ageLabel(item.createdAt)}
           </span>
         </div>
-        <p className="mt-1 truncate text-sm font-medium">{item.subject}</p>
+        <p className="mt-1 flex min-w-0 items-baseline gap-1.5 text-sm font-medium">
+          <span className="min-w-0 truncate">{title}</span>
+          {numberSuffix ? (
+            <span className="shrink-0 font-mono text-xs font-normal tabular-nums text-muted-foreground">
+              {numberSuffix}
+            </span>
+          ) : null}
+        </p>
       </div>
       <div className="flex shrink-0 items-start" onClick={(e) => e.stopPropagation()}>
         {syncing ? (

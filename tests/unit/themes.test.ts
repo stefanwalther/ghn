@@ -31,6 +31,7 @@ const REQUIRED_VARS = [
   "--destructive",
   "--destructive-foreground",
   "--merged",
+  "--woke",
 ];
 
 describe("theme registry", () => {
