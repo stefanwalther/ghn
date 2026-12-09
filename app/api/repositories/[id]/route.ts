@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { repositories } from "@/db/schema";
 import { computeNextDueAt, formatDueDate, type Rhythm } from "@/lib/digest";
-import { formatSnoozeUntil, isSnoozed } from "@/lib/snooze";
+import { formatSnoozeUntil, isSnoozed, isWoke, wokeAtOf } from "@/lib/snooze";
 
 const RHYTHMS: Rhythm[] = ["immediate", "weekly", "biweekly", "monthly"];
 
@@ -19,6 +19,7 @@ export async function PATCH(
   const rhythm: unknown = body?.rhythm;
   const snoozedUntil: unknown = body?.snoozedUntil;
   const pinned: unknown = body?.pinned;
+  const dismissWoke: unknown = body?.dismissWoke;
   const now = nowMs();
   if (rhythm !== undefined && (typeof rhythm !== "string" || !(RHYTHMS as string[]).includes(rhythm))) {
     return NextResponse.json(
@@ -32,6 +33,12 @@ export async function PATCH(
       { status: 400 }
     );
   }
+  if (typeof dismissWoke !== "undefined" && typeof dismissWoke !== "boolean") {
+    return NextResponse.json(
+      { error: "`dismissWoke` must be a boolean" },
+      { status: 400 }
+    );
+  }
   if (
     snoozedUntil !== undefined &&
     snoozedUntil !== null &&
@@ -42,7 +49,12 @@ export async function PATCH(
       { status: 400 }
     );
   }
-  if (rhythm === undefined && snoozedUntil === undefined && pinned === undefined) {
+  if (
+    rhythm === undefined &&
+    snoozedUntil === undefined &&
+    pinned === undefined &&
+    dismissWoke !== true
+  ) {
     return NextResponse.json({ error: "nothing to update" }, { status: 400 });
   }
   const rows = await db.select().from(repositories).where(eq(repositories.id, id));
@@ -63,7 +75,7 @@ export async function PATCH(
     rhythm?: Rhythm;
     nextDueAt?: number | null;
     lastPromotedAt?: number | null;
-    snoozedUntil?: number | null;
+    snoozedUntil?: number | null | SQL<number | null>;
     pinned?: number;
   } = {};
   if (rhythm !== undefined) update.rhythm = rhythm as Rhythm;
@@ -73,6 +85,10 @@ export async function PATCH(
   }
   if (snoozedUntil !== undefined) {
     update.snoozedUntil = snoozedUntil as number | null;
+  } else if (dismissWoke === true) {
+    // Clear only an already-expired snooze so a stale dismiss can never
+    // cancel a newer future snooze saved concurrently.
+    update.snoozedUntil = sql<number | null>`CASE WHEN ${repositories.snoozedUntil} IS NOT NULL AND ${repositories.snoozedUntil} <= ${now} THEN NULL ELSE ${repositories.snoozedUntil} END`;
   }
   if (pinned !== undefined) update.pinned = pinned ? 1 : 0;
 
@@ -113,6 +129,8 @@ export async function PATCH(
     snoozedUntil: updatedRepo.snoozedUntil,
     isSnoozed: isSnoozed(updatedRepo.snoozedUntil, now),
     snoozeLabel: formatSnoozeUntil(updatedRepo.snoozedUntil, now),
+    isWoke: isWoke(updatedRepo.snoozedUntil, now),
+    wokeAt: wokeAtOf(updatedRepo.snoozedUntil, now),
     pinned: updatedRepo.pinned === 1,
   });
 }

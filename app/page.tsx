@@ -25,6 +25,8 @@ import {
 import { isAltHintKey, isEditableTarget } from "@/lib/shortcuts";
 import { useDialogFocus } from "@/lib/dialog-focus";
 import { hasOpenOverlay } from "@/lib/open-overlays";
+import { nextSnoozeWakeAt } from "@/lib/snooze";
+import { useSnoozeWakeTimer } from "@/lib/use-snooze-wake";
 import { useStableCallback } from "@/lib/use-stable-callback";
 import { replaceInboxUrl } from "@/lib/url-sync";
 import { copyText } from "@/lib/clipboard";
@@ -282,7 +284,19 @@ function InboxView() {
     collapsed.length > 0 &&
     (filters.repos.length === 0 || matchingQuiet.length > 0);
   const typeFacets = notifQuery.data?.facets?.types ?? [];
-  const repoFacets = notifQuery.data?.facets?.repos ?? [];
+  const repoFacets = React.useMemo(
+    () => notifQuery.data?.facets?.repos ?? [],
+    [notifQuery.data]
+  );
+  const serverNow = notifQuery.data?.now;
+  const nextWakeAt = React.useMemo(
+    () => nextSnoozeWakeAt(repoFacets.map((r) => r.snoozedUntil), serverNow ?? Date.now()),
+    [repoFacets, serverNow]
+  );
+  useSnoozeWakeTimer(nextWakeAt, serverNow, () => {
+    void notifQuery.refetch();
+    void client.invalidateQueries({ queryKey: queryKeys.repositories() });
+  });
   const refreshing = notifQuery.isFetching && !notifQuery.isPending;
   const queuedBanner = queuedBannerText(notifQuery.data?.queueDepth ?? 0);
   // Loading means the very first fetch, with nothing to show yet. A filter
@@ -620,6 +634,16 @@ function InboxView() {
     }
   }
 
+  async function dismissWoke(id: string) {
+    setNotice(null);
+    try {
+      await updateRepo.mutateAsync({ id, patch: { dismissWoke: true } });
+      await notifQuery.refetch();
+    } catch {
+      say("Dismiss Woke failed. Previous state restored.");
+    }
+  }
+
   /**
    * Sets a repo rhythm from any repo menu. The server recomputes
    * nextDueAt/lastPromotedAt and the inbox placement, so the refetch
@@ -657,7 +681,7 @@ function InboxView() {
    */
   async function updateReposTogether(
     ids: string[],
-    patch: { snoozedUntil?: number | null; rhythm?: string }
+    patch: { snoozedUntil?: number | null; rhythm?: string; dismissWoke?: boolean }
   ): Promise<{ succeeded: string[]; failed: string[] }> {
     const results = await Promise.allSettled(
       ids.map((id) => updateRepo.mutateAsync({ id, patch, deferRefresh: true }))
@@ -695,6 +719,38 @@ function InboxView() {
         );
       } else {
         say("Snooze failed. Previous setting restored.");
+      }
+    } finally {
+      setPendingRepos((prev) => {
+        const next = new Set(prev);
+        for (const id of fresh) next.delete(id);
+        return next;
+      });
+    }
+  }
+
+  async function bulkDismissWoke(ids: string[]) {
+    const fresh = ids.filter((id) => !pendingRepos.has(id));
+    if (fresh.length === 0) return;
+    setNotice(null);
+    setPendingRepos((prev) => new Set([...prev, ...fresh]));
+    const { succeeded, failed } = await updateReposTogether(fresh, { dismissWoke: true });
+    try {
+      if (succeeded.length > 0) {
+        const okNotice =
+          succeeded.length === 1
+            ? "Woke indicator dismissed."
+            : `Woke indicator dismissed for ${succeeded.length} repositories.`;
+        say(
+          failed.length === 0
+            ? okNotice
+            : `${okNotice} Failed for ${failed
+                .map((id) => repoFacets.find((r) => r.id === id)?.fullName ?? id)
+                .join(", ")}.`,
+          failed.length === 0 ? "info" : "error"
+        );
+      } else {
+        say("Dismiss Woke failed. Previous state restored.");
       }
     } finally {
       setPendingRepos((prev) => {
@@ -1103,6 +1159,7 @@ function InboxView() {
   const onQuickSelect = useStableCallback(quickSelect);
   const onRowMenuAction = useStableCallback(menuAction);
   const onRowOpen = useStableCallback(openDrawer);
+  const onDismissWoke = useStableCallback(dismissWoke);
 
   // Stable handlers so the memoized drawer skips unrelated inbox renders.
   const closeDrawer = useStableCallback(() => setDrawerItem(null));
@@ -1117,7 +1174,12 @@ function InboxView() {
   React.useEffect(() => {
     if (!drawerItem) return;
     const fresh = items.find((i) => i.id === drawerItem.id);
-    if (fresh && (fresh.isRead !== drawerItem.isRead || fresh.subject !== drawerItem.subject)) {
+    if (
+      fresh &&
+      (fresh.isRead !== drawerItem.isRead ||
+        fresh.subject !== drawerItem.subject ||
+        fresh.isWoke !== drawerItem.isWoke)
+    ) {
       setDrawerItem(fresh);
     }
   }, [items, drawerItem]);
@@ -1384,6 +1446,7 @@ function InboxView() {
               repoFilter={repoListFilter}
               onRepoFilterChange={setRepoListFilter}
               onSnooze={snoozeRepo}
+              onDismissWoke={onDismissWoke}
               snoozeDisabled={updateRepo.isPending}
               onRhythm={setRhythm}
               rhythmDisabled={updateRepo.isPending}
@@ -1394,6 +1457,7 @@ function InboxView() {
               markAllReadBusy={markAllReadBusy}
               onCopied={handleRepoCopied}
               onBulkSnooze={bulkSnooze}
+              onBulkDismissWoke={bulkDismissWoke}
               onBulkRhythm={bulkRhythm}
               onBulkDone={bulkDone}
               onBulkRead={bulkRead}
@@ -1619,6 +1683,7 @@ function InboxView() {
           onQuickSelect={onQuickSelect}
           onMenuAction={onRowMenuAction}
           onOpen={onRowOpen}
+          onDismissWoke={onDismissWoke}
           onReachRow={loadMoreNear}
           hideToolbar
         />
@@ -1627,6 +1692,7 @@ function InboxView() {
             <DigestSection
               groups={collapsed}
               onSnooze={snoozeRepo}
+              onDismissWoke={onDismissWoke}
               snoozeDisabled={updateRepo.isPending}
               onRhythm={setRhythm}
               rhythmDisabled={updateRepo.isPending}
@@ -1763,6 +1829,7 @@ function InboxView() {
           syncing={syncingIds.has(drawerItem.id)}
           onClose={closeDrawer}
           onAction={onDrawerAction}
+          onDismissWoke={onDismissWoke}
           onPrev={drawerPrev}
           onNext={drawerNext}
           hasPrev={drawerIdx > 0}

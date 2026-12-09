@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { createPortal } from "react-dom";
-import { CalendarClock, Check, CheckCheck, ChevronDown, ChevronRight, Clock, ExternalLink, Link2, MailOpen, MoreHorizontal } from "lucide-react";
+import { AlarmClock, CalendarClock, Check, CheckCheck, ChevronDown, ChevronRight, Clock, ExternalLink, Link2, MailOpen, MoreHorizontal } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
 import { snoozePresets } from "@/lib/snooze";
@@ -208,8 +208,10 @@ type RepoSnoozeMenuProps = {
   repoId: string;
   fullName: string;
   isSnoozed: boolean;
+  isWoke?: boolean;
   disabled?: boolean;
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
+  onDismissWoke?: (id: string) => void;
   /** Current digest rhythm, shown in the Rhythm row. Omit when unknown. */
   currentRhythm?: string;
   /** Sets the digest rhythm. Omit to hide the Rhythm row. */
@@ -258,7 +260,9 @@ function RepoSnoozePanel({
   repoId,
   fullName,
   isSnoozed,
+  isWoke,
   onSnooze,
+  onDismissWoke,
   currentRhythm,
   onRhythm,
   rhythmDisabled,
@@ -364,7 +368,8 @@ function RepoSnoozePanel({
   function openSubmenu(focusFirst: boolean) {
     const rowRect = snoozeRowRef.current?.getBoundingClientRect();
     if (rowRect) {
-      const height = presets.length * 37 + (isSnoozed ? 45 : 8);
+      const hasExtraRow = isSnoozed || Boolean(isWoke && onDismissWoke);
+      const height = presets.length * 37 + (hasExtraRow ? 45 : 8);
       let top = Math.min(rowRect.top, window.innerHeight - height - MENU_GAP);
       top = Math.max(MENU_GAP, top);
       let left = rowRect.right + 4;
@@ -755,6 +760,19 @@ function RepoSnoozePanel({
                 >
                   <span className="min-w-0 flex-1 truncate">Unsnooze</span>
                 </button>
+              ) : isWoke && onDismissWoke ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={(e) => {
+                    finish(refocusForClick(e));
+                    onDismissWoke(repoId);
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 border-t border-border/40 px-3 py-2 text-left text-sm text-woke transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <AlarmClock className="h-4 w-4 shrink-0" aria-hidden />
+                  <span className="min-w-0 flex-1 truncate">Dismiss Woke</span>
+                </button>
               ) : null}
             </div>,
             document.body
@@ -816,6 +834,7 @@ export interface RepoBulkTarget {
   id: string;
   fullName: string;
   isSnoozed: boolean;
+  isWoke?: boolean;
   rhythm?: string;
 }
 
@@ -894,6 +913,7 @@ type RepoBulkMenuProps = {
   anchorId: string;
   disabled?: boolean;
   onSnooze: (ids: string[], snoozedUntil: number | null) => void;
+  onDismissWoke?: (ids: string[]) => void;
   onRhythm: (ids: string[], rhythm: string) => void;
   rhythmDisabled?: boolean;
   onMarkAllDone: (ids: string[]) => void;
@@ -925,6 +945,7 @@ function RepoBulkPanel({
   anchorId,
   disabled,
   onSnooze,
+  onDismissWoke,
   onRhythm,
   rhythmDisabled,
   onMarkAllDone,
@@ -954,6 +975,7 @@ function RepoBulkPanel({
   const doneable = summary.pending;
   const readable = summary.readable;
   const anySnoozed = summary.snoozed !== "none";
+  const wokeIds = targets.filter((t) => t.isWoke).map((t) => t.id);
   const markAllDoneLabel = `Mark all as done (${doneable})`;
   const markAllReadLabel = `Mark all as read (${readable})`;
   const markAllDoneHint =
@@ -1197,6 +1219,24 @@ function RepoBulkPanel({
                   className="flex w-full cursor-pointer items-center gap-2 border-t border-border/40 px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <span className="min-w-0 flex-1 truncate">Unsnooze all</span>
+                </button>
+              ) : null}
+              {wokeIds.length > 0 && onDismissWoke ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={bulkBusy || disabled}
+                  onClick={(e) => {
+                    if (bulkBusy || disabled) return;
+                    finish(refocusForClick(e));
+                    onDismissWoke(wokeIds);
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 border-t border-border/40 px-3 py-2 text-left text-sm text-woke transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <AlarmClock className="h-4 w-4 shrink-0" aria-hidden />
+                  <span className="min-w-0 flex-1 truncate">
+                    Dismiss Woke ({wokeIds.length})
+                  </span>
                 </button>
               ) : null}
               <p aria-hidden="true" className="px-3 pt-1.5 pb-0.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">

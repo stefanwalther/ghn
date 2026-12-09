@@ -35,6 +35,13 @@ and settings reuse the same states but do not redefine them.
   now. Done state untouched.
 - Snooze: hide a repo until a timestamp without changing rhythm. This is
   the only repo mute word. Settled never means repo mute.
+- Woke: a repo whose `snoozedUntil` elapsed naturally (`snoozedUntil <= now`)
+  without being manually unsnoozed (`snoozedUntil = null`). Shown as an
+  amber alarm-clock `Woke` indicator on the repo and its open notifications
+  until dismissed (`PATCH /api/repositories/[id]` with `{ dismissWoke: true }`,
+  guarded so it never clears a newer future snooze), re-snoozed, or emptied
+  of open notifications via done/unsubscribe. Never changes done or read
+  state.
 - Read: marked read locally and on GitHub. Server commits `isRead=1` and
   the queued write-back in `app/api/notifications/bulk/route.ts`, then
   pushes `markThreadRead` (`PATCH`) in the background, the same way as
