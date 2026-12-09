@@ -9,6 +9,7 @@ import {
 } from "@/lib/github";
 import { chunkIds, mapWithLimit } from "@/lib/batch";
 import { readSubjectRetries } from "@/lib/subject-retries";
+import { parseSubjectUrl } from "@/lib/subject-number";
 
 const API_VERSION = "2022-11-28";
 const GRAPHQL_TIMEOUT_MS = 10_000;
@@ -84,34 +85,9 @@ export function parseSubjectRef(row: {
   subjectType: string | null;
   sourceUrl: string;
 }): SubjectRef | null {
-  if (row.subjectType !== "PullRequest" && row.subjectType !== "Issue") {
-    return null;
-  }
-  if (!row.sourceUrl) return null;
-  let parsed: URL;
-  try {
-    parsed = new URL(row.sourceUrl);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    return null;
-  }
-  const match = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/(pull|issues)\/(\d+)(?:\/|$)/);
-  if (!match?.[1] || !match?.[2] || !match?.[3] || !match?.[4]) {
-    return null;
-  }
-  const urlKind = match[3] === "pull" ? "PullRequest" : "Issue";
-  if (urlKind !== row.subjectType) return null;
-  const number = Number.parseInt(match[4], 10);
-  if (!Number.isSafeInteger(number) || number <= 0) return null;
-  return {
-    id: row.id,
-    owner: match[1],
-    repo: match[2],
-    kind: row.subjectType,
-    number,
-  };
+  const parsed = parseSubjectUrl(row);
+  if (!parsed) return null;
+  return { id: row.id, ...parsed };
 }
 
 function buildBatchQuery(repos: SubjectBatchRepo[]): string {

@@ -130,6 +130,44 @@ describe("NotificationList", () => {
     expect(list.getByText("subscribed")).toBeInTheDocument();
   });
 
+  test("shows the PR number inline on pull request rows without duplicating (#n) titles", () => {
+    renderList({
+      items: [
+        item,
+        secondItem,
+        {
+          ...item,
+          id: "n_003",
+          subject: "chore(deps): bump postgres from 3.4.7 to 3.4.9 (#819)",
+          sourceUrl: "https://github.com/stefanwalther/ghn/pull/819",
+        },
+        {
+          ...item,
+          id: "n_004",
+          subject: "Fallback PR without pull path",
+          sourceUrl: "https://github.com/stefanwalther/ghn",
+        },
+      ],
+    });
+
+    const list = within(screen.getByRole("list"));
+    const prNumberEl = list.getByText("#1");
+    expect(prNumberEl).toBeInTheDocument();
+    expect(prNumberEl.className).toContain("shrink-0");
+    expect(prNumberEl.className).toContain("font-mono");
+
+    // Non-PR rows (issues) and PR rows without a numeric pull URL omit a number.
+    expect(list.queryByText("#7")).not.toBeInTheDocument();
+    expect(list.getByText("Fallback PR without pull path")).toBeInTheDocument();
+
+    // Matching trailing (#819) is lifted into the non-shrinking mono suffix once.
+    expect(
+      list.getByText("chore(deps): bump postgres from 3.4.7 to 3.4.9")
+    ).toBeInTheDocument();
+    expect(list.getAllByText("#819")).toHaveLength(1);
+    expect(list.queryByText(/\(#819\)/)).not.toBeInTheDocument();
+  });
+
   test("shows the age of an item relative to the clock", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-01-15T10:05:00Z"));
@@ -478,6 +516,42 @@ describe("ItemDrawer", () => {
     ).toHaveAttribute("href", "https://github.com/acme/web/pull/1");
     expect(within(drawer).getByText("acme/web")).toBeInTheDocument();
     expect(within(drawer).getByText(/unread/)).toBeInTheDocument();
+  });
+
+  test("shows the PR number inline in the drawer heading for pull requests only", async () => {
+    stubThread(threadPayload, item.id);
+    renderDrawer(item);
+
+    const drawer = await screen.findByRole("dialog", { name: "Preview drawer" });
+    const heading = within(drawer).getByRole("heading", { level: 2 });
+    const prNumberEl = within(heading).getByText("#1");
+    expect(prNumberEl).toBeInTheDocument();
+    expect(prNumberEl.className).toContain("font-mono");
+
+    cleanup();
+
+    // Issues do not show a PR number in the heading.
+    stubThread(threadPayload, secondItem.id);
+    renderDrawer(secondItem);
+    const issueDrawer = await screen.findByRole("dialog", { name: "Preview drawer" });
+    const issueHeading = within(issueDrawer).getByRole("heading", { level: 2 });
+    expect(within(issueHeading).queryByText("#7")).not.toBeInTheDocument();
+
+    cleanup();
+
+    // Matching trailing (#819) is lifted into the mono suffix once.
+    const squashPr: InboxItem = {
+      ...item,
+      id: "n_819",
+      subject: "chore(deps): bump postgres from 3.4.7 to 3.4.9 (#819)",
+      sourceUrl: "https://github.com/stefanwalther/ghn/pull/819",
+    };
+    stubThread(threadPayload, squashPr.id);
+    renderDrawer(squashPr);
+    const squashDrawer = await screen.findByRole("dialog", { name: "Preview drawer" });
+    const squashHeading = within(squashDrawer).getByRole("heading", { level: 2 });
+    expect(within(squashHeading).getAllByText("#819")).toHaveLength(1);
+    expect(squashHeading.textContent).not.toContain("(#819)");
   });
 
   test("offers the triage actions", async () => {
