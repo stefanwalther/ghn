@@ -1,6 +1,6 @@
 import { and, asc, count, eq, inArray, lt, sql } from "drizzle-orm";
 import { writebackQueue } from "@/db/schema";
-import { writeTransaction } from "@/db/tx";
+import { checkpointWalNonBlocking, writeTransaction } from "@/db/tx";
 import type { Db } from "@/db/client";
 import {
   markThreadDone,
@@ -331,6 +331,7 @@ export async function drainWritebacks(
       | { kind: "delete"; rowIds: number[] }
       | { kind: "retry"; rowIds: number[]; reason: string };
     const pendingOutcomes: DrainOutcome[] = [];
+    let flushedAny = false;
 
     function flush(): void {
       if (pendingOutcomes.length === 0) return;
@@ -360,6 +361,7 @@ export async function drainWritebacks(
           }
         }
       });
+      flushedAny = true;
       notifyQueueChanged();
     }
 
@@ -418,6 +420,7 @@ export async function drainWritebacks(
       await Promise.all(Array.from({ length: workerCount }, worker));
     } finally {
       flush();
+      if (flushedAny) checkpointWalNonBlocking(db);
     }
     return { succeeded, failed, skipped };
   });
@@ -520,7 +523,10 @@ export async function drainQueue(
       }
     }
   });
-  if (processed > 0) notifyQueueChanged();
+  if (processed > 0) {
+    notifyQueueChanged();
+    checkpointWalNonBlocking(db);
+  }
   return { processed, succeeded, failed, succeededItems };
   });
 }

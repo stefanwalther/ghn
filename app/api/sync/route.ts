@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { notifications, repositories } from "@/db/schema";
+import { checkpointWalNonBlocking } from "@/db/tx";
 import {
   checkRepoExists,
   clearConnectionCache,
@@ -190,6 +191,7 @@ export async function POST(request: Request) {
     }
     await reapplyPendingReads(db);
     await writeSyncState(db, "lastSyncAt", String(now));
+    checkpointWalNonBlocking(db);
     return NextResponse.json({
       now,
       lastSyncAt: now,
@@ -236,6 +238,7 @@ export async function POST(request: Request) {
   // (localUnread=1) are left alone.
   await reapplyPendingReads(db);
   await writeSyncState(db, "lastSyncAt", String(now));
+  checkpointWalNonBlocking(db);
 
   return NextResponse.json({
     now,

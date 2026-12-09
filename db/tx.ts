@@ -1,4 +1,6 @@
+import { sql } from "drizzle-orm";
 import type { Db } from "@/db/client";
+import { BUSY_TIMEOUT_MS } from "@/db/ensure-schema";
 
 /** The handle a write transaction hands its callback. */
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -57,4 +59,39 @@ export function readTransaction<T>(db: Db, work: (tx: Tx) => T): T {
     },
     { behavior: "deferred" }
   );
+}
+
+interface WalCheckpointRow {
+  busy: number;
+  log: number;
+  checkpointed: number;
+}
+
+/**
+ * Flushes completed WAL frames into the main database file and truncates
+ * the `-wal` file when no reader holds an older snapshot, without blocking
+ * concurrent readers or writers.
+ *
+ * Returns `true` when the WAL was truncated (or already empty), and `false`
+ * if an active reader prevented full truncation or WAL mode is inactive
+ * (for example on an in-memory database).
+ */
+export function checkpointWalNonBlocking(db: Db): boolean {
+  const passive = db.get<WalCheckpointRow>(sql`PRAGMA wal_checkpoint(PASSIVE)`);
+  if (!passive || passive.log < 0) {
+    return false;
+  }
+  if (passive.log === 0) {
+    return true;
+  }
+  if (passive.busy !== 0 || passive.checkpointed < passive.log) {
+    return false;
+  }
+  db.run(sql`PRAGMA busy_timeout = 0`);
+  try {
+    const truncated = db.get<WalCheckpointRow>(sql`PRAGMA wal_checkpoint(TRUNCATE)`);
+    return truncated?.busy === 0;
+  } finally {
+    db.run(sql.raw(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`));
+  }
 }

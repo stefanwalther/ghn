@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { eq } from "drizzle-orm";
 import { mutedSubjects, notifications, repositories, writebackQueue } from "@/db/schema";
 import { ensureSchema } from "@/db/ensure-schema";
-import { readTransaction, writeTransaction } from "@/db/tx";
+import { checkpointWalNonBlocking, readTransaction, writeTransaction } from "@/db/tx";
 import { drainWritebacks, enqueueWritebacks } from "@/lib/queue";
 import { createDb, type TestDb } from "../support/db-client.node";
 import { serve } from "../support/http-stub";
@@ -400,6 +400,95 @@ describe("bounded WAL footprint under bulk drain", () => {
       if (prevBase === undefined) delete process.env.GHN_API_BASE;
       else process.env.GHN_API_BASE = prevBase;
       await server.stop(true);
+    }
+  });
+
+  test("small database settles within 1.25x footprint via non-blocking WAL checkpoint", async () => {
+    const dbPath = join(dir, "small-wal.db");
+    const handle = connect("small-wal.db");
+
+    await handle.db.insert(repositories).values({
+      id: "acme--web",
+      fullName: "acme/web",
+      ownership: "owned",
+      rhythm: "immediate",
+      createdAt: 1,
+    });
+
+    // Seed a small database (~350 KB) and accumulate WAL frames below the
+    // 250-page autocheckpoint threshold.
+    const rows = Array.from({ length: 120 }, (_, i) => ({
+      id: `n_${String(i).padStart(4, "0")}`,
+      repositoryId: "acme--web",
+      subject: `Notification ${i} ${"x".repeat(2000)}`,
+      reason: "subscribed",
+      subjectType: "Issue",
+      sourceUrl: `https://github.com/acme/web/issues/${i}`,
+      createdAt: 1_700_000_000_000 + i,
+      isRead: 0,
+      isDone: 0,
+      localUnread: 0,
+    }));
+    for (const row of rows) {
+      await handle.db.insert(notifications).values(row);
+    }
+
+    const dbBytesBefore = statSync(dbPath).size;
+    const walBytesBefore = walBytes(dbPath);
+    expect(walBytesBefore).toBeGreaterThan(dbBytesBefore * 0.25);
+
+    expect(checkpointWalNonBlocking(handle.db)).toBe(true);
+    const dbBytesAfter = statSync(dbPath).size;
+    const walBytesAfter = walBytes(dbPath);
+    expect(walBytesAfter).toBe(0);
+    expect((dbBytesAfter + walBytesAfter) / dbBytesAfter).toBeLessThanOrEqual(1.25);
+  });
+
+  test("non-blocking WAL checkpoint skips truncation without waiting on an active reader", async () => {
+    const dbPath = join(dir, "reader-wal.db");
+    const handle = connect("reader-wal.db");
+
+    await handle.db.insert(repositories).values({
+      id: "acme--web",
+      fullName: "acme/web",
+      ownership: "owned",
+      rhythm: "immediate",
+      createdAt: 1,
+    });
+    expect(checkpointWalNonBlocking(handle.db)).toBe(true);
+
+    const reader = new DatabaseSync(dbPath);
+    try {
+      reader.exec("BEGIN DEFERRED; SELECT count(*) FROM repositories;");
+      for (let i = 0; i < 10; i++) {
+        await handle.db.insert(notifications).values({
+          id: `r_${i}`,
+          repositoryId: "acme--web",
+          subject: `Subject ${i} ${"y".repeat(2000)}`,
+          reason: "mention",
+          subjectType: "Issue",
+          sourceUrl: `https://github.com/acme/web/issues/${i}`,
+          createdAt: 1_700_000_000_000 + i,
+          isRead: 0,
+          isDone: 0,
+          localUnread: 0,
+        });
+      }
+
+      const t0 = performance.now();
+      const truncated = checkpointWalNonBlocking(handle.db);
+      const elapsedMs = performance.now() - t0;
+
+      expect(truncated).toBe(false);
+      expect(elapsedMs).toBeLessThan(500);
+      expect(pragma(handle.sqlite, "busy_timeout")).toBe(5000);
+
+      reader.exec("COMMIT;");
+      expect(checkpointWalNonBlocking(handle.db)).toBe(true);
+      expect(walBytes(dbPath)).toBe(0);
+    } finally {
+      if (reader.isTransaction) reader.exec("ROLLBACK;");
+      reader.close();
     }
   });
 });
