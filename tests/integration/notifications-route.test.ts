@@ -859,30 +859,123 @@ describe("the open page fast path and zero-match skip", () => {
     expect(detail).not.toContain("TEMP B-TREE");
   });
 
-  test("zero-match views run inside a deferred read transaction and skip the main-flow page query", async () => {
+  function captureSqlTimeline() {
+    const events: Array<{ kind: "exec" | "prepare"; sql: string }> = [];
+    const origExec = sqlite.exec.bind(sqlite);
+    const origPrepare = sqlite.prepare.bind(sqlite);
+    const execSpy = vi.spyOn(sqlite, "exec").mockImplementation((sqlText: string) => {
+      events.push({ kind: "exec", sql: sqlText });
+      return origExec(sqlText);
+    });
+    const prepareSpy = vi.spyOn(sqlite, "prepare").mockImplementation((sqlText: string) => {
+      events.push({ kind: "prepare", sql: sqlText });
+      return origPrepare(sqlText);
+    });
+    return {
+      events,
+      restore() {
+        execSpy.mockRestore();
+        prepareSpy.mockRestore();
+      },
+    };
+  }
+
+  test("all inbox reads on a nonempty view share one deferred read transaction", async () => {
+    const trace = captureSqlTimeline();
+    try {
+      const body = await load("");
+      expect(body.totalCount).toBeGreaterThan(0);
+      expect(body.mainFlow.length).toBeGreaterThan(0);
+      expect(body.collapsedSection.length).toBeGreaterThan(0);
+
+      const begins = trace.events
+        .map((e, idx) => (e.kind === "exec" && e.sql === "BEGIN DEFERRED" ? idx : -1))
+        .filter((idx) => idx >= 0);
+      const commits = trace.events
+        .map((e, idx) => (e.kind === "exec" && e.sql === "COMMIT" ? idx : -1))
+        .filter((idx) => idx >= 0);
+      expect(begins).toHaveLength(1);
+      expect(commits).toHaveLength(1);
+
+      const [beginIdx] = begins;
+      const [commitIdx] = commits;
+      expect(beginIdx!).toBeLessThan(commitIdx!);
+
+      const insideTx = trace.events
+        .slice(beginIdx! + 1, commitIdx!)
+        .filter((e) => e.kind === "prepare")
+        .map((e) => e.sql.toLowerCase());
+
+      // Repositories lookup, facet aggregation, quiet-digest order, and main-flow page
+      // read must all execute inside that single deferred transaction.
+      expect(
+        insideTx.some((s) => s.includes('from "repositories"') && !s.includes("printf("))
+      ).toBe(true);
+      expect(insideTx.some((s) => s.includes('from "notifications"') && s.includes("group by"))).toBe(
+        true
+      );
+      expect(insideTx.some((s) => s.includes("printf('%020d'"))).toBe(true);
+      expect(
+        insideTx.some(
+          (s) =>
+            s.includes('from "notifications"') &&
+            s.includes("source_url") &&
+            s.includes("order by") &&
+            s.includes("limit")
+        )
+      ).toBe(true);
+    } finally {
+      trace.restore();
+    }
+  });
+
+  test("zero-match views run inside one deferred read transaction and skip the main-flow page query", async () => {
     // Seeded quiet repo has 0 main-flow items and >0 quiet items.
-    const execSpy = vi.spyOn(sqlite, "exec");
-    const prepareSpy = vi.spyOn(sqlite, "prepare");
+    const trace = captureSqlTimeline();
     try {
       const body = await load("?repo=vendor--slow-dep");
       expect(body.totalCount).toBe(0);
       expect(body.mainFlow).toEqual([]);
       expect(body.collapsedSection.length).toBeGreaterThan(0);
 
-      expect(execSpy.mock.calls.some(([s]) => String(s) === "BEGIN DEFERRED")).toBe(true);
-      const pageSelects = prepareSpy.mock.calls.filter(([s]) => {
-        const lower = String(s).toLowerCase();
-        return lower.includes("from \"notifications\"") && lower.includes("order by") && lower.includes("limit");
-      });
-      // Only quiet-order scalar subquery has order by + limit (inside correlated subquery);
-      // no top-level main-flow page query with `source_url` runs.
-      const mainFlowPageQueries = pageSelects.filter(([s]) =>
-        String(s).toLowerCase().includes("source_url")
+      const begins = trace.events
+        .map((e, idx) => (e.kind === "exec" && e.sql === "BEGIN DEFERRED" ? idx : -1))
+        .filter((idx) => idx >= 0);
+      const commits = trace.events
+        .map((e, idx) => (e.kind === "exec" && e.sql === "COMMIT" ? idx : -1))
+        .filter((idx) => idx >= 0);
+      expect(begins).toHaveLength(1);
+      expect(commits).toHaveLength(1);
+
+      const [beginIdx] = begins;
+      const [commitIdx] = commits;
+      expect(beginIdx!).toBeLessThan(commitIdx!);
+
+      const insideTx = trace.events
+        .slice(beginIdx! + 1, commitIdx!)
+        .filter((e) => e.kind === "prepare")
+        .map((e) => e.sql.toLowerCase());
+      expect(
+        insideTx.some((s) => s.includes('from "repositories"') && !s.includes("printf("))
+      ).toBe(true);
+      expect(insideTx.some((s) => s.includes('from "notifications"') && s.includes("group by"))).toBe(
+        true
       );
+      expect(insideTx.some((s) => s.includes("printf('%020d'"))).toBe(true);
+
+      const mainFlowPageQueries = trace.events.filter((e) => {
+        if (e.kind !== "prepare") return false;
+        const lower = e.sql.toLowerCase();
+        return (
+          lower.includes('from "notifications"') &&
+          lower.includes("source_url") &&
+          lower.includes("order by") &&
+          lower.includes("limit")
+        );
+      });
       expect(mainFlowPageQueries).toHaveLength(0);
     } finally {
-      execSpy.mockRestore();
-      prepareSpy.mockRestore();
+      trace.restore();
     }
   });
 });
