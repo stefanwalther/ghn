@@ -1,15 +1,23 @@
-import { describe, expect, test, beforeEach, afterEach } from "vitest";
+import { describe, expect, test, beforeEach, afterEach, vi } from "vitest";
 import { inArray } from "drizzle-orm";
 import { db } from "../support/db-client.node";
 import { serve } from "../support/http-stub";
 import { notifications, repositories, writebackQueue } from "@/db/schema";
+import { writeTransaction } from "@/db/tx";
 import { CHUNK_SIZE as QUEUE_CHUNK_SIZE, chunkIds } from "@/lib/batch";
 import {
+  QUEUE_LIST_LIMIT,
+  clearQueuedWritebacksSync,
+  drainQueue,
   drainWritebacks,
+  enqueueWriteback,
   enqueueWritebacks,
   getQueuedThreadIds,
+  markWritebacksFailed,
   queueDepth,
+  readQueueSnapshot,
 } from "@/lib/queue";
+import { resetQueueEventBus, subscribeQueueChanges } from "@/lib/queue-events";
 
 const NOW = Date.parse("2026-01-15T12:00:00Z");
 
@@ -187,5 +195,127 @@ describe("drainWritebacks", () => {
     const rows = await queueFor(["w_003"]);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.attempts).toBe(1);
+  });
+
+  test("notifies on row completion or failure but not when every id was skipped", async () => {
+    const listener = vi.fn();
+    resetQueueEventBus();
+    subscribeQueueChanges(listener);
+
+    // No rows queued: every id is skipped, so zero notifications fire.
+    const skippedRes = await drainWritebacks(db, "test-token", ["missing-1"], "done", 1);
+    expect(skippedRes).toEqual({ succeeded: 0, failed: 0, skipped: 1 });
+    expect(listener).not.toHaveBeenCalled();
+
+    // Enqueue and drain one succeeding row -> notifies on completion.
+    await enqueueWritebacks(db, ["w_001"], "done", null, NOW);
+    resetQueueEventBus();
+    subscribeQueueChanges(listener);
+    listener.mockClear();
+    await drainWritebacks(db, "test-token", ["w_001"], "done", 1);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // Failing row -> notifies on retry update.
+    await enqueueWritebacks(db, ["w_003"], "done", null, NOW);
+    resetQueueEventBus();
+    subscribeQueueChanges(listener);
+    listener.mockClear();
+    await drainWritebacks(db, "test-token", ["w_003"], "done", 1);
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("readQueueSnapshot, clearQueuedWritebacksSync, and mutation notifications", () => {
+  afterEach(() => {
+    resetQueueEventBus();
+  });
+
+  test("readQueueSnapshot returns oldest-first rows capped at 500 with matching health", async () => {
+    expect(QUEUE_LIST_LIMIT).toBe(500);
+
+    const empty = await readQueueSnapshot(db, NOW);
+    expect(empty).toEqual({
+      items: [],
+      health: { depth: 0, oldestAgeMs: 0, reasonBreakdown: {} },
+      fetchedAt: NOW,
+    });
+
+    await enqueueWriteback(db, "t_late", "done", "timeout", NOW - 30_000);
+    await enqueueWriteback(db, "t_early", "read", null, NOW - 120_000);
+    await enqueueWriteback(db, "t_tie_1", "unsubscribe", "network", NOW - 60_000);
+    await enqueueWriteback(db, "t_tie_2", "done", "network", NOW - 60_000);
+
+    const snap = await readQueueSnapshot(db, NOW);
+    expect(snap.fetchedAt).toBe(NOW);
+    expect(snap.items.map((i) => i.threadId)).toEqual(["t_early", "t_tie_1", "t_tie_2", "t_late"]);
+    expect(snap.health).toEqual({
+      depth: 4,
+      oldestAgeMs: 120_000,
+      reasonBreakdown: { unknown: 1, network: 2, timeout: 1 },
+    });
+    const breakdownSum = Object.values(snap.health.reasonBreakdown).reduce((a, b) => a + b, 0);
+    expect(breakdownSum).toBe(snap.health.depth);
+
+    // Exceeds 500 cap: items stay capped at 500 while health.depth reports full count.
+    const extra = Array.from({ length: 505 }, (_, i) => `cap_${i}`);
+    await enqueueWritebacks(db, extra, "done", null, NOW);
+    const capped = await readQueueSnapshot(db, NOW);
+    expect(capped.items).toHaveLength(500);
+    expect(capped.health.depth).toBe(509);
+  });
+
+  test("clearQueuedWritebacksSync deletes matching rows and returns deleted count", async () => {
+    await enqueueWritebacks(db, ["c_1", "c_2", "c_3"], "done", null, NOW);
+
+    const deletedNone = writeTransaction(db, (tx) => clearQueuedWritebacksSync(tx, ["nope"]));
+    expect(deletedNone).toBe(0);
+
+    const deletedTwo = writeTransaction(db, (tx) =>
+      clearQueuedWritebacksSync(tx, ["c_1", "c_3", "nope"])
+    );
+    expect(deletedTwo).toBe(2);
+    expect(await queueDepth(db)).toBe(1);
+  });
+
+  test("enqueueWriteback, enqueueWritebacks, markWritebacksFailed, and drainQueue notify post-commit", async () => {
+    const listener = vi.fn();
+
+    resetQueueEventBus();
+    subscribeQueueChanges(listener);
+    await enqueueWriteback(db, "n_single", "done", null, NOW);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    resetQueueEventBus();
+    subscribeQueueChanges(listener);
+    listener.mockClear();
+    await enqueueWritebacks(db, [], "read", null, NOW);
+    expect(listener).not.toHaveBeenCalled();
+
+    await enqueueWritebacks(db, ["n_bulk_1", "n_bulk_2"], "read", null, NOW);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    resetQueueEventBus();
+    subscribeQueueChanges(listener);
+    listener.mockClear();
+    await markWritebacksFailed(db, [], "read", "auth");
+    expect(listener).not.toHaveBeenCalled();
+
+    await markWritebacksFailed(db, ["n_bulk_1"], "read", "auth");
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    resetQueueEventBus();
+    subscribeQueueChanges(listener);
+    listener.mockClear();
+    const drained = await drainQueue(db, async () => ({ ok: true as const }), 2);
+    expect(drained.processed).toBe(3);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // Empty drain processes 0 rows -> zero notifications.
+    resetQueueEventBus();
+    subscribeQueueChanges(listener);
+    listener.mockClear();
+    const emptyDrain = await drainQueue(db, async () => ({ ok: true as const }), 2);
+    expect(emptyDrain.processed).toBe(0);
+    expect(listener).not.toHaveBeenCalled();
   });
 });

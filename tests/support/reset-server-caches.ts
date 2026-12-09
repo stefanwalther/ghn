@@ -18,4 +18,8 @@ beforeEach(async () => {
     "@/lib/thread-preview-cache"
   );
   previews.clearThreadCache();
+  const queueEvents = await vi.importActual<typeof import("@/lib/queue-events")>(
+    "@/lib/queue-events"
+  );
+  queueEvents.resetQueueEventBus();
 });

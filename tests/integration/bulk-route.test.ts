@@ -865,3 +865,34 @@ describe("a push that fails stays queued", () => {
     expect(await depth()).toBe(1);
   });
 });
+
+describe("queue change notifications", () => {
+  test("bulk enqueue emits a post-commit notification and unread emits only when queued rows are deleted", async () => {
+    const { resetQueueEventBus, subscribeQueueChanges } = await import("@/lib/queue-events");
+
+    // Clean unread with no queued row must not emit a queue change notification.
+    resetQueueEventBus();
+    const onUnreadClean = vi.fn();
+    subscribeQueueChanges(onUnreadClean);
+    await bulk({ ids: ["n_001"], action: "unread" });
+    expect(onUnreadClean).not.toHaveBeenCalled();
+
+    // Bulk done enqueues a row and notifies after commit.
+    standIn.setScenario("/notifications/threads/n_001", { status: 500 });
+    resetQueueEventBus();
+    const onEnqueue = vi.fn();
+    subscribeQueueChanges(onEnqueue);
+    await bulk({ ids: ["n_001"], action: "done" });
+    expect(onEnqueue).toHaveBeenCalled();
+    await backgroundDrainsSettled();
+    expect(await queueRows()).toHaveLength(1);
+
+    // Marking that queued thread unread deletes its queue row and notifies post-commit.
+    resetQueueEventBus();
+    const onUnreadClear = vi.fn();
+    subscribeQueueChanges(onUnreadClear);
+    await bulk({ ids: ["n_001"], action: "unread" });
+    expect(await queueRows()).toHaveLength(0);
+    expect(onUnreadClear).toHaveBeenCalledTimes(1);
+  });
+});
