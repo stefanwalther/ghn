@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -356,6 +356,11 @@ describe("bounded WAL footprint under bulk drain", () => {
     return existsSync(walPath) ? statSync(walPath).size : 0;
   }
 
+  function shmBytes(dbPath: string): number {
+    const shmPath = `${dbPath}-shm`;
+    return existsSync(shmPath) ? statSync(shmPath).size : 0;
+  }
+
   test("400-item drainWritebacks keeps WAL growth under 100 KB and stops on rate_limited", async () => {
     const dbPath = join(dir, "drain-wal.db");
     const handle = connect("drain-wal.db");
@@ -456,11 +461,15 @@ describe("bounded WAL footprint under bulk drain", () => {
     expect(checkpointWalNonBlocking(handle.db)).toBe(true);
     const dbBytesAfter = statSync(dbPath).size;
     const walBytesAfter = walBytes(dbPath);
+    const shmBytesAfter = shmBytes(dbPath);
     expect(walBytesAfter).toBe(0);
-    expect((dbBytesAfter + walBytesAfter) / dbBytesAfter).toBeLessThanOrEqual(1.25);
+    // Include `-shm` as well as `-wal` to match lib/database-size.ts (Settings).
+    expect((dbBytesAfter + walBytesAfter + shmBytesAfter) / dbBytesAfter).toBeLessThanOrEqual(
+      1.25
+    );
   });
 
-  test("non-blocking WAL checkpoint skips truncation without waiting on an active reader", async () => {
+  test("non-blocking WAL checkpoint skips truncation on an active reader and retries automatically once released", async () => {
     const dbPath = join(dir, "reader-wal.db");
     const handle = connect("reader-wal.db");
 
@@ -498,10 +507,17 @@ describe("bounded WAL footprint under bulk drain", () => {
       expect(truncated).toBe(false);
       expect(elapsedMs).toBeLessThan(500);
       expect(pragma(handle.sqlite, "busy_timeout")).toBe(5000);
+      expect(walBytes(dbPath)).toBeGreaterThan(0);
 
+      // Releasing the reader lets the scheduled non-blocking retry truncate
+      // the WAL automatically without any manual second checkpoint call.
       reader.exec("COMMIT;");
-      expect(checkpointWalNonBlocking(handle.db)).toBe(true);
-      expect(walBytes(dbPath)).toBe(0);
+      await vi.waitFor(
+        () => {
+          expect(walBytes(dbPath)).toBe(0);
+        },
+        { timeout: 2_000, interval: 25 }
+      );
     } finally {
       if (reader.isTransaction) reader.exec("ROLLBACK;");
       reader.close();

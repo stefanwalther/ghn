@@ -95,31 +95,88 @@ function parseWalCheckpointRow(row: unknown): WalCheckpointRow | null {
   return null;
 }
 
+const DEFAULT_WAL_RETRY_DELAY_MS = 100;
+const DEFAULT_WAL_MAX_RETRIES = 6;
+const pendingWalRetryTimers = new WeakMap<object, ReturnType<typeof setTimeout>>();
+
+function clearWalRetryTimer(db: Db): void {
+  const existing = pendingWalRetryTimers.get(db);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    pendingWalRetryTimers.delete(db);
+  }
+}
+
+export interface WalCheckpointOptions {
+  /** Initial backoff in milliseconds when an active reader blocks truncation. */
+  retryDelayMs?: number;
+  /** Maximum background retry attempts before stopping (0 disables retries). */
+  maxRetries?: number;
+}
+
+function tryCheckpointWalOnce(db: Db): "truncated" | "blocked" | "inactive" {
+  const passive = parseWalCheckpointRow(db.get(sql`PRAGMA wal_checkpoint(PASSIVE)`));
+  if (!passive || passive.log < 0) {
+    return "inactive";
+  }
+  if (passive.log === 0) {
+    return "truncated";
+  }
+  if (passive.busy !== 0 || passive.checkpointed < passive.log) {
+    return "blocked";
+  }
+  db.run(sql`PRAGMA busy_timeout = 0`);
+  try {
+    const truncated = parseWalCheckpointRow(db.get(sql`PRAGMA wal_checkpoint(TRUNCATE)`));
+    return truncated?.busy === 0 ? "truncated" : "blocked";
+  } finally {
+    db.run(sql.raw(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`));
+  }
+}
+
+function scheduleWalRetry(db: Db, delayMs: number, remaining: number): void {
+  if (remaining <= 0) return;
+  clearWalRetryTimer(db);
+  const timer = setTimeout(() => {
+    pendingWalRetryTimers.delete(db);
+    try {
+      const outcome = tryCheckpointWalOnce(db);
+      if (outcome === "blocked") {
+        scheduleWalRetry(db, Math.min(delayMs * 2, 5_000), remaining - 1);
+      }
+    } catch {
+      // Connection was closed before the retry fired; stop quietly.
+    }
+  }, delayMs);
+  (timer as { unref?: () => void }).unref?.();
+  pendingWalRetryTimers.set(db, timer);
+}
+
 /**
  * Flushes completed WAL frames into the main database file and truncates
  * the `-wal` file when no reader holds an older snapshot, without blocking
  * concurrent readers or writers.
  *
- * Returns `true` when the WAL was truncated (or already empty), and `false`
- * if an active reader prevented full truncation or WAL mode is inactive
+ * When an active reader prevents full truncation, schedules a deduplicated,
+ * `unref()`-ed exponential backoff retry so the WAL shrinks automatically
+ * once the reader finishes without waiting for another sync or drain.
+ *
+ * Returns `true` when the WAL was truncated immediately (or already empty),
+ * and `false` if an active reader deferred truncation or WAL mode is inactive
  * (for example on an in-memory database).
  */
-export function checkpointWalNonBlocking(db: Db): boolean {
-  const passive = parseWalCheckpointRow(db.get(sql`PRAGMA wal_checkpoint(PASSIVE)`));
-  if (!passive || passive.log < 0) {
-    return false;
-  }
-  if (passive.log === 0) {
+export function checkpointWalNonBlocking(db: Db, opts?: WalCheckpointOptions): boolean {
+  const outcome = tryCheckpointWalOnce(db);
+  if (outcome === "truncated") {
+    clearWalRetryTimer(db);
     return true;
   }
-  if (passive.busy !== 0 || passive.checkpointed < passive.log) {
-    return false;
+  if (outcome === "blocked") {
+    const maxRetries = opts?.maxRetries ?? DEFAULT_WAL_MAX_RETRIES;
+    const retryDelayMs = opts?.retryDelayMs ?? DEFAULT_WAL_RETRY_DELAY_MS;
+    if (maxRetries > 0) {
+      scheduleWalRetry(db, retryDelayMs, maxRetries);
+    }
   }
-  db.run(sql`PRAGMA busy_timeout = 0`);
-  try {
-    const truncated = parseWalCheckpointRow(db.get(sql`PRAGMA wal_checkpoint(TRUNCATE)`));
-    return truncated?.busy === 0;
-  } finally {
-    db.run(sql.raw(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`));
-  }
+  return false;
 }

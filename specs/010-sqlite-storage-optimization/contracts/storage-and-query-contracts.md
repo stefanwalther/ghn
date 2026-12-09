@@ -31,9 +31,10 @@ Must leave every new or upgraded database with:
 - Refuses thenable return values with `TypeError("readTransaction callbacks must be synchronous")`, matching `writeTransaction`.
 - Never blocks concurrent writers or other readers in WAL mode; rolls back cleanly if `work` throws.
 
-### `checkpointWalNonBlocking(db: Db): boolean` (`db/tx.ts`)
-- Runs `PRAGMA wal_checkpoint(PASSIVE)` first; returns `false` on non-WAL databases (`log < 0`) or when a reader prevents full checkpointing (`busy !== 0 || checkpointed < log`), and `true` immediately when `log === 0`.
-- When all frames are checkpointed (`checkpointed === log > 0`), runs `PRAGMA wal_checkpoint(TRUNCATE)` under a temporary `PRAGMA busy_timeout = 0` and restores `PRAGMA busy_timeout = 5000` in `finally`, keeping small databases within the 1.25x settled footprint without blocking concurrent readers.
+### `checkpointWalNonBlocking(db: Db, opts?: WalCheckpointOptions): boolean` (`db/tx.ts`)
+- Runs `PRAGMA wal_checkpoint(PASSIVE)` first; returns `false` on non-WAL databases (`log < 0`) without scheduling retries, and `true` immediately when `log === 0`.
+- When all frames are checkpointed (`checkpointed === log > 0`), runs `PRAGMA wal_checkpoint(TRUNCATE)` under a temporary `PRAGMA busy_timeout = 0` and restores `PRAGMA busy_timeout = 5000` in `finally`, keeping small databases (including `-wal` and `-shm`) within the 1.25x settled footprint without blocking concurrent readers.
+- When an active reader prevents full truncation (`busy !== 0 || checkpointed < log`), schedules a deduplicated `unref()`-ed exponential backoff retry (`100 ms` initial delay, up to 6 retries) so `-wal` shrinks automatically once the reader releases its snapshot without waiting for another sync or drain.
 - Invoked after sync completion (`POST /api/sync`) and after writeback drains (`drainWritebacks`, `drainQueue`) that committed mutations.
 
 ---
