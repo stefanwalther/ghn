@@ -7,6 +7,7 @@ import { SyncSpinner } from "@/components/ui/sync-spinner";
 import { formatRelativeTime } from "@/lib/format-relative";
 import { pollWindow } from "@/lib/inbox-state";
 import {
+  effectiveServerNow,
   isSyncStale,
   nextAutoSyncDelayMs,
   shouldTriggerAutoSync,
@@ -243,7 +244,8 @@ export function SyncStatusControls({
     };
   }, [syncSettingsMounted, autoSyncMode, maybeAutoSync, scheduleAutoTimer, clearAutoTimer]);
 
-  const aged = isSyncStale(lastSyncAt, pollSecs, clock.nowMs);
+  const effectiveNow = effectiveServerNow(serverNow, fetchedAt, clock.nowMs);
+  const aged = isSyncStale(lastSyncAt, pollSecs, effectiveNow);
   const tooltipLabel =
     lastSyncAt !== null
       ? `Last synced ${formatSyncTime(lastSyncAt)} · Click to refresh (Shift+click for full sync)`

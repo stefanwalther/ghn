@@ -109,6 +109,20 @@ export function autoSyncMinAgeMs(mode: AutoSyncMode): number | null {
 }
 
 /**
+ * Advances a server `now` timestamp by the local time elapsed since that
+ * response arrived, keeping staleness and scheduling anchored to the server
+ * clock even when the browser clock is skewed or `GHN_NOW` is frozen.
+ */
+export function effectiveServerNow(
+  serverNow: number | null,
+  fetchedAt: number | null,
+  nowMs: number
+): number {
+  if (serverNow === null || fetchedAt === null) return nowMs;
+  return serverNow + Math.max(0, nowMs - fetchedAt);
+}
+
+/**
  * Shared staleness check used by the API routes and client status indicators.
  *
  * Uses a 30-minute baseline so normal triage pauses are not flagged as stale,
@@ -166,8 +180,7 @@ export function shouldTriggerAutoSync(input: AutoSyncDecisionInput): boolean {
   ) {
     return false;
   }
-  const elapsedSinceFetch = Math.max(0, input.nowMs - input.fetchedAt);
-  const effectiveNow = input.serverNow + elapsedSinceFetch;
+  const effectiveNow = effectiveServerNow(input.serverNow, input.fetchedAt, input.nowMs);
   const ageMs = effectiveNow - input.lastSyncAt;
   return ageMs >= requiredAgeMs;
 }
@@ -188,8 +201,7 @@ export function nextAutoSyncDelayMs(input: AutoSyncDecisionInput): number | null
   if (input.lastSyncAt === null) return null;
   if (input.serverNow === null || input.fetchedAt === null) return null;
 
-  const elapsedSinceFetch = Math.max(0, input.nowMs - input.fetchedAt);
-  const effectiveNow = input.serverNow + elapsedSinceFetch;
+  const effectiveNow = effectiveServerNow(input.serverNow, input.fetchedAt, input.nowMs);
   const ageMs = effectiveNow - input.lastSyncAt;
   const requiredAgeMs = Math.max(minAgeMs, input.pollSecs * 1000);
   const ageDelayMs = Math.max(0, requiredAgeMs - ageMs);

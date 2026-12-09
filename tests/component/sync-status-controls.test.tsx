@@ -408,6 +408,38 @@ describe("the sync status controls", () => {
     expect(onRefresh).not.toHaveBeenCalled();
   });
 
+  test("uses the server clock rather than a skewed browser clock for aged styling", () => {
+    vi.useFakeTimers();
+    // Browser clock is 1 hour ahead, while server says the sync happened 1 minute ago.
+    const skewedAhead = NOW + 60 * 60_000;
+    vi.setSystemTime(skewedAhead);
+    const { rerender } = render(
+      <SyncStatusControls
+        {...base}
+        lastSyncAt={NOW}
+        serverNow={NOW + 60_000}
+        fetchedAt={skewedAhead}
+      />
+    );
+    const button = screen.getByRole("button", { name: "Refresh inbox from GitHub" });
+    expect(button.className).toContain("text-muted-foreground");
+    expect(button.className).not.toContain("border-border/80");
+
+    // Browser clock is 1 hour behind, while server says the sync is 45 minutes old.
+    const skewedBehind = NOW - 60 * 60_000;
+    vi.setSystemTime(skewedBehind);
+    rerender(
+      <SyncStatusControls
+        {...base}
+        lastSyncAt={NOW}
+        serverNow={NOW + 45 * 60_000}
+        fetchedAt={skewedBehind}
+      />
+    );
+    expect(button.className).toContain("border-border/80");
+    expect(button.className).toContain("text-foreground");
+  });
+
   test("omits the fixed-width countdown slot outside the poll window", () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW + 5 * 60_000);
