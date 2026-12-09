@@ -61,6 +61,7 @@ interface UIState {
   syncPollSecs: number;
   syncError: string | null;
   syncFeedback: SyncFeedback | null;
+  lastSyncCompletedAt: number | null;
   lastSyncFailureAt: number | null;
   scrollTopRequest: number;
   /** Narrows the inbox repository list; set from the palette, edited in the sidebar. */
@@ -129,6 +130,7 @@ function baseState(): Pick<
   | "syncPollSecs"
   | "syncError"
   | "syncFeedback"
+  | "lastSyncCompletedAt"
   | "lastSyncFailureAt"
   | "scrollTopRequest"
   | "repoListFilter"
@@ -148,6 +150,7 @@ function baseState(): Pick<
     syncPollSecs: 60,
     syncError: null,
     syncFeedback: null,
+    lastSyncCompletedAt: null,
     lastSyncFailureAt: null,
     scrollTopRequest: 0,
     repoListFilter: "",
@@ -244,6 +247,7 @@ export const useUIStore = create<UIState>()((set, get) => ({
       syncPollSecs:
         typeof result.pollSecs === "number" ? result.pollSecs : state.syncPollSecs,
       syncError: result.ok ? null : message,
+      lastSyncCompletedAt: result.ok ? Date.now() : state.lastSyncCompletedAt,
       lastSyncFailureAt: result.ok ? null : Date.now(),
       syncFeedback: nextFeedback,
     });

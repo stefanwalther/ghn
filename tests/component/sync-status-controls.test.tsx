@@ -342,6 +342,72 @@ describe("the sync status controls", () => {
     expect(onRefresh).not.toHaveBeenCalled();
   });
 
+  test("does not repeat automatic sync while the notifications snapshot has not refreshed yet", () => {
+    vi.useFakeTimers();
+    const current = NOW + 10 * 60_000;
+    vi.setSystemTime(current);
+    const onRefresh = vi.fn();
+
+    const { rerender } = render(
+      <SyncStatusControls
+        {...base}
+        lastSyncAt={NOW}
+        serverNow={current}
+        fetchedAt={current}
+        connected
+        onRefresh={onRefresh}
+      />
+    );
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    // Sync starts, then settles before GET /api/notifications returns updated timestamps.
+    onRefresh.mockClear();
+    let runId = 0;
+    act(() => {
+      runId = useUIStore.getState().beginSync("refresh");
+    });
+    rerender(
+      <SyncStatusControls
+        {...base}
+        lastSyncAt={NOW}
+        serverNow={current}
+        fetchedAt={current}
+        connected
+        syncing
+        onRefresh={onRefresh}
+      />
+    );
+
+    vi.setSystemTime(current + 200);
+    act(() => {
+      useUIStore.getState().finishSync(runId, {
+        mode: "refresh",
+        ok: true,
+        error: null,
+        silent: true,
+      });
+    });
+    rerender(
+      <SyncStatusControls
+        {...base}
+        lastSyncAt={NOW}
+        serverNow={current}
+        fetchedAt={current}
+        connected
+        syncing={false}
+        onRefresh={onRefresh}
+      />
+    );
+    expect(onRefresh).not.toHaveBeenCalled();
+
+    // Focusing while the refetch is still pending or failed does not loop either.
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(onRefresh).not.toHaveBeenCalled();
+  });
+
   test("omits the fixed-width countdown slot outside the poll window", () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW + 5 * 60_000);

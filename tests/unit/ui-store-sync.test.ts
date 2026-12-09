@@ -208,6 +208,8 @@ describe("UI store sync state", () => {
     expect(useUIStore.getState().syncFeedback).toBeNull();
     expect(useUIStore.getState().syncError).toBeNull();
     expect(useUIStore.getState().lastSyncFailureAt).toBeNull();
+    const firstCompletedAt = useUIStore.getState().lastSyncCompletedAt;
+    expect(firstCompletedAt).not.toBeNull();
 
     const failRun = useUIStore.getState().beginSync("refresh");
     useUIStore.getState().finishSync(failRun, {
@@ -219,6 +221,7 @@ describe("UI store sync state", () => {
     expect(useUIStore.getState().syncFeedback).toBeNull();
     expect(useUIStore.getState().syncError).toBe("GitHub unreachable.");
     expect(useUIStore.getState().lastSyncFailureAt).not.toBeNull();
+    expect(useUIStore.getState().lastSyncCompletedAt).toBe(firstCompletedAt);
 
     const recoveryRun = useUIStore.getState().beginSync("refresh");
     useUIStore.getState().finishSync(recoveryRun, {

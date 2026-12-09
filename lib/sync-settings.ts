@@ -135,6 +135,8 @@ export interface AutoSyncDecisionInput {
   connected: boolean | null;
   visible: boolean;
   lastFailureAt: number | null;
+  /** Local timestamp of the latest completed sync so a stale pre-refetch snapshot cannot re-trigger immediately. */
+  lastCompletedAt?: number | null;
 }
 
 /**
@@ -157,11 +159,17 @@ export function shouldTriggerAutoSync(input: AutoSyncDecisionInput): boolean {
   ) {
     return false;
   }
+  const requiredAgeMs = Math.max(minAgeMs, input.pollSecs * 1000);
+  if (
+    input.lastCompletedAt != null &&
+    input.nowMs - input.lastCompletedAt < requiredAgeMs
+  ) {
+    return false;
+  }
   const elapsedSinceFetch = Math.max(0, input.nowMs - input.fetchedAt);
   const effectiveNow = input.serverNow + elapsedSinceFetch;
   const ageMs = effectiveNow - input.lastSyncAt;
-  if (ageMs < input.pollSecs * 1000) return false;
-  return ageMs >= minAgeMs;
+  return ageMs >= requiredAgeMs;
 }
 
 /**
@@ -189,7 +197,11 @@ export function nextAutoSyncDelayMs(input: AutoSyncDecisionInput): number | null
     input.lastFailureAt !== null
       ? Math.max(0, AUTO_SYNC_FAILURE_BACKOFF_MS - (input.nowMs - input.lastFailureAt))
       : 0;
-  return Math.max(ageDelayMs, backoffDelayMs);
+  const completedDelayMs =
+    input.lastCompletedAt != null
+      ? Math.max(0, requiredAgeMs - Math.max(0, input.nowMs - input.lastCompletedAt))
+      : 0;
+  return Math.max(ageDelayMs, backoffDelayMs, completedDelayMs);
 }
 
 /**

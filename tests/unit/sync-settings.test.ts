@@ -172,8 +172,20 @@ describe("shouldTriggerAutoSync", () => {
     ).toBe(true);
   });
 
-  test("respects poll window and failure backoff", () => {
+  test("respects poll window, completion cooldown, and failure backoff", () => {
     expect(shouldTriggerAutoSync({ ...base, pollSecs: 900 })).toBe(false);
+    expect(
+      shouldTriggerAutoSync({
+        ...base,
+        lastCompletedAt: NOW - 5 * 60_000 + 1_000,
+      })
+    ).toBe(false);
+    expect(
+      shouldTriggerAutoSync({
+        ...base,
+        lastCompletedAt: NOW - 5 * 60_000,
+      })
+    ).toBe(true);
     expect(
       shouldTriggerAutoSync({
         ...base,
@@ -213,7 +225,7 @@ describe("nextAutoSyncDelayMs", () => {
     expect(nextAutoSyncDelayMs({ ...base, serverNow: null })).toBeNull();
   });
 
-  test("computes exact remaining delay from lastSyncAt and failure backoff", () => {
+  test("computes exact remaining delay from lastSyncAt, completion cooldown, and failure backoff", () => {
     expect(nextAutoSyncDelayMs(base)).toBe(5 * 60_000);
     // Sync finished 400ms after lastSyncAt: next fire is 299_600ms away.
     expect(
@@ -224,6 +236,14 @@ describe("nextAutoSyncDelayMs", () => {
         nowMs: NOW + 400,
       })
     ).toBe(5 * 60_000 - 400);
+    // Stale snapshot after a just-completed sync waits a full interval instead of returning 0.
+    expect(
+      nextAutoSyncDelayMs({
+        ...base,
+        lastSyncAt: NOW - 10 * 60_000,
+        lastCompletedAt: NOW - 1_000,
+      })
+    ).toBe(5 * 60_000 - 1_000);
     // Overdue but inside a failure backoff waits until backoff ends.
     expect(
       nextAutoSyncDelayMs({

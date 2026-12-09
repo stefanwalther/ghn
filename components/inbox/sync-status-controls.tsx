@@ -116,6 +116,7 @@ export function SyncStatusControls({
   const inPollWindow = clock.inWindow && !syncing;
   const shiftHeld = useShiftHeld();
   const { mode: autoSyncMode, mounted: syncSettingsMounted } = useAutoSyncMode();
+  const lastSyncCompletedAt = useUIStore((s) => s.lastSyncCompletedAt);
   const lastSyncFailureAt = useUIStore((s) => s.lastSyncFailureAt);
 
   const autoStateRef = React.useRef({
@@ -125,7 +126,9 @@ export function SyncStatusControls({
     fetchedAt,
     pollSecs,
     syncing,
+    refreshing,
     connected,
+    lastCompletedAt: lastSyncCompletedAt,
     lastFailureAt: lastSyncFailureAt,
     onRefresh,
   });
@@ -136,7 +139,9 @@ export function SyncStatusControls({
     fetchedAt,
     pollSecs,
     syncing,
+    refreshing,
     connected,
+    lastCompletedAt: lastSyncCompletedAt,
     lastFailureAt: lastSyncFailureAt,
     onRefresh,
   };
@@ -152,10 +157,11 @@ export function SyncStatusControls({
         fetchedAt: s.fetchedAt,
         nowMs: Date.now(),
         pollSecs: s.pollSecs,
-        syncing: s.syncing,
+        syncing: s.syncing || s.refreshing,
         connected: s.connected,
         visible,
         lastFailureAt: s.lastFailureAt,
+        lastCompletedAt: s.lastCompletedAt,
       })
     ) {
       s.onRefresh({ auto: true });
@@ -182,10 +188,11 @@ export function SyncStatusControls({
       fetchedAt: s.fetchedAt,
       nowMs: Date.now(),
       pollSecs: s.pollSecs,
-      syncing: s.syncing,
+      syncing: s.syncing || s.refreshing,
       connected: s.connected,
       visible,
       lastFailureAt: s.lastFailureAt,
+      lastCompletedAt: s.lastCompletedAt,
     });
     if (delayMs === null || delayMs <= 0) return;
     timerRef.current = window.setTimeout(() => {
@@ -207,6 +214,8 @@ export function SyncStatusControls({
     fetchedAt,
     connected,
     syncing,
+    refreshing,
+    lastSyncCompletedAt,
     lastSyncFailureAt,
     maybeAutoSync,
     scheduleAutoTimer,
