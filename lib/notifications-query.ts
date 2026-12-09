@@ -379,33 +379,78 @@ export function inboxFacetQuery(db: DbOrTx, { filters, now }: InboxQuery) {
     .groupBy(n.repositoryId, n.reason, n.isDone);
 }
 
+interface AgeRange {
+  since?: number;
+  before?: number;
+}
+
+/**
+ * Collapses `ages` into minimal disjoint `[since, before)` intervals ordered
+ * newest-first so each interval can be sought independently on `created_at`.
+ */
+function mergedAgeRanges(ages: AgeFilter[], now: number): AgeRange[] {
+  if (ages.length === 0) return [{}];
+  const raw = ages.map((age) => {
+    const { since, before } = ageBounds(age, now);
+    return { since: since ?? -Infinity, before: before ?? Infinity };
+  });
+  raw.sort((a, b) => a.since - b.since || a.before - b.before);
+
+  const merged: { since: number; before: number }[] = [];
+  for (const cur of raw) {
+    const prev = merged[merged.length - 1];
+    if (prev && cur.since <= prev.before) {
+      if (cur.before > prev.before) prev.before = cur.before;
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+
+  return merged
+    .reverse()
+    .map((range) => ({
+      since: Number.isFinite(range.since) ? range.since : undefined,
+      before: Number.isFinite(range.before) ? range.before : undefined,
+    }));
+}
+
 /**
  * The newest matching quiet row of each quiet repository, as a sortable
  * key: the zero-padded creation time, then the id. The digest groups come
  * in this order, which is where their first row would sit in the main
  * flow. Only open rows can be quiet.
  *
- * Without a type filter, a correlated scalar `LIMIT 1` subquery seeks one
- * covering entry per quiet repository in `notifications_repo_done_created_idx`
- * instead of aggregating every open row of those repositories. With a type
- * filter, it falls back to `GROUP BY` on the covering `notifications_facets_idx`.
- * Exported so the tests can read its plan.
+ * Without a type filter, correlated scalar `LIMIT 1` subqueries seek one
+ * covering entry per merged disjoint age interval in
+ * `notifications_repo_done_created_idx` (combined newest-first via
+ * `COALESCE`) instead of scanning across gaps or aggregating every open row.
+ * With a type filter, it falls back to `GROUP BY` on covering
+ * `notifications_facets_idx`. Exported so the tests can read its plan.
  */
 export function inboxQuietOrderQuery(db: DbOrTx, query: InboxQuery, quietRepositoryIds: string[]) {
   const doneOnly = !query.filters.states.includes("unread") && query.filters.states.includes("done");
   const hasTypeFilter = query.filters.types.some((t) => t !== "all");
 
   if (!hasTypeFilter) {
-    const innerWhere = and(
-      sql`${n.repositoryId} = ${r.id}`,
-      eq(n.isDone, 0),
-      doneOnly ? sql`0` : undefined,
-      ageCondition(query.filters.ages, query.now)
-    );
+    const ranges = mergedAgeRanges(query.filters.ages, query.now);
+    const seeks = ranges.map((range) => {
+      const innerWhere = and(
+        sql`${n.repositoryId} = ${r.id}`,
+        eq(n.isDone, 0),
+        doneOnly ? sql`0` : undefined,
+        range.since !== undefined ? gte(n.createdAt, range.since) : undefined,
+        range.before !== undefined ? lt(n.createdAt, range.before) : undefined
+      );
+      return sql`(SELECT printf('%020d', ${n.createdAt}) || ${n.id} FROM ${n} WHERE ${innerWhere} ORDER BY ${n.createdAt} DESC, ${n.id} DESC LIMIT 1)`;
+    });
+    const newestExpr =
+      seeks.length === 1
+        ? sql<string | null>`${seeks[0]!}`
+        : sql<string | null>`COALESCE(${sql.join(seeks, sql`, `)})`;
     return db
       .select({
         repositoryId: r.id,
-        newest: sql<string | null>`(SELECT printf('%020d', ${n.createdAt}) || ${n.id} FROM ${n} WHERE ${innerWhere} ORDER BY ${n.createdAt} DESC, ${n.id} DESC LIMIT 1)`,
+        newest: newestExpr,
       })
       .from(r)
       .where(inArray(r.id, quietRepositoryIds));

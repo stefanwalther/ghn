@@ -511,4 +511,23 @@ describe("US4 query optimizations preserve exact parity", () => {
       filters({ states: ["unread"], repos: ["imm-snoozed", "monthly-later-snoozed"] })
     );
   });
+
+  test("inboxQuietOrderQuery bounds every correlated seek on created_at for disjoint age filters", async () => {
+    await expectParity(filters({ states: ["unread"], ages: ["24h", "older"] }));
+
+    const built = inboxQuietOrderQuery(
+      handle.db,
+      { filters: filters({ states: ["unread"], ages: ["24h", "older"] }), now: NOW },
+      quietIds
+    ).toSQL();
+    const plan = handle.sqlite
+      .prepare(`EXPLAIN QUERY PLAN ${built.sql}`)
+      .all(...(built.params as (string | number | null)[]))
+      .map((row) => String((row as { detail: string }).detail));
+
+    const notifSeeks = plan.filter((line) => line.includes("notifications_repo_done_created_idx"));
+    expect(notifSeeks).toHaveLength(2);
+    expect(notifSeeks[0]).toContain("created_at>");
+    expect(notifSeeks[1]).toContain("created_at<");
+  });
 });
