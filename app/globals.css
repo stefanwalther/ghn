@@ -858,6 +858,53 @@ body {
   }
 }
 
+/* Subtle, token-driven scrollbar scoped to the filter sidebar scroll container.
+   Guarding standard scrollbar-width/color behind `@supports not
+   selector(::-webkit-scrollbar)` keeps Chromium 121+ on the rounded WebKit
+   pill thumb instead of disabling the pseudo-elements. */
+.subtle-scrollbar::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+.subtle-scrollbar::-webkit-scrollbar-track,
+.subtle-scrollbar::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.subtle-scrollbar::-webkit-scrollbar-thumb {
+  background-color: color-mix(in oklch, var(--muted-foreground) 18%, transparent);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 9999px;
+  min-height: 36px;
+}
+
+.subtle-scrollbar:hover::-webkit-scrollbar-thumb,
+.subtle-scrollbar:focus-within::-webkit-scrollbar-thumb {
+  background-color: color-mix(in oklch, var(--muted-foreground) 36%, transparent);
+}
+
+.subtle-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in oklch, var(--muted-foreground) 54%, transparent);
+}
+
+.subtle-scrollbar::-webkit-scrollbar-thumb:active {
+  background-color: color-mix(in oklch, var(--muted-foreground) 70%, transparent);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .subtle-scrollbar {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklch, var(--muted-foreground) 16%, transparent) transparent;
+  }
+
+  .subtle-scrollbar:hover,
+  .subtle-scrollbar:focus-within {
+    scrollbar-color: color-mix(in oklch, var(--muted-foreground) 36%, transparent) transparent;
+  }
+}
+
 /* Undo countdown under the sidebar selection bar's Undo button. */
 @keyframes ghn-undo-countdown {
   from {
