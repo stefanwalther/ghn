@@ -70,6 +70,8 @@ describe("one benchmark size", () => {
     expect(skewed.queueHealthSummaryMs).toBeGreaterThanOrEqual(0);
     expect(skewed.failedDepthMs).toBeGreaterThanOrEqual(0);
     expect(skewed.quietOrderMs).toBeGreaterThanOrEqual(0);
+    expect(skewed.openPageMs).toBeGreaterThanOrEqual(0);
+    expect(skewed.legacyOpenPageMs).toBeGreaterThanOrEqual(0);
     expect(skewed.age7dFacetMs).toBeGreaterThanOrEqual(0);
     expect(skewed.sevenRepoInboxMs).toBeGreaterThanOrEqual(0);
     expect(skewed.drain400Ms).toBeGreaterThanOrEqual(0);
@@ -79,6 +81,7 @@ describe("one benchmark size", () => {
     const formatted = formatSkewedTable(skewed);
     expect(formatted).toContain("scoped bulk read (5 repos)");
     expect(formatted).toContain("quiet-digest order (25 repos)");
+    expect(formatted).toContain("open-page (70% quiet)");
     expect(formatted).toContain("age=7d covering facets");
     expect(formatted).toContain("rate-limit cutoff");
     expect(formatted).toContain("stopped");

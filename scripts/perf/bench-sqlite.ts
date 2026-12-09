@@ -39,6 +39,8 @@ import type { GhThread, SubjectSnapshot } from "@/lib/github";
 import {
   actionableIdsQuery,
   inboxFacetQuery,
+  inboxOpenPageQuery,
+  inboxPageQuery,
   inboxQuietOrderQuery,
   readInboxPage,
 } from "@/lib/notifications-query";
@@ -88,6 +90,10 @@ export interface SkewedBenchResult {
   queueHealthSummaryMs: number;
   failedDepthMs: number;
   quietOrderMs: number;
+  /** Join-free open-inbox page query on the 70%-quiet open skewed dataset. */
+  openPageMs: number;
+  /** Legacy LEFT JOIN open-inbox page query on the same dataset for baseline comparison. */
+  legacyOpenPageMs: number;
   age7dFacetMs: number;
   sevenRepoInboxMs: number;
   drain400Ms: number;
@@ -349,12 +355,22 @@ export async function benchSkewed(
   );
 
   // 2. Type-unfiltered quiet-digest ordering across 25 quiet repos.
+  const openAllFilters = { repos: [], states: ["unread" as const], types: [], ages: [] };
   const quietOrder = await measureMedian(async () =>
-    inboxQuietOrderQuery(
+    inboxQuietOrderQuery(db, { filters: openAllFilters, now: PERF_NOW }, quietRepoIds)
+  );
+
+  // 2b. 25k open-page timing: join-free path vs legacy LEFT JOIN path (70% quiet open rows).
+  const openPage = await measureMedian(async () =>
+    inboxOpenPageQuery(
       db,
-      { filters: { repos: [], states: ["unread"], types: [], ages: [] }, now: PERF_NOW },
+      { filters: openAllFilters, now: PERF_NOW },
+      { limit: 200, cursor: null },
       quietRepoIds
     )
+  );
+  const legacyOpenPage = await measureMedian(async () =>
+    inboxPageQuery(db, { filters: openAllFilters, now: PERF_NOW }, { limit: 200, cursor: null })
   );
 
   // 3. `age=7d` covering facet counts.
@@ -451,6 +467,8 @@ export async function benchSkewed(
     queueHealthSummaryMs: healthSummary.ms,
     failedDepthMs: failedDepth.ms,
     quietOrderMs: quietOrder.ms,
+    openPageMs: openPage.ms,
+    legacyOpenPageMs: legacyOpenPage.ms,
     age7dFacetMs: age7dFacets.ms,
     sevenRepoInboxMs: sevenRepoInbox.ms,
     drain400Ms,
@@ -553,12 +571,20 @@ export function formatTable(results: BenchResult[]): string {
 }
 
 export function formatSkewedTable(result: SkewedBenchResult): string {
+  const openDeltaPct =
+    result.legacyOpenPageMs > 0
+      ? Math.round(((result.legacyOpenPageMs - result.openPageMs) / result.legacyOpenPageMs) * 100)
+      : 0;
   const rows: Array<[string, string]> = [
     ["dataset", `${result.totalRows.toLocaleString("en-US")} rows (90% done)`],
     ["scoped bulk read (5 repos)", `${formatMs(result.scopedBulkReadMs)} (${result.scopedBulkReadCount} ids)`],
     ["queue health summary", formatMs(result.queueHealthSummaryMs)],
     ["failed writeback depth", formatMs(result.failedDepthMs)],
     ["quiet-digest order (25 repos)", formatMs(result.quietOrderMs)],
+    [
+      "open-page (70% quiet)",
+      `${formatMs(result.openPageMs)} (vs ${formatMs(result.legacyOpenPageMs)} join, ${openDeltaPct >= 0 ? `${openDeltaPct}% faster` : `${Math.abs(openDeltaPct)}% slower`})`,
+    ],
     ["age=7d covering facets", formatMs(result.age7dFacetMs)],
     ["7-repo multi-select inbox", formatMs(result.sevenRepoInboxMs)],
     [
