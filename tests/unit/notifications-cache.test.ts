@@ -4,11 +4,14 @@ import {
   applyBulkToCache,
   applyRepoDoneToCache,
   applyRepoReadToCache,
+  clearRepoWokeInCache,
   filtersOfKey,
   flattenPages,
   loadedItems,
   mergeItemInCache,
   removeItemFromCache,
+  restoreRepoWokeInCache,
+  snapshotRepoWokeInCache,
   type NotificationPages,
   type NotificationsCache,
 } from "@/lib/notifications-cache";
@@ -304,6 +307,173 @@ describe("a confirmed change to one row", () => {
   test("a thread that is not loaded changes nothing", () => {
     const data = twoPages();
     expect(removeItemFromCache(data, "n99")).toBe(data);
+  });
+
+  test("clearing a repository's Woke state updates rows, quiet groups, and facets", () => {
+    const base = twoPages();
+    const wokeAt = 1_700_000_000_000;
+    const withWoke: NotificationPages = {
+      ...base,
+      pages: base.pages.map((p) => ({
+        ...p,
+        mainFlow: p.mainFlow.map((row) => ({ ...row, isWoke: true, wokeAt })),
+        collapsedSection: p.collapsedSection.map((group) => ({ ...group, isWoke: true, wokeAt })),
+        facets: {
+          ...p.facets,
+          repos: p.facets.repos.map((repo) => ({
+            ...repo,
+            isWoke: true,
+            wokeAt,
+            snoozedUntil: wokeAt,
+          })),
+        },
+      })),
+    };
+
+    const next = clearRepoWokeInCache(withWoke, "acme--api") as NotificationPages;
+    for (const p of next.pages) {
+      for (const row of p.mainFlow) {
+        expect(row.isWoke).toBe(row.repositoryId !== "acme--api");
+        expect(row.wokeAt).toBe(row.repositoryId === "acme--api" ? null : wokeAt);
+      }
+      const apiGroup = p.collapsedSection.find((g) => g.repositoryId === "acme--api");
+      expect(apiGroup?.isWoke).toBe(false);
+      expect(apiGroup?.wokeAt).toBeNull();
+      const apiFacet = p.facets.repos.find((r) => r.id === "acme--api");
+      expect(apiFacet).toMatchObject({ isWoke: false, wokeAt: null, snoozedUntil: null });
+      const webFacet = p.facets.repos.find((r) => r.id === "acme--web");
+      expect(webFacet).toMatchObject({ isWoke: true, wokeAt, snoozedUntil: wokeAt });
+    }
+  });
+
+  test("restoring a repository's Woke snapshot leaves concurrent sibling updates intact", () => {
+    const base = twoPages();
+    const wokeWeb = 1_700_000_000_000;
+    const wokeApi = 1_700_000_060_000;
+    const withBothWoke: NotificationPages = {
+      ...base,
+      pages: base.pages.map((p) => ({
+        ...p,
+        mainFlow: p.mainFlow.map((row) => ({
+          ...row,
+          isWoke: true,
+          wokeAt: row.repositoryId === "acme--web" ? wokeWeb : wokeApi,
+        })),
+        collapsedSection: p.collapsedSection.map((group) => ({
+          ...group,
+          isWoke: true,
+          wokeAt: wokeApi,
+        })),
+        facets: {
+          ...p.facets,
+          repos: p.facets.repos.map((repo) => {
+            const ts = repo.id === "acme--web" ? wokeWeb : wokeApi;
+            return { ...repo, isWoke: true, wokeAt: ts, snoozedUntil: ts };
+          }),
+        },
+      })),
+    };
+
+    // Simulate concurrent optimistic clears: web first, then api.
+    const webSnap = snapshotRepoWokeInCache(withBothWoke, "acme--web");
+    expect(webSnap).not.toBeNull();
+    const afterWebClear = clearRepoWokeInCache(withBothWoke, "acme--web");
+
+    const apiSnap = snapshotRepoWokeInCache(afterWebClear, "acme--api");
+    expect(apiSnap).not.toBeNull();
+    const afterBothClear = clearRepoWokeInCache(afterWebClear, "acme--api");
+
+    // Web fails first -> restores only web, keeping api cleared.
+    const afterWebRestore = restoreRepoWokeInCache(
+      afterBothClear,
+      "acme--web",
+      webSnap!
+    ) as NotificationPages;
+    for (const p of afterWebRestore.pages) {
+      expect(p.facets.repos.find((r) => r.id === "acme--web")).toMatchObject({
+        isWoke: true,
+        wokeAt: wokeWeb,
+        snoozedUntil: wokeWeb,
+      });
+      expect(p.facets.repos.find((r) => r.id === "acme--api")).toMatchObject({
+        isWoke: false,
+        wokeAt: null,
+        snoozedUntil: null,
+      });
+    }
+
+    // Api fails second -> restores api without clobbering web's restored state.
+    const afterBothRestore = restoreRepoWokeInCache(
+      afterWebRestore,
+      "acme--api",
+      apiSnap!
+    ) as NotificationPages;
+    for (const p of afterBothRestore.pages) {
+      expect(p.facets.repos.find((r) => r.id === "acme--web")).toMatchObject({
+        isWoke: true,
+        wokeAt: wokeWeb,
+        snoozedUntil: wokeWeb,
+      });
+      expect(p.facets.repos.find((r) => r.id === "acme--api")).toMatchObject({
+        isWoke: true,
+        wokeAt: wokeApi,
+        snoozedUntil: wokeApi,
+      });
+      expect(p.collapsedSection.find((g) => g.repositoryId === "acme--api")).toMatchObject({
+        isWoke: true,
+        wokeAt: wokeApi,
+      });
+      for (const row of p.mainFlow) {
+        expect(row.isWoke).toBe(true);
+        expect(row.wokeAt).toBe(row.repositoryId === "acme--web" ? wokeWeb : wokeApi);
+      }
+    }
+  });
+
+  test("snapshot returns null when a repo is not woken, and restore skips newly snoozed repos", () => {
+    const base = twoPages();
+    expect(snapshotRepoWokeInCache(base, "acme--web")).toBeNull();
+
+    const wokeAt = 1_700_000_000_000;
+    const futureSnooze = 1_800_000_000_000;
+    const withWoke: NotificationPages = {
+      ...base,
+      pages: base.pages.map((p) => ({
+        ...p,
+        facets: {
+          ...p.facets,
+          repos: p.facets.repos.map((r) =>
+            r.id === "acme--web" ? { ...r, isWoke: true, wokeAt, snoozedUntil: wokeAt } : r
+          ),
+        },
+      })),
+    };
+
+    const snap = snapshotRepoWokeInCache(withWoke, "acme--web")!;
+    const reSnoozed: NotificationPages = {
+      ...withWoke,
+      pages: withWoke.pages.map((p) => ({
+        ...p,
+        facets: {
+          ...p.facets,
+          repos: p.facets.repos.map((r) =>
+            r.id === "acme--web"
+              ? { ...r, isWoke: false, wokeAt: null, isSnoozed: true, snoozedUntil: futureSnooze }
+              : r
+          ),
+        },
+      })),
+    };
+
+    const restored = restoreRepoWokeInCache(reSnoozed, "acme--web", snap) as NotificationPages;
+    for (const p of restored.pages) {
+      expect(p.facets.repos.find((r) => r.id === "acme--web")).toMatchObject({
+        isWoke: false,
+        wokeAt: null,
+        isSnoozed: true,
+        snoozedUntil: futureSnooze,
+      });
+    }
   });
 });
 

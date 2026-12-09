@@ -3,7 +3,7 @@ import { nowMs } from "@/lib/clock";
 import { count, eq } from "drizzle-orm";
 import { notifications, repositories } from "@/db/schema";
 import { formatDueDate, isDue } from "@/lib/digest";
-import { formatSnoozeUntil, isSnoozed } from "@/lib/snooze";
+import { formatSnoozeUntil, isSnoozed, isWoke, wokeAtOf } from "@/lib/snooze";
 
 export const dynamic = "force-dynamic";
 
@@ -35,8 +35,10 @@ export async function GET() {
       snoozedUntil: repo.snoozedUntil,
       isSnoozed: isSnoozed(repo.snoozedUntil, now),
       snoozeLabel: formatSnoozeUntil(repo.snoozedUntil, now),
+      isWoke: isWoke(repo.snoozedUntil, now),
+      wokeAt: wokeAtOf(repo.snoozedUntil, now),
       pinned: repo.pinned === 1,
     });
   }
-  return NextResponse.json({ repositories: result });
+  return NextResponse.json({ now, repositories: result });
 }
