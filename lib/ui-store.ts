@@ -42,6 +42,8 @@ export interface SyncResultInput {
   ok: boolean;
   error: string | null;
   pollSecs?: number;
+  /** Automatic background syncs skip cross-route toast banners and record failure backoff. */
+  silent?: boolean;
 }
 
 interface UIState {
@@ -59,6 +61,8 @@ interface UIState {
   syncPollSecs: number;
   syncError: string | null;
   syncFeedback: SyncFeedback | null;
+  lastSyncCompletedAt: number | null;
+  lastSyncFailureAt: number | null;
   scrollTopRequest: number;
   /** Narrows the inbox repository list; set from the palette, edited in the sidebar. */
   repoListFilter: string;
@@ -126,6 +130,8 @@ function baseState(): Pick<
   | "syncPollSecs"
   | "syncError"
   | "syncFeedback"
+  | "lastSyncCompletedAt"
+  | "lastSyncFailureAt"
   | "scrollTopRequest"
   | "repoListFilter"
 > {
@@ -144,6 +150,8 @@ function baseState(): Pick<
     syncPollSecs: 60,
     syncError: null,
     syncFeedback: null,
+    lastSyncCompletedAt: null,
+    lastSyncFailureAt: null,
     scrollTopRequest: 0,
     repoListFilter: "",
   };
@@ -219,24 +227,29 @@ export const useUIStore = create<UIState>()((set, get) => ({
       set({ activeSyncRuns, activeSyncMode: nextMode });
       return;
     }
-    syncFeedbackSeq += 1;
+    const silent = result.silent === true;
     const message = result.ok
       ? result.mode === "full"
         ? "Full sync complete."
         : "Synced from GitHub."
       : (result.error ?? "Sync failed. Showing last loaded data.");
+    const nextFeedback: SyncFeedback | null = silent
+      ? null
+      : {
+          kind: result.ok ? "success" : "error",
+          mode: result.mode,
+          message,
+          n: (syncFeedbackSeq += 1),
+        };
     set({
       activeSyncRuns,
       activeSyncMode: nextMode,
       syncPollSecs:
         typeof result.pollSecs === "number" ? result.pollSecs : state.syncPollSecs,
       syncError: result.ok ? null : message,
-      syncFeedback: {
-        kind: result.ok ? "success" : "error",
-        mode: result.mode,
-        message,
-        n: syncFeedbackSeq,
-      },
+      lastSyncCompletedAt: result.ok ? Date.now() : state.lastSyncCompletedAt,
+      lastSyncFailureAt: result.ok ? null : Date.now(),
+      syncFeedback: nextFeedback,
     });
   },
   dismissSyncFeedback: () =>

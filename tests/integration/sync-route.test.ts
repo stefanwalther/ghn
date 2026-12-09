@@ -1100,4 +1100,71 @@ describe("US2 subject freshness in one server process (SC-006)", () => {
       .filter((r) => r.path === "/notifications/threads/t_001");
     expect(sixthChecks).toHaveLength(0);
   });
+
+  test("automatic syncs reuse the cached connection probe and throttle GraphQL on 304", async () => {
+    // Initial full sync warms lastSyncAt, lastModified, lastSubjectRefreshAt, and probe cache
+    // (beforeEach seeds an open issue subject so GraphQL runs whenever unthrottled).
+    await sync();
+
+    standIn.setScenario("/notifications", { status: 304 });
+
+    // 5 minutes later (within the 15-minute GraphQL throttle window): an automatic
+    // 304 sync skips both /user (if probe cache is warm) and /graphql.
+    const tAuto1 = NOW + 5 * 60_000;
+    process.env.GHN_NOW = String(tAuto1);
+    const { GET: getConnection } = await import("@/app/api/connection/route");
+    await getConnection(new Request("http://localhost/api/connection?fresh=1"));
+
+    const beforeAuto1 = standIn.requests.length;
+    const auto1 = await sync({ auto: true });
+    expect(auto1).toMatchObject({ fresh: true, notModified: true, lastSyncAt: tAuto1 });
+    const auto1Paths = standIn.requests.slice(beforeAuto1).map((r) => r.path);
+    expect(auto1Paths).toEqual(["/notifications"]);
+
+    // Manual sync inside the 15-minute window still probes /user fresh and runs GraphQL.
+    const tManual = tAuto1 + 2 * 60_000;
+    process.env.GHN_NOW = String(tManual);
+    const beforeManual = standIn.requests.length;
+    await sync();
+    const manualPaths = standIn.requests.slice(beforeManual).map((r) => r.path);
+    expect(manualPaths).toContain("/user");
+    expect(manualPaths).toContain("/graphql");
+
+    // Once 15 minutes pass since lastSubjectRefreshAt, an automatic 304 sync runs GraphQL again.
+    const tAuto2 = tManual + 15 * 60_000;
+    process.env.GHN_NOW = String(tAuto2);
+    const beforeAuto2 = standIn.requests.length;
+    await sync({ auto: true });
+    const auto2Paths = standIn.requests.slice(beforeAuto2).map((r) => r.path);
+    expect(auto2Paths).toContain("/graphql");
+  });
+
+  test("throttled automatic 304 syncs still drain due pending thread checks without GraphQL", async () => {
+    await sync();
+    expect(await row("t_001")).toMatchObject({ isRead: 0 });
+    expect(await syncStateValue("lastSubjectRefreshAt")).toBe(String(NOW));
+
+    // Queue a retryable REST thread check due after 1 minute, and mark the remote thread read.
+    await db.insert(syncState).values({
+      key: "threadCheck:t_001",
+      value: JSON.stringify({ id: "t_001", attempts: 1, nextAttemptAt: NOW + 60_000 }),
+    });
+    standIn.setThreads(
+      buildThreads(standIn.url).map((t) => (t.id === "t_001" ? { ...t, unread: false } : t))
+    );
+    standIn.setScenario("/notifications", { status: 304 });
+
+    const tAuto = NOW + 5 * 60_000;
+    process.env.GHN_NOW = String(tAuto);
+    const beforeAuto = standIn.requests.length;
+    await sync({ auto: true });
+
+    const autoPaths = standIn.requests.slice(beforeAuto).map((r) => r.path);
+    expect(autoPaths).not.toContain("/graphql");
+    expect(autoPaths).toContain("/notifications/threads/t_001");
+    expect(await row("t_001")).toMatchObject({ isRead: 1 });
+    expect(await syncStateValue("threadCheck:t_001")).toBeNull();
+    // Draining pending REST checks does not bump the GraphQL throttle timestamp.
+    expect(await syncStateValue("lastSubjectRefreshAt")).toBe(String(NOW));
+  });
 });

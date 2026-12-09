@@ -14,6 +14,7 @@ import { computeNextDueAt } from "@/lib/digest";
 import type { GhThread, SubjectSnapshot } from "@/lib/github";
 import { chunkIds, mapWithLimit } from "@/lib/batch";
 import { readSubjectRetries, recordSubjectResolutionInTx } from "@/lib/subject-retries";
+import { isSyncStale } from "@/lib/sync-settings";
 
 export function repoIdForFullName(fullName: string): string {
   return fullName.toLowerCase().replace(/\//g, "--");
@@ -43,8 +44,7 @@ export async function readSyncStatus(db: Db, nowMs = Date.now()): Promise<SyncSt
   const pollRaw = await readSyncState(db, "pollIntervalSecs");
   const lastSyncAt = lastSyncRaw ? Number.parseInt(lastSyncRaw, 10) : null;
   const pollIntervalSecs = Number.parseInt(pollRaw ?? "60", 10) || 60;
-  const stale =
-    lastSyncAt !== null && nowMs - lastSyncAt > 2 * pollIntervalSecs * 1000;
+  const stale = isSyncStale(lastSyncAt, pollIntervalSecs, nowMs);
   return { lastSyncAt, pollIntervalSecs, stale };
 }
 

@@ -7,6 +7,7 @@ import { useConnection } from "@/lib/queries";
 import { useUIStore } from "@/lib/ui-store";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
 import { formatRelativeTime } from "@/lib/format-relative";
+import { isSyncStale } from "@/lib/sync-settings";
 
 interface ConnStatus {
   connected: boolean;
@@ -83,9 +84,7 @@ export function BrandMark() {
   }, [refetchConnection]);
 
   const stale =
-    conn !== null &&
-    conn.lastSyncAt !== null &&
-    nowMs - conn.lastSyncAt > 2 * conn.pollIntervalSecs * 1000;
+    conn !== null && isSyncStale(conn.lastSyncAt, conn.pollIntervalSecs, nowMs);
   const waiting = conn !== null && (!conn.connected || stale);
   const state = syncing ? "syncing" : waiting ? "waiting" : "ready";
   const lastSyncedAbsolute =

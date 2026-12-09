@@ -262,7 +262,8 @@ function InboxView() {
   const sync = useSyncFlow(filters);
   const {
     lastSyncAt,
-    stale,
+    serverNow: syncServerNow,
+    fetchedAt,
     syncError,
     conn,
     syncing,
@@ -436,7 +437,7 @@ function InboxView() {
   }, [status]);
 
   const refresh = sync.refresh;
-  const onHeaderRefresh = useStableCallback((opts?: { full?: boolean }) => {
+  const onHeaderRefresh = useStableCallback((opts?: { full?: boolean; auto?: boolean }) => {
     void refresh(opts);
   });
 
@@ -1570,8 +1571,10 @@ function InboxView() {
         <div className="flex items-center gap-2">
           <SyncStatusControls
             lastSyncAt={lastSyncAt}
+            serverNow={syncServerNow}
+            fetchedAt={fetchedAt}
+            connected={conn?.connected ?? null}
             pollSecs={pollSecs}
-            stale={stale}
             syncing={syncing}
             refreshing={refreshing}
             onRefresh={onHeaderRefresh}
@@ -1779,13 +1782,13 @@ function InboxView() {
               </Button>
             </div>
           ) : null}
-          {conn?.connected !== false && (stale || syncError) ? (
+          {conn?.connected !== false && syncError ? (
             <div
               role="alert"
               className="flex flex-wrap items-center gap-2 rounded-lg border border-input bg-card px-4 py-3 shadow-sm"
             >
               <p className="flex-1 text-sm text-muted-foreground">
-                {syncError ?? "Data may be stale."}
+                {syncError}
                 {lastSyncAt !== null ? (
                   <>
                     {" Last synced "}

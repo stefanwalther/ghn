@@ -173,6 +173,7 @@ interface StubOptions {
   notifications?: unknown;
   connection?: unknown;
   thread?: unknown;
+  sync?: unknown;
   /** Fail the first notifications read, then behave normally. */
   failFirstNotifications?: boolean;
 }
@@ -209,7 +210,9 @@ function installFetch(options: StubOptions = {}) {
       );
     }
     if (url.includes("/api/sync")) {
-      return Response.json({ fresh: true, pollIntervalSecs: 60, lastSyncAt: Date.now() });
+      return Response.json(
+        options.sync ?? { fresh: true, pollIntervalSecs: 60, lastSyncAt: Date.now() }
+      );
     }
     return Response.json({});
   });
@@ -1542,18 +1545,29 @@ describe("inbox screen", () => {
     expect(screen.getByText("Fix flaky login redirect")).toBeInTheDocument();
   });
 
-  test("warns that the cached data is stale", async () => {
-    installFetch({
+  test("keeps aged data out of the error banner and shows the banner only on sync failure", async () => {
+    const fetchMock = installFetch({
       notifications: {
         ...notificationsPayload,
         lastSyncAt: Date.parse("2026-01-15T10:00:00Z"),
         stale: true,
       },
+      sync: {
+        fresh: false,
+        reason: "network",
+      },
     });
 
     renderWithQuery(<InboxPage />);
 
-    expect(await screen.findByText(/Data may be stale\./)).toBeInTheDocument();
+    await screen.findByText("Fix flaky login redirect");
+    expect(screen.queryByText(/Data may be stale/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh inbox from GitHub" }));
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/sync")).toHaveLength(1);
+    });
+    expect(await screen.findByText(/GitHub unreachable\./)).toBeInTheDocument();
     expect(screen.getByText(/Last synced/)).toBeInTheDocument();
   });
 
