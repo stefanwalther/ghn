@@ -291,28 +291,28 @@ describe("stale and conditional sync state", () => {
       pollIntervalSecs: 60,
       stale: false,
     });
-    await writeSyncState(db, "lastSyncAt", String(now - 60_000));
+    await writeSyncState(db, "lastSyncAt", String(now - 10 * 60_000));
     expect(await readSyncStatus(db, now)).toEqual({
-      lastSyncAt: now - 60_000,
+      lastSyncAt: now - 10 * 60_000,
       pollIntervalSecs: 60,
       stale: false,
     });
-    await writeSyncState(db, "lastSyncAt", String(now - 121_000));
+    await writeSyncState(db, "lastSyncAt", String(now - 31 * 60_000));
     expect(await readSyncStatus(db, now)).toEqual({
-      lastSyncAt: now - 121_000,
+      lastSyncAt: now - 31 * 60_000,
       pollIntervalSecs: 60,
       stale: true,
     });
   });
 
-  test("readSyncStatus honors a custom poll interval", async () => {
+  test("readSyncStatus honors a larger custom poll interval", async () => {
     const db = createMemoryDb().db;
     const now = 1792000000000;
-    await writeSyncState(db, "pollIntervalSecs", "600");
-    await writeSyncState(db, "lastSyncAt", String(now - 1_000_000));
-    // 1000s old with a 600s poll window (stale past 1200s) is still fresh.
+    await writeSyncState(db, "pollIntervalSecs", "1800");
+    await writeSyncState(db, "lastSyncAt", String(now - 3_500_000));
+    // 3500s old with an 1800s poll window (stale past 3600s) is still fresh.
     expect((await readSyncStatus(db, now)).stale).toBe(false);
-    await writeSyncState(db, "lastSyncAt", String(now - 1_201_000));
+    await writeSyncState(db, "lastSyncAt", String(now - 3_601_000));
     expect((await readSyncStatus(db, now)).stale).toBe(true);
   });
 

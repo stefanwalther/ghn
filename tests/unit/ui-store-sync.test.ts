@@ -196,4 +196,48 @@ describe("UI store sync state", () => {
     useUIStore.getState().dismissSyncFeedback();
     expect(useUIStore.getState().syncFeedback).toBeNull();
   });
+
+  test("silent automatic syncs skip syncFeedback and any sync failure records backoff", () => {
+    const okRun = useUIStore.getState().beginSync("refresh");
+    useUIStore.getState().finishSync(okRun, {
+      mode: "refresh",
+      ok: true,
+      error: null,
+      silent: true,
+    });
+    expect(useUIStore.getState().syncFeedback).toBeNull();
+    expect(useUIStore.getState().syncError).toBeNull();
+    expect(useUIStore.getState().lastSyncFailureAt).toBeNull();
+
+    const failRun = useUIStore.getState().beginSync("refresh");
+    useUIStore.getState().finishSync(failRun, {
+      mode: "refresh",
+      ok: false,
+      error: "GitHub unreachable.",
+      silent: true,
+    });
+    expect(useUIStore.getState().syncFeedback).toBeNull();
+    expect(useUIStore.getState().syncError).toBe("GitHub unreachable.");
+    expect(useUIStore.getState().lastSyncFailureAt).not.toBeNull();
+
+    const recoveryRun = useUIStore.getState().beginSync("refresh");
+    useUIStore.getState().finishSync(recoveryRun, {
+      mode: "refresh",
+      ok: true,
+      error: null,
+      silent: true,
+    });
+    expect(useUIStore.getState().syncError).toBeNull();
+    expect(useUIStore.getState().lastSyncFailureAt).toBeNull();
+
+    // A manual sync failure also records backoff so tab focus does not retry immediately.
+    const manualFail = useUIStore.getState().beginSync("refresh");
+    useUIStore.getState().finishSync(manualFail, {
+      mode: "refresh",
+      ok: false,
+      error: "GitHub rate limit reached.",
+    });
+    expect(useUIStore.getState().syncFeedback?.kind).toBe("error");
+    expect(useUIStore.getState().lastSyncFailureAt).not.toBeNull();
+  });
 });

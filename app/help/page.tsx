@@ -112,8 +112,8 @@ function DigestHelp() {
 function TroubleshootingHelp() {
   return (
     <TipsList>
-      <Tip>Wondering how fresh the data is? The header shows the last GitHub sync.</Tip>
-      <Tip>Seeing “Data may be stale”? Nothing is lost, the last loaded rows stay put. Select Retry to sync again.</Tip>
+      <Tip>Wondering how fresh the data is? Click the sync timestamp in the header to refresh anytime, or adjust automatic syncing under Settings.</Tip>
+      <Tip>If a sync fails, nothing is lost and the cached rows stay readable. Select Retry on the error banner to try again.</Tip>
       <Tip>When the banner says GitHub is disconnected, the server cannot reach GitHub. Set <Code>GH_TOKEN</Code> or run <Code>gh auth login</Code> on the server, then retry.</Tip>
       <Tip>If the inbox is empty on first run, reseed the demo data, then sync to load your notifications.</Tip>
     </TipsList>

@@ -496,9 +496,9 @@ describe("the sync state in the response", () => {
   });
 
   test("an old sync makes the inbox stale", async () => {
-    await writeSyncState(db, "lastSyncAt", String(NOW - 10 * 60 * 1000));
+    await writeSyncState(db, "lastSyncAt", String(NOW - 35 * 60 * 1000));
     const body = await load();
-    expect(body.lastSyncAt).toBe(NOW - 10 * 60 * 1000);
+    expect(body.lastSyncAt).toBe(NOW - 35 * 60 * 1000);
     expect(body.stale).toBe(true);
   });
 

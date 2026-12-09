@@ -512,9 +512,13 @@ export interface ConnectionState {
  */
 export async function executeSync(
   client: QueryClient,
-  opts?: { full?: boolean }
+  opts?: { full?: boolean; auto?: boolean }
 ): Promise<SyncResponse | null> {
   const full = opts?.full === true;
+  const auto = opts?.auto === true && !full;
+  if (auto && useUIStore.getState().activeSyncRuns.length > 0) {
+    return null;
+  }
   const mode: SyncMode = full ? "full" : "refresh";
   const runId = useUIStore.getState().beginSync(mode);
   let ok = false;
@@ -524,7 +528,7 @@ export async function executeSync(
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(full ? { full: true } : {}),
+        body: JSON.stringify(full ? { full: true } : auto ? { auto: true } : {}),
         cache: "no-store",
       },
       SYNC_TIMEOUT_MS
@@ -539,6 +543,7 @@ export async function executeSync(
         ok: false,
         error: syncErrorMessage(data.reason),
         pollSecs,
+        silent: auto,
       });
     } else {
       ok = true;
@@ -547,6 +552,7 @@ export async function executeSync(
         ok: true,
         error: null,
         pollSecs,
+        silent: auto,
       });
     }
     return data;
@@ -555,6 +561,7 @@ export async function executeSync(
       mode,
       ok: false,
       error: "Sync failed. Showing last loaded data.",
+      silent: auto,
     });
     return null;
   } finally {
@@ -612,7 +619,7 @@ export function useSyncFlow(filters: InboxFilters) {
   // an idle inbox never re-renders its rows once a second.
 
   const refresh = React.useCallback(
-    async (opts?: { full?: boolean }) => {
+    async (opts?: { full?: boolean; auto?: boolean }) => {
       await executeSync(client, opts);
     },
     [client]
@@ -624,6 +631,10 @@ export function useSyncFlow(filters: InboxFilters) {
       : typeof connectionQuery.data?.lastSyncAt === "number"
         ? connectionQuery.data.lastSyncAt
         : null;
+  const serverNow =
+    typeof notifQuery.data?.now === "number" ? notifQuery.data.now : null;
+  const fetchedAt =
+    notifQuery.dataUpdatedAt > 0 ? notifQuery.dataUpdatedAt : null;
   const stale = notifQuery.data?.stale === true;
   const connData = connectionQuery.data;
   const conn: ConnectionState | null = connData
@@ -635,6 +646,8 @@ export function useSyncFlow(filters: InboxFilters) {
     syncing,
     pollSecs,
     lastSyncAt,
+    serverNow,
+    fetchedAt,
     stale,
     syncError,
     conn,

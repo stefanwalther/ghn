@@ -37,6 +37,9 @@ import {
 
 export const dynamic = "force-dynamic";
 
+/** Minimum interval between GraphQL subject refreshes on quiet automatic 304 syncs. */
+const AUTO_SUBJECT_REFRESH_INTERVAL_MS = 15 * 60_000;
+
 /** Queue fields shared by every sync response shape. */
 async function queueJson(db: Parameters<typeof queueHealth>[0], now: number) {
   const health = await queueHealth(db, now);
@@ -84,12 +87,14 @@ export async function POST(request: Request) {
   const { db } = await import("@/db/client");
   const body = await request.json().catch(() => null);
   const forceFull = body?.full === true;
+  const isAuto = body?.auto === true && !forceFull;
   const now = nowMs();
 
   const token = await getStoredToken();
-  // A sync always asks GitHub again; its answer refreshes the cached check
-  // the connection route serves.
-  const probe = await probeConnection(token, { fresh: true });
+  // Manual syncs always ask GitHub again so the cached connection check
+  // refreshes. Automatic background syncs reuse the 60s probe cache and let
+  // 401 handling below drop both caches if a credential was revoked.
+  const probe = await probeConnection(token, { fresh: !isAuto });
   if (!probe.connected || !token) {
     const lastSyncAt = Number.parseInt((await readSyncState(db, "lastSyncAt")) ?? "0", 10) || null;
     return NextResponse.json({
@@ -163,16 +168,24 @@ export async function POST(request: Request) {
   }
 
   const full = forceFull || isFirstSync;
+  const lastSubjectRaw = await readSyncState(db, "lastSubjectRefreshAt");
+  const lastSubjectRefreshAt = lastSubjectRaw ? Number.parseInt(lastSubjectRaw, 10) : null;
+  const shouldRefreshSubjectsOnNotModified =
+    !isAuto ||
+    lastSubjectRefreshAt === null ||
+    now - lastSubjectRefreshAt >= AUTO_SUBJECT_REFRESH_INTERVAL_MS;
   // On incremental syncs, overlap the read-only GraphQL subject refresh with
   // `/notifications?since=` so the two main network legs run concurrently.
-  // Prefetched results are only applied after `/notifications` succeeds.
+  // Automatic syncs throttle this on quiet 304 checks so they spend zero quota.
   const [listed, prefetched] = await Promise.all([
     listNotifications(token, {
       since: full || !lastSyncAt ? null : new Date(lastSyncAt).toISOString(),
       ifModifiedSince: full ? null : lastModified,
       full,
     }),
-    full ? Promise.resolve(null) : prefetchActiveSubjects(db, token),
+    full || !shouldRefreshSubjectsOnNotModified
+      ? Promise.resolve(null)
+      : prefetchActiveSubjects(db, token),
   ]);
   if (!listed.ok || !listed.data) {
     if (listed.reason === "auth") {
@@ -205,8 +218,10 @@ export async function POST(request: Request) {
     const skipIds = new Set(retried.resolvedIds);
     if (prefetched) {
       await applyActiveSubjectUpdates(db, token, prefetched, { skipIds, now });
-    } else {
+      await writeSyncState(db, "lastSubjectRefreshAt", String(now));
+    } else if (shouldRefreshSubjectsOnNotModified) {
       await refreshActiveSubjects(db, token, { skipIds, now });
+      await writeSyncState(db, "lastSubjectRefreshAt", String(now));
     }
     await reapplyPendingReads(db);
     await writeSyncState(db, "lastSyncAt", String(now));
@@ -250,6 +265,7 @@ export async function POST(request: Request) {
   } else {
     await refreshActiveSubjects(db, token, { skipIds, syncedThreadIds, now });
   }
+  await writeSyncState(db, "lastSubjectRefreshAt", String(now));
   // Upsert and thread refresh recompute isRead from the remote unread flag,
   // which would revert a locally-read row whose PATCH is still queued.
   // Restore those while the retry is pending; explicit unread rows

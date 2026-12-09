@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import * as React from "react";
 import { renderWithQuery } from "./support/render-with-query";
-import { resetUIStore } from "@/lib/ui-store";
+import { resetUIStore, useUIStore } from "@/lib/ui-store";
+import { saveAutoSyncMode } from "@/lib/sync-settings";
 import type { InboxItem } from "@/components/inbox/notification-list";
 
 /**
@@ -173,7 +174,6 @@ describe("the sync status controls", () => {
 
   const base = {
     pollSecs: 60,
-    stale: false,
     syncing: false,
     refreshing: false,
     onRefresh: () => {},
@@ -239,5 +239,117 @@ describe("the sync status controls", () => {
 
     rerender(<SyncStatusControls {...base} lastSyncAt={NOW + 5 * 60_000} />);
     expect(screen.getByText("· 60s")).toBeInTheDocument();
+  });
+
+  test("shows Syncing… while in flight and Sync when never synced", () => {
+    const { rerender } = render(<SyncStatusControls {...base} lastSyncAt={null} />);
+    expect(screen.getByRole("button", { name: "Refresh inbox from GitHub" })).toHaveTextContent("Sync");
+
+    rerender(<SyncStatusControls {...base} lastSyncAt={NOW} syncing />);
+    expect(screen.getByRole("button", { name: "Refresh inbox from GitHub" })).toHaveTextContent("Syncing…");
+  });
+
+  test("auto-syncs on open and tab return when overdue, and respects manual mode", () => {
+    vi.useFakeTimers();
+    const current = NOW + 10 * 60_000;
+    vi.setSystemTime(current);
+    const onRefresh = vi.fn();
+
+    render(
+      <SyncStatusControls
+        {...base}
+        lastSyncAt={NOW}
+        serverNow={current}
+        fetchedAt={current}
+        connected
+        onRefresh={onRefresh}
+      />
+    );
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(onRefresh).toHaveBeenCalledWith({ auto: true });
+
+    // Switching to manual mode suppresses focus auto-syncs.
+    onRefresh.mockClear();
+    act(() => {
+      saveAutoSyncMode("manual");
+    });
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(onRefresh).not.toHaveBeenCalled();
+  });
+
+  test("auto-syncs on a timer in 5m mode without skipping cycles after latency and backs off on failure", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    saveAutoSyncMode("5m");
+    const onRefresh = vi.fn();
+
+    const { rerender } = render(
+      <SyncStatusControls
+        {...base}
+        lastSyncAt={NOW}
+        serverNow={NOW}
+        fetchedAt={NOW}
+        connected
+        onRefresh={onRefresh}
+      />
+    );
+    // Fresh at mount: no immediate sync.
+    expect(onRefresh).not.toHaveBeenCalled();
+
+    // After 5 minutes on a visible tab, the scheduled timer fires once.
+    act(() => {
+      vi.advanceTimersByTime(5 * 60_000);
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(onRefresh).toHaveBeenCalledWith({ auto: true });
+
+    // Simulate a sync that took 400ms and landed with a fresh server timestamp.
+    onRefresh.mockClear();
+    const afterSync = NOW + 5 * 60_000 + 400;
+    vi.setSystemTime(afterSync);
+    rerender(
+      <SyncStatusControls
+        {...base}
+        lastSyncAt={NOW + 5 * 60_000 + 200}
+        serverNow={afterSync}
+        fetchedAt={afterSync}
+        connected
+        onRefresh={onRefresh}
+      />
+    );
+    // 5 minutes after the new lastSyncAt, the second cycle still fires on time.
+    act(() => {
+      vi.advanceTimersByTime(5 * 60_000 - 200);
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    // Record a manual failure; focusing inside the 5-minute backoff does not retry automatically.
+    onRefresh.mockClear();
+    act(() => {
+      const runId = useUIStore.getState().beginSync("refresh");
+      useUIStore.getState().finishSync(runId, {
+        mode: "refresh",
+        ok: false,
+        error: "network",
+      });
+    });
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(onRefresh).not.toHaveBeenCalled();
+  });
+
+  test("omits the fixed-width countdown slot outside the poll window", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW + 5 * 60_000);
+    const { container } = render(<SyncStatusControls {...base} lastSyncAt={NOW} />);
+    expect(container.querySelector(".min-w-\\[5ch\\]")).toBeNull();
+
+    vi.setSystemTime(NOW + 10_000);
+    const { container: inWindow } = render(<SyncStatusControls {...base} lastSyncAt={NOW} />);
+    expect(inWindow.querySelector(".min-w-\\[5ch\\]")).toHaveTextContent("· 50s");
   });
 });

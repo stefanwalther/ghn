@@ -4,6 +4,7 @@ import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { SyncSpinner } from "@/components/ui/sync-spinner";
+import { SyncSettingsPicker } from "@/components/sync-settings-picker";
 import { ThemePicker } from "@/components/theme-picker";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { LoadingSettingsSection } from "@/components/inbox/empty-states";
@@ -55,7 +56,7 @@ export default function SettingsPage() {
         <div>
           <h1 className="text-xl font-semibold">Settings</h1>
           <p className="text-sm text-muted-foreground">
-            Appearance, experimental features, database location, and GitHub auth status.
+            Appearance, automatic sync, experimental features, database location, and GitHub auth status.
           </p>
         </div>
         <Button
@@ -82,6 +83,21 @@ export default function SettingsPage() {
         </CardHeader>
         <CardContent>
           <ThemePicker />
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-sm">
+            Sync
+          </CardTitle>
+          <CardDescription>
+            How the inbox stays fresh in this browser. Quiet background checks use
+            conditional requests and pause while the tab is hidden.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <SyncSettingsPicker />
         </CardContent>
       </Card>
 
