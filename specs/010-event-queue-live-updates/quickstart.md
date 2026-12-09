@@ -41,11 +41,12 @@ GHN_DB_PATH=/tmp/ghn-manual-e2e/e2e.db GHN_NOW=2026-01-15T12:00:00Z \
 GHN_DB_PATH=/tmp/ghn-manual-e2e/e2e.db \
 GHN_TOKEN=e2e-stand-in-token \
 GHN_API_BASE=http://127.0.0.1:21221 \
+GHN_DISABLE_UPDATE_CHECK=1 \
 GHN_NOW=2026-01-15T12:00:00Z \
   make dev
 ```
 
-Or build first (`make build`) and run `bun run start` with the same `GHN_DB_PATH`, `GHN_TOKEN`, `GHN_API_BASE`, and `GHN_NOW` variables, then open the browser:
+Or build first (`make build`) and run `bun run start` with the same `GHN_DB_PATH`, `GHN_TOKEN`, `GHN_API_BASE`, `GHN_DISABLE_UPDATE_CHECK=1`, and `GHN_NOW` variables, then open the browser:
 
 1. **Dormant when disabled (US3 / SC-005)**:
    - Open DevTools Network tab on `/` and `/event-queue` while `Event queue` is off in `/settings`.
