@@ -4,6 +4,7 @@ import * as React from "react";
 import { flushSync } from "react-dom";
 import { Check, ChevronDown, Minus, Plus, Undo2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { SyncSpinner } from "@/components/ui/sync-spinner";
 import { WokeIndicator } from "@/components/woke-indicator";
 import { RepoBulkMenu, RepoSnoozeMenu } from "@/components/inbox/repo-snooze-menu";
 import type { RepoBulkTarget } from "@/components/inbox/repo-snooze-menu";
@@ -60,9 +61,12 @@ export interface RepoBulkContext {
   rhythmDisabled?: boolean;
   onMarkAllDone: (ids: string[]) => void;
   onMarkAllRead: (ids: string[]) => void;
+  onForceSync?: (ids: string[]) => void;
   onCopied?: (ids: string[], ok: boolean) => void;
   /** True when any selected member has an update in flight. */
   anyBusy: boolean;
+  /** True when any selected member has a force sync in flight. */
+  anySyncing: boolean;
 }
 
 // One look for "this row narrows the inbox", shared by every list so a
@@ -873,6 +877,8 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
   repoBusy,
   onMarkAllRead,
   markAllReadBusy,
+  onForceSync,
+  repoSyncing,
   onCopied,
   preview,
   pointer,
@@ -898,6 +904,9 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
   repoBusy?: boolean;
   onMarkAllRead?: (id: string) => void;
   markAllReadBusy?: boolean;
+  onForceSync?: (id: string) => void;
+  /** True while this repository has a force sync in flight. */
+  repoSyncing?: boolean;
   onCopied?: (id: string, ok: boolean) => void;
 }) {
   const [contextAnchor, setContextAnchor] = React.useState<{ x: number; y: number } | null>(null);
@@ -905,14 +914,16 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
   // every mail client behave. An unselected row only ever acts on itself
   // and never changes the selection behind it.
   const groupTarget = selected && bulk !== null;
-  const hasMenu = groupTarget || Boolean(onSnooze || onRhythm);
+  const hasMenu = groupTarget || Boolean(onSnooze || onRhythm || onForceSync);
   const pendingTotal = r.main + r.quiet;
   // Actionable counts follow the active filter (main + quiet) and fall back
   // to the visible total for payloads that omit them (tests, cached shapes).
   const doneable = r.pending ?? pendingTotal;
   const readable = r.unread ?? pendingTotal;
+  const syncing = repoSyncing ?? false;
   const doneBusy = (repoBusy ?? false) || (markAllDoneBusy ?? false);
   const readBusy = (repoBusy ?? false) || (markAllReadBusy ?? false);
+  const forceSyncDisabled = syncing || (repoBusy ?? false);
   const triggerStyle: React.CSSProperties = {
     position: "absolute",
     top: "50%",
@@ -960,6 +971,16 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
             hasMenu && COUNTS_UNDER_TRIGGER
           )}
         >
+          {syncing ? (
+            <span
+              role="status"
+              aria-label={`Syncing ${r.fullName}`}
+              className="inline-flex items-center text-muted-foreground"
+            >
+              <SyncSpinner className="h-3.5 w-3.5" />
+              <span className="sr-only">Syncing…</span>
+            </span>
+          ) : null}
           {r.quiet > 0 ? <span className="text-xs text-muted-foreground">+{r.quiet}</span> : null}
           <Badge variant="muted">{r.main}</Badge>
         </span>
@@ -981,13 +1002,16 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
             markAllDoneDisabled={bulk.anyBusy || (markAllDoneBusy ?? false)}
             onMarkAllRead={bulk.onMarkAllRead}
             markAllReadDisabled={bulk.anyBusy || (markAllReadBusy ?? false)}
+            onForceSync={bulk.onForceSync}
+            forceSyncBusy={bulk.anySyncing}
+            forceSyncDisabled={bulk.anyBusy || bulk.anySyncing}
             onCopied={bulk.onCopied}
             reveal="row"
             contextAnchor={contextAnchor}
             onContextClose={() => setContextAnchor(null)}
             triggerStyle={triggerStyle}
           />
-        ) : onSnooze || onRhythm ? (
+        ) : onSnooze || onRhythm || onForceSync ? (
           <RepoSnoozeMenu
             repoId={r.id}
             fullName={r.fullName}
@@ -1007,6 +1031,9 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
             onMarkAllRead={onMarkAllRead}
             markAllReadDisabled={readBusy || readable === 0}
             markAllReadCount={readable}
+            onForceSync={onForceSync}
+            forceSyncBusy={syncing}
+            forceSyncDisabled={forceSyncDisabled}
             onCopied={onCopied}
             reveal="row"
             contextAnchor={contextAnchor}
@@ -1133,12 +1160,15 @@ export function FilterSidebar({
   busyRepoIds,
   onMarkAllRead,
   markAllReadBusy,
+  onForceSync,
+  syncingRepoIds,
   onCopied,
   onBulkSnooze,
   onBulkDismissWoke,
   onBulkRhythm,
   onBulkDone,
   onBulkRead,
+  onBulkForceSync,
   onBulkCopied,
   quietGroups = [],
   quietActive = false,
@@ -1167,6 +1197,9 @@ export function FilterSidebar({
   busyRepoIds?: Set<string>;
   onMarkAllRead?: (id: string) => void;
   markAllReadBusy?: boolean;
+  onForceSync?: (id: string) => void;
+  /** Per-repo force-sync pending set. */
+  syncingRepoIds?: Set<string>;
   onCopied?: (id: string, ok: boolean) => void;
   /** Group intents; all four enable actions for a multi-repo selection. */
   onBulkSnooze?: (ids: string[], snoozedUntil: number | null) => void;
@@ -1174,6 +1207,7 @@ export function FilterSidebar({
   onBulkRhythm?: (ids: string[], rhythm: string) => void;
   onBulkDone?: (ids: string[]) => void;
   onBulkRead?: (ids: string[]) => void;
+  onBulkForceSync?: (ids: string[]) => void;
   onBulkCopied?: (ids: string[], ok: boolean) => void;
   quietGroups?: DigestGroup[];
   quietActive?: boolean;
@@ -1554,8 +1588,10 @@ export function FilterSidebar({
   const bulkRhythm = useOptionalStableCallback(onBulkRhythm);
   const bulkDone = useOptionalStableCallback(onBulkDone);
   const bulkRead = useOptionalStableCallback(onBulkRead);
+  const bulkForceSync = useOptionalStableCallback(onBulkForceSync);
   const bulkCopied = useOptionalStableCallback(onBulkCopied);
   const bulkAnyBusy = memberIds.some((id) => busyRepoIds?.has(id) ?? false);
+  const bulkAnySyncing = memberIds.some((id) => syncingRepoIds?.has(id) ?? false);
   const bulk = React.useMemo<RepoBulkContext | null>(
     () =>
       bulkSnooze && bulkRhythm && bulkDone && bulkRead && sharedMemberIds.length > 1
@@ -1569,8 +1605,10 @@ export function FilterSidebar({
             rhythmDisabled,
             onMarkAllDone: bulkDone,
             onMarkAllRead: bulkRead,
+            onForceSync: bulkForceSync,
             onCopied: bulkCopied,
             anyBusy: bulkAnyBusy,
+            anySyncing: bulkAnySyncing,
           }
         : null,
     [
@@ -1579,12 +1617,14 @@ export function FilterSidebar({
       bulkRhythm,
       bulkDone,
       bulkRead,
+      bulkForceSync,
       bulkCopied,
       sharedMemberIds,
       bulkMembers,
       bulkSummary,
       rhythmDisabled,
       bulkAnyBusy,
+      bulkAnySyncing,
     ]
   );
   const quietTotal = quietGroups.reduce((n, g) => n + g.pendingCount, 0);
@@ -1594,6 +1634,7 @@ export function FilterSidebar({
   const rowRhythm = useOptionalStableCallback(onRhythm);
   const rowMarkAllDone = useOptionalStableCallback(onMarkAllDone);
   const rowMarkAllRead = useOptionalStableCallback(onMarkAllRead);
+  const rowForceSync = useOptionalStableCallback(onForceSync);
   const rowCopied = useOptionalStableCallback(onCopied);
   const repoRowProps = {
     bulk,
@@ -1607,6 +1648,7 @@ export function FilterSidebar({
     markAllDoneBusy,
     onMarkAllRead: rowMarkAllRead,
     markAllReadBusy,
+    onForceSync: rowForceSync,
     onCopied: rowCopied,
     pointer: repoPointer,
     keys: repoKeys,
@@ -1725,6 +1767,9 @@ export function FilterSidebar({
                 markAllDoneDisabled={bulk.anyBusy || (markAllDoneBusy ?? false)}
                 onMarkAllRead={bulk.onMarkAllRead}
                 markAllReadDisabled={bulk.anyBusy || (markAllReadBusy ?? false)}
+                onForceSync={bulk.onForceSync}
+                forceSyncBusy={bulk.anySyncing}
+                forceSyncDisabled={bulk.anyBusy || bulk.anySyncing}
                 onCopied={bulk.onCopied}
                 triggerText="Actions"
               />
@@ -1791,6 +1836,7 @@ export function FilterSidebar({
                   selected={activeRepoSet.has(r.id)}
                   preview={rowPreview(repoPreview, r.id)}
                   repoBusy={busyRepoIds?.has(r.id) ?? false}
+                  repoSyncing={syncingRepoIds?.has(r.id) ?? false}
                   {...repoRowProps}
                 />
               )}
@@ -1829,6 +1875,7 @@ export function FilterSidebar({
                   selected={activeRepoSet.has(r.id)}
                   preview={rowPreview(repoPreview, r.id)}
                   repoBusy={busyRepoIds?.has(r.id) ?? false}
+                  repoSyncing={syncingRepoIds?.has(r.id) ?? false}
                   snoozedSection
                   {...repoRowProps}
                 />

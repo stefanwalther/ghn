@@ -60,8 +60,8 @@ function FilteringHelp() {
       <Tip>Click a type or repository to show only that one. Tick its checkbox, or <Kbd>Cmd</Kbd>/<Kbd>Ctrl</Kbd>+click it, to add or remove it, and <Kbd>Shift</Kbd>+click to take a whole range. Checked rows are exactly what the inbox shows.</Tip>
       <Tip>Hold <Kbd>Shift</Kbd> or <Kbd>Cmd</Kbd> over a row to preview the click: a dashed outline marks what it adds, faded rows are what it drops.</Tip>
       <Tip>Show all / All repositories (or Clear, or <Kbd>Esc</Kbd> on a row) goes back to everything, and your last set is remembered for the next visit. When a change drops two or more checked rows, the bar offers Undo for ten seconds; <Kbd>Cmd</Kbd>/<Kbd>Ctrl</Kbd>+<Kbd>Z</Kbd> does the same while focus is in the sidebar.</Tip>
-      <Tip>With two or more repositories checked, use Actions in the bar above the list, or right-click any checked row, to snooze, set the rhythm, or mark them all done or read in one go.</Tip>
-      <Tip>Right-click a repository that is not checked (or open its <Kbd>···</Kbd> menu) to act on just that one, for example to snooze it for an hour, a day, or a week. Unsnooze any time to bring it back.</Tip>
+      <Tip>With two or more repositories checked, use Actions in the bar above the list, or right-click any checked row, to snooze, set the rhythm, force sync, or mark them all done or read in one go.</Tip>
+      <Tip>Right-click a repository that is not checked (or open its <Kbd>···</Kbd> menu) to act on just that one, for example to force sync it from GitHub or snooze it for an hour, a day, or a week. Unsnooze any time to bring it back.</Tip>
       <Tip>Snoozed repositories sit in their own section until the snooze ends. When one wakes up on its own, it carries a Woke indicator until you dismiss it, re-snooze it, or clear its open items.</Tip>
     </TipsList>
   );

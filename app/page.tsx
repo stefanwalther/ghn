@@ -44,11 +44,14 @@ import {
   useInfiniteNotifications,
   useMarkRepoDone,
   useMarkRepoRead,
+  useRepoSync,
   useSyncFlow,
   useThreadSync,
   useUpdateRepository,
   type BulkMutationBody,
+  type RepoSyncResponse,
 } from "@/lib/queries";
+import { syncErrorMessage } from "@/lib/sync-errors";
 import {
   hasRepoBulkAgeScope,
   matchesRepoDoneScope,
@@ -89,6 +92,9 @@ import { useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/query-keys";
 import { selectionKey } from "@/lib/list-selection";
 import { cn } from "@/lib/utils";
+
+/** Max concurrent per-repo force syncs in a bulk selection, keeping below the browser socket cap and GitHub secondary rate limits. */
+const BULK_FORCE_SYNC_CONCURRENCY = 3;
 
 // The preview drawer (markdown, checks, comments) loads the first time a
 // thread opens, not with the inbox.
@@ -248,6 +254,7 @@ function InboxView() {
     syncOne: syncThread,
     syncingIds,
   } = useThreadSync(filters);
+  const { syncRepo, syncingRepoIds } = useRepoSync();
   const updateRepo = useUpdateRepository();
   const bulkBusy = bulkMutation.isPending;
   // Central sync flow: manual refresh, poll window, and the truthful header
@@ -801,6 +808,154 @@ function InboxView() {
     await markRepoRead(ids);
   }
 
+  function repoDisplayName(id: string): string {
+    return (
+      repoFacets.find((r) => r.id === id)?.fullName ??
+      collapsed.find((g) => g.repositoryId === id)?.repositoryName ??
+      id
+    );
+  }
+
+  /** Forces a fresh GitHub sync for one repository without touching other repos. */
+  async function forceSyncRepo(id: string) {
+    if (pendingRepos.has(id) || syncingRepoIds.has(id)) return;
+    setNotice(null);
+    const repoName = repoDisplayName(id);
+    try {
+      const result = await syncRepo(id);
+      if (!result) return;
+      if (result.fresh === false) {
+        if (result.unreachable || result.reason === "not_found") {
+          say(`${repoName} is no longer reachable on GitHub.`);
+        } else {
+          say(syncErrorMessage(result.reason));
+        }
+        return;
+      }
+      await client
+        .refetchQueries({ queryKey: notifKey, exact: true }, { cancelRefetch: false })
+        .catch(() => null);
+      const markedDone = typeof result.markedDone === "number" ? result.markedDone : 0;
+      say(
+        markedDone > 0
+          ? `Synced ${repoName} (${markedDone} marked done).`
+          : `Synced ${repoName}.`,
+        "info"
+      );
+    } catch {
+      say(`Force sync failed for ${repoName}.`);
+    }
+  }
+
+  /** Forces a fresh GitHub sync for several selected repositories with bounded concurrency. */
+  async function bulkForceSync(ids: string[]) {
+    const fresh = ids.filter((id) => !pendingRepos.has(id) && !syncingRepoIds.has(id));
+    if (fresh.length === 0) return;
+    if (fresh.length === 1) {
+      await forceSyncRepo(fresh[0]!);
+      return;
+    }
+    setNotice(null);
+    const outcomes: Array<
+      | { status: "fulfilled"; value: RepoSyncResponse | null }
+      | { status: "rejected" }
+      | undefined
+    > = new Array(fresh.length);
+    let next = 0;
+    let stopReason: "auth" | "rate_limited" | null = null;
+    async function worker() {
+      while (!stopReason && next < fresh.length) {
+        const idx = next++;
+        const id = fresh[idx]!;
+        try {
+          const value = await syncRepo(id, { deferRefresh: true });
+          outcomes[idx] = { status: "fulfilled", value };
+          if (
+            value &&
+            value.fresh === false &&
+            (value.reason === "auth" || value.reason === "rate_limited")
+          ) {
+            stopReason = value.reason;
+          }
+        } catch {
+          outcomes[idx] = { status: "rejected" };
+        }
+      }
+    }
+    const workerCount = Math.min(BULK_FORCE_SYNC_CONCURRENCY, fresh.length);
+    await Promise.all(Array.from({ length: workerCount }, worker));
+    const succeeded: { id: string; markedDone: number }[] = [];
+    const failed: { id: string; reason?: unknown; unreachable?: boolean }[] = [];
+    let anyAuthError = stopReason === "auth";
+    for (let i = 0; i < fresh.length; i += 1) {
+      const id = fresh[i]!;
+      const outcome = outcomes[i];
+      if (!outcome) continue;
+      if (outcome.status === "fulfilled" && outcome.value && outcome.value.fresh !== false) {
+        const markedDone =
+          typeof outcome.value.markedDone === "number" ? outcome.value.markedDone : 0;
+        succeeded.push({ id, markedDone });
+      } else if (outcome.status === "fulfilled" && outcome.value) {
+        if (outcome.value.reason === "auth") anyAuthError = true;
+        failed.push({
+          id,
+          reason: outcome.value.reason,
+          unreachable: outcome.value.unreachable,
+        });
+      } else {
+        failed.push({ id });
+      }
+    }
+    void client.invalidateQueries({ queryKey: ["notifications"] });
+    void client.invalidateQueries({ queryKey: queryKeys.repositories() });
+    void client.invalidateQueries({ queryKey: ["thread"] });
+    if (succeeded.length > 0) {
+      void client.invalidateQueries({ queryKey: queryKeys.rateLimits() });
+      await client
+        .refetchQueries({ queryKey: notifKey, exact: true }, { cancelRefetch: false })
+        .catch(() => null);
+    }
+    if (anyAuthError) {
+      void client.invalidateQueries({ queryKey: queryKeys.connection() });
+      void client.invalidateQueries({ queryKey: queryKeys.settings() });
+    }
+    if (succeeded.length > 0) {
+      const totalMarkedDone = succeeded.reduce((n, item) => n + item.markedDone, 0);
+      const okNotice =
+        succeeded.length === 1
+          ? totalMarkedDone > 0
+            ? `Synced ${repoDisplayName(succeeded[0]!.id)} (${totalMarkedDone} marked done).`
+            : `Synced ${repoDisplayName(succeeded[0]!.id)}.`
+          : totalMarkedDone > 0
+            ? `Synced ${succeeded.length} repositories (${totalMarkedDone} marked done).`
+            : `Synced ${succeeded.length} repositories.`;
+      if (stopReason) {
+        say(`${okNotice} ${syncErrorMessage(stopReason)}`, "error");
+        return;
+      }
+      say(
+        failed.length === 0
+          ? okNotice
+          : `${okNotice} Failed for ${failed.map((f) => repoDisplayName(f.id)).join(", ")}.`,
+        failed.length === 0 ? "info" : "error"
+      );
+      return;
+    }
+    if (stopReason) {
+      say(syncErrorMessage(stopReason));
+      return;
+    }
+    const reasons = new Set(failed.map((f) => f.reason).filter(Boolean));
+    if (reasons.size === 1) {
+      const only = [...reasons][0];
+      if (only === "auth" || only === "rate_limited" || only === "network") {
+        say(syncErrorMessage(only));
+        return;
+      }
+    }
+    say("Force sync failed for selected repositories.");
+  }
+
   function handleBulkCopied(ids: string[], ok: boolean) {
     say(
       ok
@@ -1178,6 +1333,8 @@ function InboxView() {
       fresh &&
       (fresh.isRead !== drawerItem.isRead ||
         fresh.subject !== drawerItem.subject ||
+        fresh.subjectState !== drawerItem.subjectState ||
+        fresh.prMerged !== drawerItem.prMerged ||
         fresh.isWoke !== drawerItem.isWoke)
     ) {
       setDrawerItem(fresh);
@@ -1455,12 +1612,15 @@ function InboxView() {
               busyRepoIds={pendingRepos}
               onMarkAllRead={markRepoRead}
               markAllReadBusy={markAllReadBusy}
+              onForceSync={forceSyncRepo}
+              syncingRepoIds={syncingRepoIds}
               onCopied={handleRepoCopied}
               onBulkSnooze={bulkSnooze}
               onBulkDismissWoke={bulkDismissWoke}
               onBulkRhythm={bulkRhythm}
               onBulkDone={bulkDone}
               onBulkRead={bulkRead}
+              onBulkForceSync={bulkForceSync}
               onBulkCopied={handleBulkCopied}
               quietGroups={collapsed}
               quietActive={quietView}
@@ -1701,6 +1861,8 @@ function InboxView() {
               busyRepoIds={pendingRepos}
               onMarkAllRead={markRepoRead}
               markAllReadBusy={markAllReadBusy}
+              onForceSync={forceSyncRepo}
+              syncingRepoIds={syncingRepoIds}
               onCopied={handleRepoCopied}
             />
           ) : null}

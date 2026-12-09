@@ -506,6 +506,77 @@ export interface SyncResponse {
   notModified?: boolean;
 }
 
+export interface RepoSyncResponse {
+  now?: number;
+  repositoryId?: string;
+  fullName?: string;
+  fresh?: boolean;
+  reason?: unknown;
+  retryable?: boolean;
+  unreachable?: boolean;
+  upserted?: number;
+  markedDone?: number;
+  subjectStatesUpdated?: number;
+  queueDepth?: number;
+}
+
+/**
+ * Per-repository force sync: pulls every notification for one repository
+ * directly from GitHub without waiting on the global poll window, reconciles
+ * remote-done threads and live PR/issue states, and tracks overlapping
+ * per-repo syncs independently.
+ */
+export function useRepoSync() {
+  const client = useQueryClient();
+  const [syncingRepoIds, setSyncingRepoIds] = React.useState<Set<string>>(new Set());
+  const inFlightRef = React.useRef<Set<string>>(new Set());
+  const { mutateAsync } = useMutation({
+    mutationFn: (vars: { id: string; deferRefresh?: boolean }) =>
+      fetchJson<RepoSyncResponse>(
+        `/api/repositories/${encodeURIComponent(vars.id)}/sync`,
+        {
+          method: "POST",
+          cache: "no-store",
+        },
+        SYNC_TIMEOUT_MS
+      ),
+    onSettled: (data, _error, vars) => {
+      if (vars.deferRefresh) return;
+      void client.invalidateQueries({ queryKey: ["notifications"] });
+      void client.invalidateQueries({ queryKey: queryKeys.repositories() });
+      void client.invalidateQueries({ queryKey: ["thread"] });
+      if (data?.fresh) {
+        void client.invalidateQueries({ queryKey: queryKeys.rateLimits() });
+      }
+      if (data && data.fresh === false && data.reason === "auth") {
+        void client.invalidateQueries({ queryKey: queryKeys.connection() });
+        void client.invalidateQueries({ queryKey: queryKeys.settings() });
+      }
+    },
+  });
+
+  const syncRepo = React.useCallback(
+    async (id: string, opts?: { deferRefresh?: boolean }): Promise<RepoSyncResponse | null> => {
+      if (inFlightRef.current.has(id)) return null;
+      inFlightRef.current.add(id);
+      setSyncingRepoIds((prev) => new Set(prev).add(id));
+      try {
+        return await mutateAsync({ id, deferRefresh: opts?.deferRefresh });
+      } finally {
+        inFlightRef.current.delete(id);
+        setSyncingRepoIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }
+    },
+    [mutateAsync]
+  );
+
+  return { syncRepo, syncingRepoIds, isPending: syncingRepoIds.size > 0 };
+}
+
 export interface ConnectionState {
   connected: boolean;
   reason?: string;

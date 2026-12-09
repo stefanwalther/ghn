@@ -273,6 +273,29 @@ export async function startGitHubStandIn(
           return;
         }
 
+        const repoNotifsMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/notifications$/);
+        if (repoNotifsMatch && method === "GET") {
+          const owner = decodeURIComponent(repoNotifsMatch[1]!);
+          const repo = decodeURIComponent(repoNotifsMatch[2]!);
+          const target = `${owner}/${repo}`.toLowerCase();
+          const repoThreads = threads.filter(
+            (thread) => thread.repository.full_name.toLowerCase() === target
+          );
+          const page = Number.parseInt(url.searchParams.get("page") ?? "1", 10);
+          const start = (page - 1) * perPage;
+          const slice = repoThreads.slice(start, start + perPage);
+          const hasMore = start + perPage < repoThreads.length;
+          const link = hasMore
+            ? `<http://${host}/repos/${repoNotifsMatch[1]}/${repoNotifsMatch[2]}/notifications?all=true&per_page=${perPage}&page=${page + 1}>; rel="next"`
+            : undefined;
+          reply(200, slice, {
+            "last-modified": "Fri, 16 Oct 2026 15:33:32 GMT",
+            "x-poll-interval": "60",
+            ...(link ? { link } : {}),
+          });
+          return;
+        }
+
         const threadMatch = path.match(/^\/notifications\/threads\/([^/]+)$/);
         if (threadMatch) {
           const id = threadMatch[1];

@@ -200,6 +200,16 @@ export async function queueHealth(db: Db, now: number): Promise<QueueHealth> {
   return { depth, oldestAgeMs, reasonBreakdown };
 }
 
+/** Queue fields shared by sync API response shapes. */
+export async function queueHealthJson(db: Db, now: number) {
+  const health = await queueHealth(db, now);
+  return {
+    queueDepth: health.depth,
+    queueOldestAgeMs: health.oldestAgeMs,
+    queueReasonBreakdown: health.reasonBreakdown,
+  };
+}
+
 /**
  * Background drain for one bulk's id list. Unlike `drainQueue` (which owns
  * whatever rows exist), this re-checks the queue row before each GitHub
@@ -279,10 +289,14 @@ export interface DrainResult {
 export async function drainQueue(
   db: Db,
   apply: (threadId: string, action: WritebackAction) => Promise<GhResult<void>>,
-  concurrency = 8
+  concurrency = 8,
+  threadIds?: Set<string>
 ): Promise<DrainResult> {
+  if (threadIds && threadIds.size === 0) {
+    return { processed: 0, succeeded: 0, failed: 0, succeededItems: [] };
+  }
   return withDrainLock(async () => {
-    const rows = await db
+    const allRows = await db
       .select({
         id: writebackQueue.id,
         threadId: writebackQueue.threadId,
@@ -291,6 +305,12 @@ export async function drainQueue(
       .from(writebackQueue)
       .where(lt(writebackQueue.attempts, MAX_WRITEBACK_ATTEMPTS))
       .orderBy(asc(writebackQueue.id));
+    const rows = threadIds
+      ? allRows.filter((row) => threadIds.has(row.threadId))
+      : allRows;
+    if (rows.length === 0) {
+      return { processed: 0, succeeded: 0, failed: 0, succeededItems: [] };
+    }
   // Remote calls run concurrently so a large queued batch drains in
   // seconds, not minutes. DB writes stay sequential afterwards because
   // SQLite handles one writer at a time. Workers stop claiming new rows

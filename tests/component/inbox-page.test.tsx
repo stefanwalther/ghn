@@ -3583,4 +3583,215 @@ describe("sidebar multi-select bulk fan-out", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText("Snooze failed. Previous setting restored.")).not.toBeInTheDocument();
   });
+
+  test("single-repo Force sync posts to the repo sync route, refetches, and summarizes marked-done items", async () => {
+    let notifCalls = 0;
+    let releaseSync!: () => void;
+    const syncGate = new Promise<void>((resolve) => {
+      releaseSync = resolve;
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/repositories/acme--web/sync" && init?.method === "POST") {
+        await syncGate;
+        return Response.json({
+          repositoryId: "acme--web",
+          fullName: "acme/web",
+          fresh: true,
+          upserted: 2,
+          markedDone: 2,
+          subjectStatesUpdated: 0,
+        });
+      }
+      if (url.includes("/api/notifications")) {
+        notifCalls += 1;
+        return Response.json(notificationsPayload);
+      }
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+    const notifCallsBefore = notifCalls;
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Force sync" }));
+
+    expect(await screen.findByRole("status", { name: "Syncing acme/web" })).toBeInTheDocument();
+    releaseSync();
+
+    expect(
+      await screen.findByText("Synced acme/web (2 marked done).")
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/repositories/acme--web/sync")).toHaveLength(1);
+      expect(notifCalls).toBeGreaterThan(notifCallsBefore);
+    });
+    expect(screen.queryByRole("status", { name: "Syncing acme/web" })).not.toBeInTheDocument();
+  });
+
+  test("single-repo Force sync reports unreachable and auth errors clearly", async () => {
+    let responseBody: Record<string, unknown> = {
+      repositoryId: "acme--web",
+      fullName: "acme/web",
+      fresh: false,
+      reason: "not_found",
+      unreachable: true,
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/repositories/acme--web/sync" && init?.method === "POST") {
+        return Response.json(responseBody);
+      }
+      if (url.includes("/api/notifications")) return Response.json(notificationsPayload);
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Force sync" }));
+    expect(
+      await screen.findByText("acme/web is no longer reachable on GitHub.")
+    ).toBeInTheDocument();
+
+    responseBody = {
+      repositoryId: "acme--web",
+      fullName: "acme/web",
+      fresh: false,
+      reason: "auth",
+    };
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Force sync" }));
+    expect(await screen.findByText(/GitHub access missing/)).toBeInTheDocument();
+  });
+
+  test("bulk Force sync syncs every selected repository and reports partial failures", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/repositories/acme--web/sync" && init?.method === "POST") {
+        return Response.json({
+          repositoryId: "acme--web",
+          fullName: "acme/web",
+          fresh: true,
+          upserted: 1,
+          markedDone: 0,
+        });
+      }
+      if (url === "/api/repositories/acme--api/sync" && init?.method === "POST") {
+        return Response.json({
+          repositoryId: "acme--api",
+          fullName: "acme/api",
+          fresh: false,
+          reason: "network",
+        });
+      }
+      if (url.includes("/api/notifications")) return Response.json(notificationsPayload);
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    await selectWebAndApi();
+    const menu = openBulkMenu();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Force sync" }));
+
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/repositories/acme--web/sync")).toHaveLength(1);
+      expect(callsTo(fetchMock, "/api/repositories/acme--api/sync")).toHaveLength(1);
+    });
+    expect(
+      await screen.findByText("Synced acme/web. Failed for acme/api.")
+    ).toBeInTheDocument();
+  });
+
+  test("bulk Force sync caps concurrency at 3 and stops claiming repos after rate_limited", async () => {
+    const fiveReposPayload = {
+      ...notificationsPayload,
+      facets: {
+        ...notificationsPayload.facets,
+        repos: [
+          { id: "acme--web", fullName: "acme/web", main: 1, quiet: 0, isSnoozed: false },
+          { id: "acme--api", fullName: "acme/api", main: 1, quiet: 0, isSnoozed: false },
+          { id: "acme--cli", fullName: "acme/cli", main: 1, quiet: 0, isSnoozed: false },
+          { id: "acme--docs", fullName: "acme/docs", main: 1, quiet: 0, isSnoozed: false },
+          { id: "acme--sdk", fullName: "acme/sdk", main: 1, quiet: 0, isSnoozed: false },
+        ],
+      },
+    };
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const calledRepos: string[] = [];
+    const gates: Array<{ repo: string; release: () => void }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const match = url.match(/^\/api\/repositories\/([^/]+)\/sync$/);
+      if (match && init?.method === "POST") {
+        const repoId = match[1]!;
+        calledRepos.push(repoId);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise<void>((resolve) => {
+          gates.push({ repo: repoId, release: resolve });
+        });
+        inFlight -= 1;
+        if (repoId === "acme--api") {
+          return Response.json({
+            repositoryId: repoId,
+            fresh: false,
+            reason: "rate_limited",
+          });
+        }
+        return Response.json({
+          repositoryId: repoId,
+          fresh: true,
+          upserted: 1,
+          markedDone: 0,
+        });
+      }
+      if (url.includes("/api/notifications")) return Response.json(fiveReposPayload);
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    await selectRepos("acme/web", "acme/api", "acme/cli", "acme/docs", "acme/sdk");
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const menu = screen.getByRole("menu", { name: "Actions for 5 repositories" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Force sync" }));
+
+    // Only 3 of the 5 selected repositories launch concurrently.
+    await waitFor(() => {
+      expect(gates).toHaveLength(3);
+    });
+    expect(maxInFlight).toBe(3);
+
+    // Release acme--api (rate_limited) first so workers stop before claiming docs/sdk.
+    const apiGate = gates.find((g) => g.repo === "acme--api")!;
+    apiGate.release();
+    await Promise.resolve();
+    for (const gate of gates) {
+      if (gate.repo !== "acme--api") gate.release();
+    }
+
+    expect(
+      await screen.findByText(/Synced 2 repositories\. GitHub rate limit reached/)
+    ).toBeInTheDocument();
+    expect(maxInFlight).toBe(3);
+    expect(calledRepos).toHaveLength(3);
+    expect(calledRepos).not.toContain("acme--docs");
+    expect(calledRepos).not.toContain("acme--sdk");
+  });
 });

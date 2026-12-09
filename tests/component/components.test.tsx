@@ -1390,6 +1390,31 @@ describe("DigestSection", () => {
 
     expect(onRhythm).toHaveBeenCalledWith("acme--api", "immediate");
   });
+
+  test("offers Force sync for a quiet repository and shows its syncing indicator", () => {
+    const onForceSync = vi.fn();
+    const { rerender } = render(
+      <DigestSection
+        groups={groups}
+        onSnooze={vi.fn()}
+        onForceSync={onForceSync}
+      />
+    );
+
+    fireEvent.contextMenu(screen.getByText("acme/api"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Force sync" }));
+    expect(onForceSync).toHaveBeenCalledWith("acme--api");
+
+    rerender(
+      <DigestSection
+        groups={groups}
+        onSnooze={vi.fn()}
+        onForceSync={onForceSync}
+        syncingRepoIds={new Set(["acme--api"])}
+      />
+    );
+    expect(screen.getByRole("status", { name: "Syncing acme/api" })).toBeInTheDocument();
+  });
 });
 
 describe("RepoSnoozeMenu", () => {
@@ -1969,6 +1994,59 @@ describe("RepoSnoozeMenu", () => {
     fireEvent.mouseLeave(trigger.closest("[data-actions-row]")!);
     expect(trigger).not.toHaveAttribute("data-suppressed");
     expect(trigger).toHaveClass("group-hover/row:opacity-100");
+  });
+
+  test("hides Force sync without the handler", () => {
+    renderSnoozeMenu();
+
+    fireEvent.click(screen.getByRole("button", { name: "Actions for acme/web" }));
+
+    expect(screen.queryByRole("menuitem", { name: /Force sync/ })).not.toBeInTheDocument();
+  });
+
+  test("lists Force sync in Manage, reports the repo, and closes the menu", () => {
+    const onForceSync = vi.fn();
+    renderSnoozeMenu({
+      onMarkAllDone: vi.fn(),
+      markAllDoneCount: 4,
+      onMarkAllRead: vi.fn(),
+      markAllReadCount: 4,
+      onForceSync,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Actions for acme/web" }));
+
+    const menu = screen.getByRole("menu", { name: "Actions for acme/web" });
+    const entries = within(menu).getAllByRole("menuitem");
+    expect(entries.map((el) => el.textContent)).toEqual([
+      "Mark all as done (4)Removes from inbox",
+      expect.stringMatching(/^Snooze/),
+      "Mark all as read (4)Stays in list",
+      "Force sync",
+      "Open repo",
+      "Copy repo link",
+    ]);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Force sync" }), { detail: 1 });
+    expect(onForceSync).toHaveBeenCalledWith("acme--web");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Actions for acme/web" })).not.toHaveFocus();
+  });
+
+  test("shows Syncing and disables Force sync while in flight", () => {
+    const onForceSync = vi.fn();
+    renderSnoozeMenu({
+      onForceSync,
+      forceSyncBusy: true,
+      forceSyncDisabled: true,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Actions for acme/web" }));
+
+    const entry = screen.getByRole("menuitem", { name: "Syncing…" });
+    expect(entry).toBeDisabled();
+    fireEvent.click(entry);
+    expect(onForceSync).not.toHaveBeenCalled();
   });
 });
 
