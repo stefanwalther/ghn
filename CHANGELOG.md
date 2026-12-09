@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.19.0](https://github.com/stefanwalther/ghn/compare/ghn-v0.18.1...ghn-v0.19.0) (2026-12-09)
+
+
+### Features
+
+* **event-queue:** stream live updates over SSE ([#183](https://github.com/stefanwalther/ghn/issues/183)) ([2a38e80](https://github.com/stefanwalther/ghn/commit/2a38e80440e7f2b65ccd0e431696cd95c8d27ed4))
+* **inbox:** show PR number in list and drawer ([#185](https://github.com/stefanwalther/ghn/issues/185)) ([e2a233e](https://github.com/stefanwalther/ghn/commit/e2a233e76a186eea88dc96a3ec8d889c7f321448))
+* **sidebar:** add per-repository force sync ([#186](https://github.com/stefanwalther/ghn/issues/186)) ([50b13ee](https://github.com/stefanwalther/ghn/commit/50b13eeaf853de9d8b0bbf5a06c8f4ca57245b52))
+* **snooze:** add Woke indicator on snooze wake ([#184](https://github.com/stefanwalther/ghn/issues/184)) ([5480b8a](https://github.com/stefanwalther/ghn/commit/5480b8a2ec560cdd838661daeebfbc8548e0ae38))
+* **sync:** add auto-sync setting and drop stale alert ([#187](https://github.com/stefanwalther/ghn/issues/187)) ([187a889](https://github.com/stefanwalther/ghn/commit/187a8890631c834be85f42c8af38a78f95a73fd1))
+
+
+### Bug Fixes
+
+* **sidebar:** polish scrollbar and resize handle ([#181](https://github.com/stefanwalther/ghn/issues/181)) ([621afe8](https://github.com/stefanwalther/ghn/commit/621afe86abbb3f43bbf3881184229fd1810b78d7))
+
+
+### Performance Improvements
+
+* **db:** optimize SQLite WAL, indexes, and query plans ([#188](https://github.com/stefanwalther/ghn/issues/188)) ([eaf7664](https://github.com/stefanwalther/ghn/commit/eaf76643a631878f8249731712888c484ea725ae))
+
 ## [0.18.1](https://github.com/stefanwalther/ghn/compare/ghn-v0.18.0...ghn-v0.18.1) (2026-12-08)
 
 
