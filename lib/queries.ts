@@ -856,6 +856,8 @@ export const QUEUE_FALLBACK_ACTIVE_POLL_MS = 2_000;
 export const QUEUE_FALLBACK_IDLE_POLL_MS = 15_000;
 /** Bounded SSE reconnect backoff sequence (capped at 5 seconds). */
 export const QUEUE_SSE_RECONNECT_DELAYS_MS = [2_000, 4_000, 5_000] as const;
+/** Max wait for the first SSE snapshot before falling back to polling. */
+export const QUEUE_SSE_HANDSHAKE_TIMEOUT_MS = 5_000;
 
 export type LiveQueueMode = "idle" | "connecting" | "live" | "polling";
 
@@ -941,12 +943,21 @@ export function useLiveQueue(options?: { enabled?: boolean }) {
     let disposed = false;
     let es: EventSource | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
     let retryIndex = 0;
+    let pollingActive = false;
 
     const clearReconnect = () => {
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
+      }
+    };
+
+    const clearHandshake = () => {
+      if (handshakeTimer !== null) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = null;
       }
     };
 
@@ -962,7 +973,9 @@ export function useLiveQueue(options?: { enabled?: boolean }) {
       }
       if (!isQueueResponse(parsed)) return;
       retryIndex = 0;
+      pollingActive = false;
       clearReconnect();
+      clearHandshake();
       needsFallbackRefetchRef.current = true;
       void client.cancelQueries(
         { queryKey: queryKeys.queue() },
@@ -973,6 +986,7 @@ export function useLiveQueue(options?: { enabled?: boolean }) {
     };
 
     const closeSource = () => {
+      clearHandshake();
       if (!es) return;
       es.removeEventListener("snapshot", onSnapshot);
       es.onerror = null;
@@ -996,6 +1010,7 @@ export function useLiveQueue(options?: { enabled?: boolean }) {
     const onError = () => {
       if (disposed) return;
       closeSource();
+      pollingActive = true;
       setMode("polling");
       if (needsFallbackRefetchRef.current) {
         needsFallbackRefetchRef.current = false;
@@ -1011,6 +1026,14 @@ export function useLiveQueue(options?: { enabled?: boolean }) {
       es = source;
       source.addEventListener("snapshot", onSnapshot);
       source.onerror = onError;
+      handshakeTimer = setTimeout(() => {
+        handshakeTimer = null;
+        if (disposed || es !== source) return;
+        if (!pollingActive) {
+          needsFallbackRefetchRef.current = true;
+        }
+        onError();
+      }, QUEUE_SSE_HANDSHAKE_TIMEOUT_MS);
     };
 
     setMode("connecting");

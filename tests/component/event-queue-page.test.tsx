@@ -744,4 +744,54 @@ describe("event queue page", () => {
     expect(fetchMock.mock.calls.length).toBe(fetchesBeforeResume + 1);
     expect(screen.getByText("thread-resumed-fallback")).toBeInTheDocument();
   });
+
+  test("falls back to polling when an open SSE stream stays silent past the handshake timeout", async () => {
+    vi.useFakeTimers();
+    enableFlag();
+    installMockEventSource();
+
+    const emptySnapshot = {
+      items: [],
+      health: { depth: 0, oldestAgeMs: 0, reasonBreakdown: {} },
+      fetchedAt: NOW,
+    };
+    let nextPayload: unknown = emptySnapshot;
+    const fetchMock = vi.fn(async () => Response.json(nextPayload));
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderPage();
+    await act(async () => {
+      await flushFakeTimers();
+    });
+    expect(screen.getByLabelText("Connecting to live updates")).toHaveTextContent("Connecting");
+    expect(MockEventSource.instances).toHaveLength(1);
+    const stalledEs = MockEventSource.instances[0]!;
+
+    // Queue gains a row while the stream remains open without emitting any snapshot.
+    nextPayload = {
+      items: [
+        {
+          id: 91,
+          threadId: "thread-silent-fallback",
+          action: "done",
+          attempts: 0,
+          lastError: null,
+          createdAt: NOW + 2_000,
+        },
+      ],
+      health: { depth: 1, oldestAgeMs: 0, reasonBreakdown: { unknown: 1 } },
+      fetchedAt: NOW + 2_000,
+    };
+
+    const fetchesBeforeTimeout = fetchMock.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushFakeTimers();
+    });
+
+    expect(stalledEs.closed).toBe(true);
+    expect(screen.getByLabelText("Fallback polling active")).toHaveTextContent("Polling");
+    expect(fetchMock.mock.calls.length).toBe(fetchesBeforeTimeout + 1);
+    expect(screen.getByText("thread-silent-fallback")).toBeInTheDocument();
+  });
 });
