@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
 import { and, eq, inArray, isNotNull, lte, sql } from "drizzle-orm";
-import { mutedSubjects, notifications, repositories, writebackQueue } from "@/db/schema";
+import { mutedSubjects, notifications, repositories } from "@/db/schema";
 import {
   validateBulkInput,
   validateBulkRepoInput,
@@ -11,7 +11,12 @@ import {
 import { scheduleBackgroundDrain } from "@/lib/background-drain";
 import { chunkIds } from "@/lib/batch";
 import { matchAnyAge, matchesAnyTypeFilter } from "@/lib/filters";
-import { enqueueWritebacksSync, type WritebackAction } from "@/lib/queue";
+import {
+  clearQueuedWritebacksSync,
+  enqueueWritebacksSync,
+  type WritebackAction,
+} from "@/lib/queue";
+import { notifyQueueChanged } from "@/lib/queue-events";
 import type { Db } from "@/db/client";
 import { writeTransaction } from "@/db/tx";
 
@@ -82,6 +87,7 @@ async function commitAndPushLater(
     }
     enqueueWritebacksSync(tx, ids, action, null, now);
   });
+  notifyQueueChanged();
   scheduleBackgroundDrain(ids, action);
   return NextResponse.json({
     updated: ids.length,
@@ -227,12 +233,11 @@ export async function POST(request: Request) {
     // Local only. The user's latest intent wins: drop superseded retries in
     // the same transaction so a queued done or read cannot resurrect the
     // row on the next drain.
-    writeTransaction(db, (tx) => {
+    const cleared = writeTransaction(db, (tx) => {
       updateChunked(tx, ids, { isDone: 0, isRead: 0, localUnread: 1 });
-      for (const chunk of chunkIds(ids)) {
-        tx.delete(writebackQueue).where(inArray(writebackQueue.threadId, chunk)).run();
-      }
+      return clearQueuedWritebacksSync(tx, ids);
     });
+    if (cleared > 0) notifyQueueChanged();
     return NextResponse.json({ updated: ids.length, action });
   }
 
