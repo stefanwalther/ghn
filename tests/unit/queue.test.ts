@@ -101,6 +101,26 @@ describe("enqueueWritebacks", () => {
     expect(calls).toBe(ids.length);
     expect(await db.select().from(writebackQueue)).toHaveLength(0);
   });
+
+  test("scoped drainQueue only drains the requested thread ids", async () => {
+    await enqueueWritebacks(db, ["r1_a", "r1_b", "r2_a"], "done", null, NOW);
+    const sent: string[] = [];
+    const { drainQueue } = await import("@/lib/queue");
+    const result = await drainQueue(
+      db,
+      async (threadId) => {
+        sent.push(threadId);
+        return { ok: true };
+      },
+      4,
+      new Set(["r1_a", "r1_b"])
+    );
+
+    expect(result.succeeded).toBe(2);
+    expect(sent.sort()).toEqual(["r1_a", "r1_b"]);
+    const remaining = await db.select().from(writebackQueue);
+    expect(remaining.map((r) => r.threadId)).toEqual(["r2_a"]);
+  });
 });
 
 describe("drainWritebacks", () => {

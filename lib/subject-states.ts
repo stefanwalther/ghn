@@ -290,8 +290,19 @@ export async function prefetchActiveSubjects(
   token: string,
   opts?: {
     skipIds?: Set<string>;
+    repositoryId?: string;
   }
 ): Promise<PrefetchedSubjectStates> {
+  const filters = [
+    eq(notifications.isDone, 0),
+    or(
+      and(eq(notifications.subjectType, "PullRequest"), eq(notifications.prMerged, 0)),
+      eq(notifications.subjectType, "Issue")
+    ),
+  ];
+  if (opts?.repositoryId) {
+    filters.push(eq(notifications.repositoryId, opts.repositoryId));
+  }
   const candidates = await db
     .select({
       id: notifications.id,
@@ -303,15 +314,7 @@ export async function prefetchActiveSubjects(
       sourceUrl: notifications.sourceUrl,
     })
     .from(notifications)
-    .where(
-      and(
-        eq(notifications.isDone, 0),
-        or(
-          and(eq(notifications.subjectType, "PullRequest"), eq(notifications.prMerged, 0)),
-          eq(notifications.subjectType, "Issue")
-        )
-      )
-    );
+    .where(and(...filters));
 
   const pendingRetries = await readSubjectRetries(db);
   const excluded = new Set<string>(opts?.skipIds ?? []);
@@ -442,6 +445,8 @@ export async function applyActiveSubjectUpdates(
     syncedThreadIds?: Set<string>;
     maxThreadChecks?: number;
     now?: number;
+    repositoryId?: string;
+    forceThreadChecks?: boolean;
   }
 ): Promise<RefreshActiveSubjectsResult> {
   const now = opts?.now ?? nowMs();
@@ -499,12 +504,13 @@ export async function applyActiveSubjectUpdates(
   const candidateIds = [...pendingChecks.keys()];
   const currentById = new Map<
     string,
-    { id: string; isDone: number; isRead: number; localUnread: number }
+    { id: string; repositoryId: string; isDone: number; isRead: number; localUnread: number }
   >();
   for (const chunk of chunkIds(candidateIds)) {
     const rows = await db
       .select({
         id: notifications.id,
+        repositoryId: notifications.repositoryId,
         isDone: notifications.isDone,
         isRead: notifications.isRead,
         localUnread: notifications.localUnread,
@@ -521,6 +527,9 @@ export async function applyActiveSubjectUpdates(
 
   for (const entry of pendingChecks.values()) {
     const current = currentById.get(entry.id);
+    if (opts?.repositoryId && (!current || current.repositoryId !== opts.repositoryId)) {
+      continue;
+    }
     if (
       syncedThreadIds?.has(entry.id) ||
       !current ||
@@ -531,7 +540,7 @@ export async function applyActiveSubjectUpdates(
       obsoleteIds.push(entry.id);
       continue;
     }
-    if (entry.nextAttemptAt <= now) {
+    if (opts?.forceThreadChecks || entry.nextAttemptAt <= now) {
       due.push(entry);
     }
   }
@@ -616,15 +625,20 @@ export async function refreshActiveSubjects(
     syncedThreadIds?: Set<string>;
     maxThreadChecks?: number;
     now?: number;
+    repositoryId?: string;
+    forceThreadChecks?: boolean;
   }
 ): Promise<RefreshActiveSubjectsResult> {
   const prefetched = await prefetchActiveSubjects(db, token, {
     skipIds: opts?.skipIds,
+    repositoryId: opts?.repositoryId,
   });
   return applyActiveSubjectUpdates(db, token, prefetched, {
     skipIds: opts?.skipIds,
     syncedThreadIds: opts?.syncedThreadIds,
     maxThreadChecks: opts?.maxThreadChecks,
     now: opts?.now,
+    repositoryId: opts?.repositoryId,
+    forceThreadChecks: opts?.forceThreadChecks,
   });
 }
