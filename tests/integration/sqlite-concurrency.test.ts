@@ -491,4 +491,18 @@ describe("bounded WAL footprint under bulk drain", () => {
       reader.close();
     }
   });
+
+  test("non-blocking WAL checkpoint parses tuple-shaped PRAGMA rows returned by bun:sqlite", () => {
+    const calls: string[] = [];
+    const fakeDb = {
+      get: (query: unknown) => {
+        const text = String(query);
+        calls.push(text);
+        return calls.length === 1 ? [0, 12, 12] : [0, 0, 0];
+      },
+      run: () => undefined,
+    };
+    expect(checkpointWalNonBlocking(fakeDb as never)).toBe(true);
+    expect(calls).toHaveLength(2);
+  });
 });

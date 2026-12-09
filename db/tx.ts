@@ -68,6 +68,34 @@ interface WalCheckpointRow {
 }
 
 /**
+ * Drizzle's `bun:sqlite` driver returns `db.get(sql`PRAGMA ...`)` as a raw
+ * `[busy, log, checkpointed]` tuple while the `node:sqlite` test driver
+ * returns a keyed object. Normalize both shapes.
+ */
+function parseWalCheckpointRow(row: unknown): WalCheckpointRow | null {
+  if (Array.isArray(row) && row.length >= 3) {
+    const busy = Number(row[0]);
+    const log = Number(row[1]);
+    const checkpointed = Number(row[2]);
+    if (Number.isFinite(busy) && Number.isFinite(log) && Number.isFinite(checkpointed)) {
+      return { busy, log, checkpointed };
+    }
+    return null;
+  }
+  if (row && typeof row === "object") {
+    const r = row as Partial<WalCheckpointRow>;
+    if (
+      typeof r.busy === "number" &&
+      typeof r.log === "number" &&
+      typeof r.checkpointed === "number"
+    ) {
+      return { busy: r.busy, log: r.log, checkpointed: r.checkpointed };
+    }
+  }
+  return null;
+}
+
+/**
  * Flushes completed WAL frames into the main database file and truncates
  * the `-wal` file when no reader holds an older snapshot, without blocking
  * concurrent readers or writers.
@@ -77,7 +105,7 @@ interface WalCheckpointRow {
  * (for example on an in-memory database).
  */
 export function checkpointWalNonBlocking(db: Db): boolean {
-  const passive = db.get<WalCheckpointRow>(sql`PRAGMA wal_checkpoint(PASSIVE)`);
+  const passive = parseWalCheckpointRow(db.get(sql`PRAGMA wal_checkpoint(PASSIVE)`));
   if (!passive || passive.log < 0) {
     return false;
   }
@@ -89,7 +117,7 @@ export function checkpointWalNonBlocking(db: Db): boolean {
   }
   db.run(sql`PRAGMA busy_timeout = 0`);
   try {
-    const truncated = db.get<WalCheckpointRow>(sql`PRAGMA wal_checkpoint(TRUNCATE)`);
+    const truncated = parseWalCheckpointRow(db.get(sql`PRAGMA wal_checkpoint(TRUNCATE)`));
     return truncated?.busy === 0;
   } finally {
     db.run(sql.raw(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`));
