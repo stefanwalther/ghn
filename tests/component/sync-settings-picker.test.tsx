@@ -108,15 +108,55 @@ describe("Settings sync preference", () => {
     renderWithQuery(<SettingsPage />);
     await screen.findByRole("radiogroup", { name: "Automatic sync" });
 
-    vi.spyOn(window.localStorage, "setItem").mockImplementation(() => {
+    const setItemSpy = vi.spyOn(window.localStorage, "setItem").mockImplementationOnce(() => {
       throw new Error("private mode");
     });
+    try {
+      fireEvent.click(screen.getByRole("radio", { name: "Manual only" }));
+      await waitFor(() => {
+        expect(
+          screen.getByRole("radio", { name: "On open and tab return" })
+        ).toHaveAttribute("aria-checked", "true");
+      });
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
 
-    fireEvent.click(screen.getByRole("radio", { name: "Manual only" }));
-    await waitFor(() => {
-      expect(
-        screen.getByRole("radio", { name: "On open and tab return" })
-      ).toHaveAttribute("aria-checked", "true");
-    });
+  test("supports roving tabIndex and arrow-key navigation across options", async () => {
+    stubSettingsFetch();
+    renderWithQuery(<SettingsPage />);
+    await screen.findByRole("radiogroup", { name: "Automatic sync" });
+
+    const focusOpt = screen.getByRole("radio", { name: "On open and tab return" });
+    const fiveMinOpt = screen.getByRole("radio", { name: "Every 5 minutes" });
+    const fifteenMinOpt = screen.getByRole("radio", { name: "Every 15 minutes" });
+    const manualOpt = screen.getByRole("radio", { name: "Manual only" });
+
+    // Only the active radio option participates in the Tab sequence.
+    expect(focusOpt).toHaveAttribute("tabindex", "0");
+    expect(fiveMinOpt).toHaveAttribute("tabindex", "-1");
+    expect(fifteenMinOpt).toHaveAttribute("tabindex", "-1");
+    expect(manualOpt).toHaveAttribute("tabindex", "-1");
+
+    focusOpt.focus();
+    fireEvent.keyDown(focusOpt, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(fiveMinOpt);
+    expect(fiveMinOpt).toHaveAttribute("aria-checked", "true");
+    expect(fiveMinOpt).toHaveAttribute("tabindex", "0");
+    expect(focusOpt).toHaveAttribute("tabindex", "-1");
+
+    fireEvent.keyDown(fiveMinOpt, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(fifteenMinOpt);
+    expect(fifteenMinOpt).toHaveAttribute("aria-checked", "true");
+
+    // ArrowUp/ArrowLeft move backward and wrap from the first option to the last.
+    fireEvent.keyDown(fifteenMinOpt, { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(fiveMinOpt);
+    fireEvent.keyDown(fiveMinOpt, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(focusOpt);
+    fireEvent.keyDown(focusOpt, { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(manualOpt);
+    expect(manualOpt).toHaveAttribute("aria-checked", "true");
   });
 });
