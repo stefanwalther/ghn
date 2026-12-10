@@ -164,6 +164,14 @@ describe("pull enrichment on GET /api/thread", () => {
 });
 
 describe("POST /api/thread/actions", () => {
+  test("non-object JSON bodies are refused with invalid body", async () => {
+    for (const payload of [null, [], "merge", 42]) {
+      const { status, body } = await postAction(payload);
+      expect(status).toBe(400);
+      expect(body.error).toBe("invalid body");
+    }
+  });
+
   test("a missing id is refused", async () => {
     const { status, body } = await postAction({ action: "merge" });
     expect(status).toBe(400);

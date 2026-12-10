@@ -49,6 +49,9 @@ export async function POST(request: Request) {
   } catch {
     return NextResponse.json({ error: "invalid body" }, { status: 400 });
   }
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return NextResponse.json({ error: "invalid body" }, { status: 400 });
+  }
   const body = payload as { id?: unknown; action?: unknown; method?: unknown };
   if (typeof body.id !== "string" || !body.id) {
     return NextResponse.json({ error: "missing id" }, { status: 400 });
