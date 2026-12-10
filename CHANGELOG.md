@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.1](https://github.com/stefanwalther/ghn/compare/ghn-v0.19.0...ghn-v0.19.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **build:** disable stale prod webpack CSS cache ([#189](https://github.com/stefanwalther/ghn/issues/189)) ([0ed716a](https://github.com/stefanwalther/ghn/commit/0ed716a9704368bbd29df1ccda97c8dc78924df4))
+
 ## [0.19.0](https://github.com/stefanwalther/ghn/compare/ghn-v0.18.1...ghn-v0.19.0) (2026-12-09)
 
 
