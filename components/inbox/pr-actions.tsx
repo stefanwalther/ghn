@@ -237,8 +237,16 @@ export function PullRequestActions({
   if (isOpen) {
     entries.push({ key: "close", label: "Close without merging", destructive: true });
   }
+  const sameHeadRepo =
+    Boolean(pull?.headRepoFullName) &&
+    Boolean(pull?.baseRepoFullName) &&
+    pull?.headRepoFullName?.toLowerCase() === pull?.baseRepoFullName?.toLowerCase();
   const deletableBranch =
-    merged === true && pull?.headRef && pull.headRef !== repoSettings?.defaultBranch
+    merged === true &&
+    sameHeadRepo &&
+    pull?.headRef &&
+    repoSettings?.defaultBranch &&
+    pull.headRef !== repoSettings.defaultBranch
       ? pull.headRef
       : null;
   if (deletableBranch) {

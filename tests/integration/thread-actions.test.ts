@@ -92,8 +92,8 @@ beforeEach(async () => {
     mergeable_state: "clean",
     merged_by: null,
     merge_commit_sha: null,
-    base: { ref: "main", sha: "base0123456789abcdef0123456789abcdef" },
-    head: { ref: "fix-login", sha: SHA },
+    base: { ref: "main", sha: "base0123456789abcdef0123456789abcdef", repo: { full_name: "acme/web" } },
+    head: { ref: "fix-login", sha: SHA, repo: { full_name: "acme/web" } },
     additions: 10,
     deletions: 2,
     changed_files: 1,
@@ -286,8 +286,8 @@ describe("POST /api/thread/actions", () => {
       merged: true,
       mergeable: true,
       mergeable_state: "clean",
-      base: { ref: "main", sha: "base" },
-      head: { ref: "main", sha: SHA },
+      base: { ref: "main", sha: "base", repo: { full_name: "acme/web" } },
+      head: { ref: "main", sha: SHA, repo: { full_name: "acme/web" } },
       labels: [],
       node_id: "PR_test_node_1",
       requested_reviewers: [],
@@ -297,5 +297,31 @@ describe("POST /api/thread/actions", () => {
     const { status, body } = await postAction({ id: "n_001", action: "delete_branch" });
     expect(status).toBe(422);
     expect(body.error).toBe("no deletable branch");
+  });
+
+  test("delete-branch refuses fork head branches and missing head repos", async () => {
+    for (const headRepo of [{ full_name: "contributor/web" }, null]) {
+      standIn.reset();
+      standIn.setSubject("/repos/acme/web/pulls/1", {
+        title: "Fork PR",
+        body: "x",
+        state: "closed",
+        draft: false,
+        merged: true,
+        mergeable: true,
+        mergeable_state: "clean",
+        base: { ref: "main", sha: "base", repo: { full_name: "acme/web" } },
+        head: { ref: "release", sha: SHA, repo: headRepo },
+        labels: [],
+        node_id: "PR_test_node_1",
+        requested_reviewers: [],
+        user: { login: "contributor" },
+        html_url: "https://github.com/acme/web/pull/1",
+      });
+      const { status, body } = await postAction({ id: "n_001", action: "delete_branch" });
+      expect(status).toBe(422);
+      expect(body.error).toBe("no deletable branch");
+      expect(standIn.requests.some((r) => r.method === "DELETE")).toBe(false);
+    }
   });
 });

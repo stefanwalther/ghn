@@ -124,7 +124,10 @@ export async function POST(request: Request) {
         fetchRepoMergeSettings(token, { owner: coords.owner, repo: coords.repo }),
       ]);
       const branch = extra?.headRef;
-      if (!branch || branch === settings?.defaultBranch) {
+      const baseFullName = `${coords.owner}/${coords.repo}`.toLowerCase();
+      const headFullName = extra?.headRepoFullName?.toLowerCase() ?? null;
+      const sameRepo = headFullName !== null && headFullName === baseFullName;
+      if (!branch || !sameRepo || !settings?.defaultBranch || branch === settings.defaultBranch) {
         return NextResponse.json({ error: "no deletable branch" }, { status: 422 });
       }
       const result = await deleteBranch(token, { ...coords, branch });

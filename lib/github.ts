@@ -989,8 +989,10 @@ export interface PullRequestExtra {
   mergeCommitSha: string | null;
   baseRef: string | null;
   baseSha: string | null;
+  baseRepoFullName: string | null;
   headRef: string | null;
   headSha: string | null;
+  headRepoFullName: string | null;
   additions: number | null;
   deletions: number | null;
   changedFiles: number | null;
@@ -1034,8 +1036,17 @@ export async function fetchPullRequestExtra(
       node_id?: unknown;
       requested_reviewers?: unknown;
     };
-    const base = payload.base as { ref?: unknown; sha?: unknown } | null | undefined;
-    const head = payload.head as { ref?: unknown; sha?: unknown; label?: unknown } | null | undefined;
+    const base = payload.base as {
+      ref?: unknown;
+      sha?: unknown;
+      repo?: { full_name?: unknown } | null;
+    } | null | undefined;
+    const head = payload.head as {
+      ref?: unknown;
+      sha?: unknown;
+      label?: unknown;
+      repo?: { full_name?: unknown } | null;
+    } | null | undefined;
     const labels = Array.isArray(payload.labels)
       ? payload.labels.flatMap((l) =>
           typeof (l as { name?: unknown }).name === "string"
@@ -1097,8 +1108,12 @@ export async function fetchPullRequestExtra(
         typeof payload.merge_commit_sha === "string" ? payload.merge_commit_sha : null,
       baseRef: typeof base?.ref === "string" ? base.ref : null,
       baseSha: typeof base?.sha === "string" ? base.sha : null,
+      baseRepoFullName:
+        typeof base?.repo?.full_name === "string" ? base.repo.full_name : null,
       headRef,
       headSha: typeof head?.sha === "string" ? head.sha : null,
+      headRepoFullName:
+        typeof head?.repo?.full_name === "string" ? head.repo.full_name : null,
       additions: typeof payload.additions === "number" ? payload.additions : null,
       deletions: typeof payload.deletions === "number" ? payload.deletions : null,
       changedFiles: typeof payload.changed_files === "number" ? payload.changed_files : null,

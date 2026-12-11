@@ -28,8 +28,10 @@ function extra(overrides: Partial<PullRequestExtra> = {}): PullRequestExtra {
     mergeCommitSha: null,
     baseRef: "main",
     baseSha: "base",
+    baseRepoFullName: "acme/web",
     headRef: "fix-login",
     headSha: "head",
+    headRepoFullName: "acme/web",
     additions: 10,
     deletions: 2,
     changedFiles: 1,
@@ -131,6 +133,23 @@ describe("PullRequestActions", () => {
     expect(
       within(menu).getByRole("menuitem", { name: "Delete branch fix-login" })
     ).toBeInTheDocument();
+  });
+
+  test("a merged fork pull does not offer branch deletion", () => {
+    stubActions();
+    renderWithQuery(
+      <PullRequestActions
+        {...baseProps}
+        merged
+        state="closed"
+        pull={extra({
+          mergedByLogin: "octo",
+          mergeCommitSha: "abc",
+          headRepoFullName: "contributor/web",
+        })}
+      />
+    );
+    expect(screen.getByRole("button", { name: "More pull request actions" })).toBeDisabled();
   });
 
   test("a refused action surfaces the error", async () => {
