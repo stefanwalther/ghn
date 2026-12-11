@@ -194,6 +194,20 @@ describe("PullRequestActions", () => {
     expect(await screen.findByText(/Auto-merge enabled/)).toBeInTheDocument();
   });
 
+  test("enable auto-merge stays enabled in the menu while checks are pending", async () => {
+    const calls = stubActions();
+    renderWithQuery(<PullRequestActions {...baseProps} checksState="pending" />);
+    expect(screen.getByRole("button", { name: "Squash and merge" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "More pull request actions" }));
+    const menu = await screen.findByRole("menu");
+    const autoMerge = within(menu).getByRole("menuitem", { name: "Enable auto-merge" });
+    expect(autoMerge).not.toBeDisabled();
+    fireEvent.click(autoMerge);
+    await waitFor(() =>
+      expect(calls).toEqual([{ id: "n_001", action: "enable_auto_merge", method: "squash" }])
+    );
+  });
+
   test("close from the menu fires after arming", async () => {
     const calls = stubActions();
     renderWithQuery(<PullRequestActions {...baseProps} />);

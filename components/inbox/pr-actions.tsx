@@ -242,7 +242,7 @@ export function PullRequestActions({
       entries.push({
         key: "auto-merge",
         label: "Enable auto-merge",
-        disabledReason: blockedReason && checksState !== "failure" && checksState !== "error" ? blockedReason : undefined,
+        disabledReason: conflicting ? "Merge conflicts block auto-merge" : undefined,
       });
     }
   }
