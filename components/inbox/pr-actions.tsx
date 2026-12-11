@@ -4,7 +4,7 @@ import * as React from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronDown, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { fetchJson } from "@/lib/queries";
+import { fetchWithTimeout, REQUEST_TIMEOUT_MS } from "@/lib/queries";
 import { queryKeys } from "@/lib/query-keys";
 import {
   PULL_MERGE_METHOD_LABELS,
@@ -45,11 +45,29 @@ async function runThreadAction(
   action: string,
   method?: PullMergeMethod
 ): Promise<ActionResult> {
-  return fetchJson<ActionResult>("/api/thread/actions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id, action, method }),
-  });
+  const res = await fetchWithTimeout(
+    "/api/thread/actions",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, action, method }),
+    },
+    REQUEST_TIMEOUT_MS
+  );
+  const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (data && typeof data.ok === "boolean") {
+    return {
+      ok: data.ok,
+      message: typeof data.message === "string" ? data.message : undefined,
+      sha: typeof data.sha === "string" ? data.sha : undefined,
+    };
+  }
+  if (!res.ok) {
+    throw new Error(
+      data && typeof data.error === "string" ? data.error : "request failed: /api/thread/actions"
+    );
+  }
+  return { ok: true };
 }
 
 interface MenuEntry {

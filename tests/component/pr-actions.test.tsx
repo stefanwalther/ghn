@@ -56,13 +56,13 @@ const baseProps = {
   repoSettings: settingsAll,
 };
 
-function stubActions(result: unknown = { ok: true }) {
+function stubActions(result: unknown = { ok: true }, status = 200) {
   const calls: unknown[] = [];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       calls.push(JSON.parse(String(init?.body ?? "{}")));
-      return Response.json(result);
+      return Response.json(result, { status });
     })
   );
   return calls;
@@ -152,12 +152,20 @@ describe("PullRequestActions", () => {
     expect(screen.getByRole("button", { name: "More pull request actions" })).toBeDisabled();
   });
 
-  test("a refused action surfaces the error", async () => {
-    stubActions({ ok: false, message: "Merge failed (405)." });
+  test("a refused action surfaces the error on HTTP 502", async () => {
+    stubActions({ ok: false, message: "Merge failed (405)." }, 502);
     renderWithQuery(<PullRequestActions {...baseProps} />);
     fireEvent.click(screen.getByRole("button", { name: "Squash and merge" }));
     fireEvent.click(await screen.findByRole("button", { name: "Confirm Squash and merge?" }));
     expect(await screen.findByText("Merge failed (405).")).toBeInTheDocument();
+  });
+
+  test("a pre-action error keeps the generic transport notice", async () => {
+    stubActions({ error: "auth" }, 503);
+    renderWithQuery(<PullRequestActions {...baseProps} />);
+    fireEvent.click(screen.getByRole("button", { name: "Squash and merge" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm Squash and merge?" }));
+    expect(await screen.findByText("The action did not reach GitHub.")).toBeInTheDocument();
   });
 
   test("a blocked pull explains itself and disables the primary button", async () => {
