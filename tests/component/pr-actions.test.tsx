@@ -208,6 +208,16 @@ describe("PullRequestActions", () => {
     );
   });
 
+  test("convert to draft fires from the menu on an open non-draft pull", async () => {
+    const calls = stubActions();
+    renderWithQuery(<PullRequestActions {...baseProps} />);
+    fireEvent.click(screen.getByRole("button", { name: "More pull request actions" }));
+    const menu = await screen.findByRole("menu");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Convert to draft" }));
+    await waitFor(() => expect(calls).toEqual([{ id: "n_001", action: "convert_to_draft" }]));
+    expect(await screen.findByText("Converted to draft.")).toBeInTheDocument();
+  });
+
   test("close from the menu fires after arming", async () => {
     const calls = stubActions();
     renderWithQuery(<PullRequestActions {...baseProps} />);

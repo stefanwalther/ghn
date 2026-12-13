@@ -248,6 +248,8 @@ export function PullRequestActions({
   }
   if (draft === true && isOpen) {
     entries.push({ key: "ready", label: "Ready for review" });
+  } else if (isOpen) {
+    entries.push({ key: "draft", label: "Convert to draft" });
   }
   if (control.kind === "reopen") {
     entries.push({ key: "reopen", label: "Reopen" });
@@ -338,11 +340,13 @@ export function PullRequestActions({
         ? "enable_auto_merge"
         : entry.key === "ready"
           ? "ready_for_review"
-          : entry.key === "reopen"
-            ? "reopen"
-            : entry.key === "close"
-              ? "close"
-              : "delete_branch";
+          : entry.key === "draft"
+            ? "convert_to_draft"
+            : entry.key === "reopen"
+              ? "reopen"
+              : entry.key === "close"
+                ? "close"
+                : "delete_branch";
     fire(actionName, entry.key === "auto-merge" ? controlMethod(control) : undefined);
   }
 
@@ -473,6 +477,8 @@ function actionDoneText(action: string): string {
       return "Reopened.";
     case "ready_for_review":
       return "Marked ready for review.";
+    case "convert_to_draft":
+      return "Converted to draft.";
     case "delete_branch":
       return "Branch deleted.";
     default:
