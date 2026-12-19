@@ -117,6 +117,22 @@ describe("PullRequestActions", () => {
     expect(window.localStorage.getItem("ghn:last-merge-method")).toBe("merge");
   });
 
+  test("switching merge method disarms two-tap confirmation", async () => {
+    const calls = stubActions();
+    renderWithQuery(<PullRequestActions {...baseProps} />);
+    fireEvent.click(screen.getByRole("button", { name: "Squash and merge" }));
+    expect(
+      await screen.findByRole("button", { name: "Confirm Squash and merge?" })
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "More pull request actions" }));
+    const menu = await screen.findByRole("menu");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Merge" }));
+    const nextPrimary = await screen.findByRole("button", { name: "Merge" });
+    fireEvent.click(nextPrimary);
+    expect(await screen.findByRole("button", { name: "Confirm Merge?" })).toBeInTheDocument();
+    expect(calls).toEqual([]);
+  });
+
   test("a merged pull offers branch deletion", async () => {
     stubActions();
     renderWithQuery(

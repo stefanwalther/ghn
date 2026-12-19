@@ -324,6 +324,7 @@ export function PullRequestActions({
     if (entry.disabledReason || mutation.isPending) return;
     if (entry.key.startsWith("method-")) {
       const method = entry.key.replace("method-", "") as PullMergeMethod;
+      disarm();
       rememberMethod(method);
       setLastMethod(method);
       setMenuOpen(false);
