@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { RELEASE_ITEM_SQL } from "./resolved-sql";
 
 export const repositories = sqliteTable("repositories", {
   id: text("id").primaryKey(),
@@ -49,8 +50,8 @@ export const notifications = sqliteTable(
     ),
     // The every-state view (and the palette) reads newest first across both.
     createdIdx: index("notifications_created_idx").on(sql`${t.createdAt} desc`, sql`${t.id} desc`),
-    // Every column the inbox facets read, so counting the whole backlog
-    // never touches the table rows (see inboxFacetQuery).
+    // Every column (plus the release-subject expression) the inbox facets read,
+    // so counting the whole backlog never touches the table rows.
     facetsIdx: index("notifications_facets_idx").on(
       t.isDone,
       t.repositoryId,
@@ -60,7 +61,8 @@ export const notifications = sqliteTable(
       t.subjectType,
       t.subjectState,
       t.prMerged,
-      t.id
+      t.id,
+      sql.raw(RELEASE_ITEM_SQL)
     ),
   })
 );

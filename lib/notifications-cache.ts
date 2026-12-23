@@ -1,7 +1,8 @@
 import type { InfiniteData, QueryKey } from "@tanstack/react-query";
 import type { InboxItem } from "@/components/inbox/notification-list";
-import { matchesTypeFilter } from "./filters";
+import { matchesTypeFilter, resolvedCategoryOf, type ResolvedCategory } from "./filters";
 import { applyOptimisticList, applyRepoAction, type BulkAction } from "./inbox-state";
+import type { InboxBucket, ResolvedSummary } from "./notifications-query";
 import type { NotificationsResponse } from "./queries";
 import {
   hasRepoBulkAgeScope,
@@ -54,6 +55,7 @@ const NO_PAGES: NotificationsResponse = {
   mainFlow: [],
   collapsedSection: [],
   facets: { types: [], repos: [] },
+  resolvedSummary: { total: 0, release: 0, merged: 0, closed: 0 },
   lastSyncAt: null,
   stale: false,
   queueDepth: 0,
@@ -90,6 +92,12 @@ export function filtersOfKey(key: QueryKey): InboxFilters | null {
   return { repos, states, types, ages } as InboxFilters;
 }
 
+/** The inbox bucket a notifications cache key holds (`all` when omitted). */
+export function bucketOfKey(key: QueryKey): InboxBucket {
+  const bucket = (key as unknown[])[6];
+  return bucket === "actionable" || bucket === "resolved" ? bucket : "all";
+}
+
 function stateView(filters: InboxFilters) {
   const unread = filters.states.includes("unread");
   const done = filters.states.includes("done");
@@ -122,6 +130,33 @@ function typesWithout(
   });
 }
 
+function resolvedSummaryWithout(
+  summary: ResolvedSummary | undefined,
+  removed: InboxItem[]
+): ResolvedSummary | undefined {
+  if (!summary || removed.length === 0) return summary;
+  let release = 0;
+  let merged = 0;
+  let closed = 0;
+  for (const item of removed) {
+    const cat = resolvedCategoryOf(item);
+    if (cat === "release") release += 1;
+    else if (cat === "merged") merged += 1;
+    else if (cat === "closed") closed += 1;
+  }
+  const delta = release + merged + closed;
+  if (delta === 0) return summary;
+  const nextRelease = Math.max(0, summary.release - release);
+  const nextMerged = Math.max(0, summary.merged - merged);
+  const nextClosed = Math.max(0, summary.closed - closed);
+  return {
+    release: nextRelease,
+    merged: nextMerged,
+    closed: nextClosed,
+    total: nextRelease + nextMerged + nextClosed,
+  };
+}
+
 /**
  * Optimistic id-list triage. Rows leave the view when done or unsubscribed
  * in the open view, or marked unread in the done view; their counts leave
@@ -146,12 +181,167 @@ export function applyBulkToCache(
     return {
       ...next,
       totalCount: Math.max(0, page.totalCount - removed.length),
+      ...(page.resolvedSummary
+        ? { resolvedSummary: resolvedSummaryWithout(page.resolvedSummary, removed) }
+        : {}),
       facets: {
         types: typesWithout(page.facets.types, removed),
         repos: page.facets.repos.map((repo) => {
           const dec = sumMatching(removed, (item) => item.repositoryId === repo.id);
-          return dec === 0 ? repo : { ...repo, main: Math.max(0, repo.main - dec) };
+          if (dec === 0) return repo;
+          const decResolved =
+            repo.resolved !== undefined
+              ? sumMatching(
+                  removed,
+                  (item) => item.repositoryId === repo.id && resolvedCategoryOf(item) !== null
+                )
+              : 0;
+          return {
+            ...repo,
+            main: Math.max(0, repo.main - dec),
+            ...(repo.resolved !== undefined
+              ? { resolved: Math.max(0, repo.resolved - decResolved) }
+              : {}),
+          };
         }),
+      },
+    };
+  });
+}
+
+export interface SweepCacheScope {
+  categories: readonly ResolvedCategory[];
+  repos: string[];
+  types: string[];
+  ages: InboxFilters["ages"];
+  excludeIds: string[];
+  /** Per-category excluded counts for caches (like `actionable`) that do not hold resolved rows. */
+  excludedByCategory?: Partial<Record<ResolvedCategory, number>>;
+}
+
+/**
+ * Optimistic resolved-tray sweep across cached views. Removes swept resolved
+ * rows immediately from resolved and flat views, drops cleared counts from
+ * `resolvedSummary`, and updates repository badges so the tray and sidebar
+ * respond before the confirming refetch lands.
+ */
+export function applySweepToCache(
+  data: NotificationsCache,
+  view: InboxFilters,
+  bucket: InboxBucket,
+  sweep: SweepCacheScope
+): NotificationsCache {
+  const { isUnreadOnly, isDoneOnly } = stateView(view);
+  if (isDoneOnly) return data;
+  const catSet = new Set<ResolvedCategory>(sweep.categories);
+  const excludeSet = new Set(sweep.excludeIds);
+  const repoSet = sweep.repos.length > 0 ? new Set(sweep.repos) : null;
+  const sameScope =
+    sameRepoBulkScope(
+      { states: ["unread"], types: sweep.types, ages: sweep.ages },
+      { states: ["unread"], types: view.types, ages: view.ages }
+    ) &&
+    [...sweep.repos].sort().join("\0") === [...view.repos].sort().join("\0");
+
+  const matchesItem = (item: InboxItem): boolean => {
+    if (item.isDone !== 0) return false;
+    if (excludeSet.has(item.id)) return false;
+    if (repoSet && !repoSet.has(item.repositoryId)) return false;
+    const cat = resolvedCategoryOf(item);
+    return cat !== null && catSet.has(cat);
+  };
+
+  const loaded = loadedItems(data);
+  const matchedLoaded = loaded.filter(matchesItem);
+  const matchedIds = new Set(matchedLoaded.map((item) => item.id));
+
+  return mapResponses(data, (page) => {
+    let nextSummary = page.resolvedSummary;
+    let sweptFromSummary = 0;
+    if (page.resolvedSummary && sameScope && isUnreadOnly) {
+      let excludedRelease = sweep.excludedByCategory?.release ?? 0;
+      let excludedMerged = sweep.excludedByCategory?.merged ?? 0;
+      let excludedClosed = sweep.excludedByCategory?.closed ?? 0;
+      if (!sweep.excludedByCategory && excludeSet.size > 0) {
+        for (const item of loaded) {
+          if (!excludeSet.has(item.id)) continue;
+          const cat = resolvedCategoryOf(item);
+          if (cat === "release") excludedRelease += 1;
+          else if (cat === "merged") excludedMerged += 1;
+          else if (cat === "closed") excludedClosed += 1;
+        }
+      }
+      const nextRelease = catSet.has("release")
+        ? Math.min(page.resolvedSummary.release, excludedRelease)
+        : page.resolvedSummary.release;
+      const nextMerged = catSet.has("merged")
+        ? Math.min(page.resolvedSummary.merged, excludedMerged)
+        : page.resolvedSummary.merged;
+      const nextClosed = catSet.has("closed")
+        ? Math.min(page.resolvedSummary.closed, excludedClosed)
+        : page.resolvedSummary.closed;
+      const nextTotal = nextRelease + nextMerged + nextClosed;
+      sweptFromSummary = Math.max(0, page.resolvedSummary.total - nextTotal);
+      nextSummary = {
+        release: nextRelease,
+        merged: nextMerged,
+        closed: nextClosed,
+        total: nextTotal,
+      };
+    } else if (page.resolvedSummary && isUnreadOnly) {
+      nextSummary = resolvedSummaryWithout(page.resolvedSummary, matchedLoaded);
+    }
+
+    const nextMainFlow =
+      bucket === "actionable"
+        ? page.mainFlow
+        : isUnreadOnly
+          ? page.mainFlow.filter((item) => !matchedIds.has(item.id))
+          : page.mainFlow.map((item) =>
+              matchedIds.has(item.id) ? { ...item, isDone: 1, localUnread: false } : item
+            );
+
+    const totalDec = !isUnreadOnly
+      ? 0
+      : bucket === "actionable"
+        ? 0
+        : bucket === "resolved" && sameScope
+          ? sweptFromSummary
+          : matchedLoaded.length;
+
+    const fullAllCats =
+      sameScope && isUnreadOnly && catSet.size === 3 && excludeSet.size === 0;
+    const repos = page.facets.repos.map((repo) => {
+      if (!isUnreadOnly) return repo;
+      if (repoSet && !repoSet.has(repo.id)) return repo;
+      if (fullAllCats && repo.resolved !== undefined) {
+        const dec = repo.resolved;
+        if (dec === 0) return repo;
+        return {
+          ...repo,
+          main: Math.max(0, repo.main - dec),
+          resolved: 0,
+          ...(repo.pending !== undefined ? { pending: Math.max(0, repo.pending - dec) } : {}),
+        };
+      }
+      const dec = sumMatching(matchedLoaded, (item) => item.repositoryId === repo.id);
+      if (dec === 0) return repo;
+      return {
+        ...repo,
+        main: Math.max(0, repo.main - dec),
+        ...(repo.resolved !== undefined ? { resolved: Math.max(0, repo.resolved - dec) } : {}),
+        ...(repo.pending !== undefined ? { pending: Math.max(0, repo.pending - dec) } : {}),
+      };
+    });
+
+    return {
+      ...page,
+      mainFlow: nextMainFlow,
+      totalCount: Math.max(0, page.totalCount - totalDec),
+      ...(nextSummary ? { resolvedSummary: nextSummary } : {}),
+      facets: {
+        types: isUnreadOnly ? typesWithout(page.facets.types, matchedLoaded) : page.facets.types,
+        repos,
       },
     };
   });
@@ -201,6 +391,17 @@ export function applyRepoDoneToCache(
             0
           )
         : 0;
+      const allResolvedReposCleared =
+        leaves &&
+        page.facets.repos.every(
+          (repo) => !inRepoFilter(repo.id) || repos.has(repo.id) || (repo.resolved ?? 0) === 0
+        );
+      const nextSummary =
+        page.resolvedSummary && leaves
+          ? allResolvedReposCleared
+            ? { release: 0, merged: 0, closed: 0, total: 0 }
+            : resolvedSummaryWithout(page.resolvedSummary, removed)
+          : page.resolvedSummary;
       return {
         ...page,
         mainFlow: applyRepoAction(page.mainFlow, repositoryIds, "done", view.states),
@@ -208,12 +409,13 @@ export function applyRepoDoneToCache(
           ? page.collapsedSection.filter((group) => !repos.has(group.repositoryId))
           : page.collapsedSection,
         totalCount: Math.max(0, page.totalCount - leaving),
+        ...(nextSummary ? { resolvedSummary: nextSummary } : {}),
         facets: {
           types: typesWithout(page.facets.types, removed),
           repos: page.facets.repos.map((repo) =>
             repos.has(repo.id)
               ? leaves
-                ? { ...repo, main: 0, quiet: 0, pending: 0, unread: 0 }
+                ? { ...repo, main: 0, quiet: 0, resolved: 0, pending: 0, unread: 0 }
                 : { ...repo, pending: 0 }
               : repo
           ),
@@ -231,20 +433,30 @@ export function applyRepoDoneToCache(
   const removed = leaves ? matched : [];
   const matchedPerRepo = countByRepo(matched);
   const removedPerRepo = countByRepo(removed);
+  const removedResolvedPerRepo = countByRepo(
+    removed.filter((item) => resolvedCategoryOf(item) !== null)
+  );
   const removedUnreadPerRepo = countByRepo(removed.filter((item) => item.isRead === 0));
   return mapResponses(data, (page) => ({
     ...page,
     mainFlow: applyOptimisticList(page.mainFlow, matchedIds, "done", view.states),
     totalCount: Math.max(0, page.totalCount - removed.length),
+    ...(page.resolvedSummary
+      ? { resolvedSummary: resolvedSummaryWithout(page.resolvedSummary, removed) }
+      : {}),
     facets: {
       types: typesWithout(page.facets.types, removed),
       repos: page.facets.repos.map((repo) => {
         const doneHere = matchedPerRepo.get(repo.id) ?? 0;
         if (doneHere === 0) return repo;
         const leftHere = removedPerRepo.get(repo.id) ?? 0;
+        const resolvedLeftHere = removedResolvedPerRepo.get(repo.id) ?? 0;
         return {
           ...repo,
           main: Math.max(0, repo.main - leftHere),
+          ...(repo.resolved !== undefined
+            ? { resolved: Math.max(0, repo.resolved - resolvedLeftHere) }
+            : {}),
           ...(repo.pending !== undefined
             ? { pending: Math.max(0, repo.pending - doneHere) }
             : {}),

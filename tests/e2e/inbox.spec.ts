@@ -17,66 +17,105 @@ import { APP_URL, E2E_NOW } from "../../playwright.config";
  * URLs instead.
  */
 
-/** The identifiers of the thirty visible items, in list order. */
-const VISIBLE_IDS = Array.from(
-  { length: 30 },
-  (_, index) => `n_${String(index + 1).padStart(3, "0")}`
-);
-
-/** The identifiers of the first `last` visible items, in list order. */
-const idsUpTo = (last: number) =>
-  Array.from({ length: last }, (_, index) => `n_${String(index + 1).padStart(3, "0")}`);
-
-/**
- * The identifiers each age filter leaves in the list.
- *
- * The dataset's ages are a ladder of bands, so each filter keeps a prefix of
- * the visible items.
- *
- * "This year" is the exception worth naming. The instant the contract pins
- * (`2026-01-15T12:00:00Z`) is only two weeks into the year, so "This year"
- * covers the same rows as "Last 14 days" here. Seven visible items sit in
- * the gap between "This year" and "Older than a year", which is the
- * application's own filter behaviour and not a property of the dataset.
- */
-const AGE_CASES = [
-  { value: "24h", label: "Last 24 hours", ids: idsUpTo(7) },
-  { value: "48h", label: "Last 48 hours", ids: idsUpTo(11) },
-  { value: "7d", label: "Last 7 days", ids: idsUpTo(16) },
-  { value: "14d", label: "Last 14 days", ids: idsUpTo(19) },
-  { value: "30d", label: "Last 30 days", ids: idsUpTo(23) },
-  { value: "year", label: "This year", ids: idsUpTo(19) },
-  { value: "older", label: "Older than a year", ids: ["n_027", "n_028", "n_029", "n_030"] },
+/** The identifiers of the seventeen actionable visible items, in list order. */
+const ACTIONABLE_IDS = [
+  "n_002",
+  "n_003",
+  "n_006",
+  "n_008",
+  "n_009",
+  "n_011",
+  "n_014",
+  "n_015",
+  "n_017",
+  "n_018",
+  "n_020",
+  "n_021",
+  "n_023",
+  "n_024",
+  "n_027",
+  "n_029",
+  "n_030",
 ];
 
-/** The identifiers each type filter leaves in the list. */
-const TYPE_CASES = [
+/**
+ * The actionable identifiers each age filter leaves in the Needs review list.
+ * Resolved receipts matching each band remain counted in the Resolved & FYI tray.
+ */
+const AGE_CASES = [
+  { value: "24h", label: "Last 24 hours", ids: ["n_002", "n_003", "n_006"] },
   {
-    label: "Filter by Pull requests",
-    value: "pull_request",
-    ids: ["n_001", "n_004", "n_007", "n_010", "n_013", "n_016", "n_019", "n_022", "n_025", "n_028"],
+    value: "48h",
+    label: "Last 48 hours",
+    ids: ["n_002", "n_003", "n_006", "n_008", "n_009", "n_011"],
   },
+  {
+    value: "7d",
+    label: "Last 7 days",
+    ids: ["n_002", "n_003", "n_006", "n_008", "n_009", "n_011", "n_014", "n_015"],
+  },
+  {
+    value: "14d",
+    label: "Last 14 days",
+    ids: ["n_002", "n_003", "n_006", "n_008", "n_009", "n_011", "n_014", "n_015", "n_017", "n_018"],
+  },
+  {
+    value: "30d",
+    label: "Last 30 days",
+    ids: [
+      "n_002",
+      "n_003",
+      "n_006",
+      "n_008",
+      "n_009",
+      "n_011",
+      "n_014",
+      "n_015",
+      "n_017",
+      "n_018",
+      "n_020",
+      "n_021",
+      "n_023",
+    ],
+  },
+  {
+    value: "year",
+    label: "This year",
+    ids: ["n_002", "n_003", "n_006", "n_008", "n_009", "n_011", "n_014", "n_015", "n_017", "n_018"],
+  },
+  { value: "older", label: "Older than a year", ids: ["n_027", "n_029", "n_030"] },
+];
+
+/** The identifiers each resolved type filter leaves in the flat list (tray dissolved). */
+const RESOLVED_TYPE_CASES = [
   { label: "Filter by Merged", value: "merged", ids: ["n_001", "n_007", "n_013", "n_019", "n_025"] },
   { label: "Filter by Closed", value: "closed", ids: ["n_004", "n_010", "n_016", "n_022", "n_028"] },
   { label: "Filter by Release", value: "release", ids: ["n_005", "n_012", "n_019", "n_026"] },
 ];
 
 test.describe("inbox load", () => {
-  test("shows exactly the thirty visible items of the frozen dataset", async ({ page }) => {
+  test("shows the seventeen actionable items below the Resolved & FYI tray", async ({ page }) => {
     await page.goto("/");
 
     await expect(page.getByRole("heading", { name: "Notifications", level: 1 })).toBeVisible();
-    await expect(page.getByText("30 items", { exact: true })).toBeVisible();
-    await expect(inboxRows(page)).toHaveCount(30);
-    await expect.poll(() => inboxNotificationIds(page)).toEqual(VISIBLE_IDS);
+    await expect(page.getByText("Needs review", { exact: true })).toBeVisible();
+    await expect(page.getByText("17 items", { exact: true })).toBeVisible();
+    await expect(inboxRows(page)).toHaveCount(17);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(ACTIONABLE_IDS);
 
-    // The first row is the most recent item, and it carries the badges the
-    // dataset gives it: a pull request, merged, in an immediate repository.
-    const first = page.locator("#notification-n_001");
+    // The 13 resolved receipts wait in the tray above Needs review.
+    const tray = page.locator('section[aria-label="Resolved and FYI receipts"]');
+    await expect(tray).toBeVisible();
+    await expect(tray.getByRole("button", { name: "Releases (4)" })).toBeVisible();
+    await expect(tray.getByRole("button", { name: "Merged (4)" })).toBeVisible();
+    await expect(tray.getByRole("button", { name: "Closed (5)" })).toBeVisible();
+    await expect(tray.getByRole("button", { name: "Clear 13" })).toBeVisible();
+
+    // The first actionable row is n_002 in acme/api.
+    const first = page.locator("#notification-n_002");
     await expect(first).toBeVisible();
-    await expect(first.getByText("acme/web", { exact: true })).toBeVisible();
-    await expect(first.getByText("PR", { exact: true })).toBeVisible();
-    await expect(first.getByText("merged", { exact: true })).toBeVisible();
+    await expect(first.getByText("acme/api", { exact: true })).toBeVisible();
+    await expect(first.getByText("review requested", { exact: true })).toBeVisible();
   });
 
   test("shows the quiet digest list after choosing All repositories", async ({ page }) => {
@@ -151,7 +190,14 @@ test.describe("inbox load", () => {
 
     const all = repositories.getByRole("button", { name: "Show all repositories" });
     await expect(all).toBeVisible();
-    await expect(all).toContainText("30");
+    await expect(all).toContainText("17");
+    await expect(all).toContainText("+13 fyi");
+    await expect(repositories.getByRole("button", { name: "Filter by acme/web" })).toContainText(
+      "10 fyi"
+    );
+    await expect(repositories.getByRole("button", { name: "Filter by acme/api" })).toContainText(
+      "+2 fyi"
+    );
   });
 
   test("keeps every browser request on the application origin", async ({ page }) => {
@@ -161,7 +207,7 @@ test.describe("inbox load", () => {
     });
 
     await page.goto("/");
-    await expect(inboxRows(page)).toHaveCount(30);
+    await expect(inboxRows(page)).toHaveCount(17);
 
     // The preview is fetched from the stand-in, through the application.
     await page
@@ -176,7 +222,7 @@ test.describe("inbox load", () => {
 
   test("never offers demo-data seeding in the production UI", async ({ page }) => {
     await page.goto("/");
-    await expect(inboxRows(page)).toHaveCount(30);
+    await expect(inboxRows(page)).toHaveCount(17);
 
     // Demo data loads through `bun run db:seed` only. The UI keeps no
     // seeding control, before or after a sync.
@@ -247,8 +293,8 @@ test.describe("inbox load", () => {
     // The sync leaves the seeded dataset alone. The stand-in serves the same
     // threads the database was seeded with, and the seeded repositories keep
     // their rhythm, so the inbox still shows the same rows afterwards.
-    await expect(inboxRows(page)).toHaveCount(30);
-    await expect.poll(() => inboxNotificationIds(page)).toEqual(VISIBLE_IDS);
+    await expect(inboxRows(page)).toHaveCount(17);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(ACTIONABLE_IDS);
   });
 });
 
@@ -271,8 +317,8 @@ test.describe("inbox filter", () => {
     await page.getByRole("radio", { name: "Filter by age All time" }).click();
     await expect(page).not.toHaveURL(/age=/);
     await expect(page.getByRole("button", { name: "Age: All time" })).toBeVisible();
-    await expect(inboxRows(page)).toHaveCount(30);
-    await expect.poll(() => inboxNotificationIds(page)).toEqual(VISIBLE_IDS);
+    await expect(inboxRows(page)).toHaveCount(17);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(ACTIONABLE_IDS);
   });
 
   test("picking a new age replaces the previous age and closes the dropdown", async ({ page }) => {
@@ -296,7 +342,16 @@ test.describe("inbox filter", () => {
   test("narrows the list to the exact rows of every type filter", async ({ page }) => {
     await page.goto("/");
 
-    for (const type of TYPE_CASES) {
+    // All seeded pull requests are closed/merged, so type=pull_request keeps
+    // the Resolved & FYI tray with 10 receipts and 0 Needs review rows.
+    await page.getByRole("button", { name: "Filter by Pull requests" }).click();
+    await expect(page).toHaveURL(/\?type=pull_request/);
+    await expect(inboxRows(page)).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Clear 10" })).toBeVisible();
+
+    // Selecting a resolved category filter dissolves the tray and shows the
+    // matching rows directly in the main list.
+    for (const type of RESOLVED_TYPE_CASES) {
       await page.getByRole("button", { name: "Show all", exact: true }).click();
       await page.getByRole("button", { name: type.label }).click();
 
@@ -316,40 +371,45 @@ test.describe("inbox filter", () => {
   test("narrows the list to the exact rows of every repository filter", async ({ page }) => {
     await page.goto("/");
 
-    const cases = [
-      {
-        label: "Filter by acme/web",
-        id: "acme--web",
-        ids: ["n_001", "n_004", "n_007", "n_010", "n_013", "n_016", "n_019", "n_022", "n_025", "n_028"],
-      },
+    // acme/web has 0 actionable items and 10 resolved receipts in the tray.
+    await page.getByRole("button", { name: "Filter by acme/web" }).click();
+    await expect(page).toHaveURL(/\?repo=acme--web/);
+    await expect(inboxRows(page)).toHaveCount(0);
+    await expect(page.getByText("Nothing needs review in acme/web")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Clear 10" })).toBeVisible();
+
+    const actionableRepoCases = [
       {
         label: "Filter by acme/api",
         id: "acme--api",
-        ids: ["n_002", "n_005", "n_008", "n_011", "n_014", "n_017", "n_020", "n_023", "n_026", "n_029"],
+        ids: ["n_002", "n_008", "n_011", "n_014", "n_017", "n_020", "n_023", "n_029"],
+        resolved: 2,
       },
       {
         label: "Filter by acme/mobile",
         id: "acme--mobile",
-        ids: ["n_003", "n_006", "n_009", "n_012", "n_015", "n_018", "n_021", "n_024", "n_027", "n_030"],
+        ids: ["n_003", "n_006", "n_009", "n_015", "n_018", "n_021", "n_024", "n_027", "n_030"],
+        resolved: 1,
       },
     ];
 
-    for (const repo of cases) {
+    for (const repo of actionableRepoCases) {
       await page.getByRole("button", { name: "Show all repositories" }).click();
       await page.getByRole("button", { name: repo.label }).click();
 
       await expect(page).toHaveURL(new RegExp(`\\?repo=${repo.id}`));
       await expect(inboxRows(page)).toHaveCount(repo.ids.length);
       await expect.poll(() => inboxNotificationIds(page)).toEqual(repo.ids);
+      await expect(page.getByRole("button", { name: `Clear ${repo.resolved}` })).toBeVisible();
     }
 
-    // Two repos combine: twenty rows instead of ten.
+    // Two repos combine: acme/api (8) + acme/mobile (9) = 17 actionable rows.
     await page.getByRole("button", { name: "Show all repositories" }).click();
-    await page.getByRole("button", { name: "Filter by acme/web" }).click();
-    await page.getByRole("checkbox", { name: "Select acme/api" }).click();
-    await expect(page).toHaveURL(/repo=acme--web/);
+    await page.getByRole("button", { name: "Filter by acme/api" }).click();
+    await page.getByRole("checkbox", { name: "Select acme/mobile" }).click();
     await expect(page).toHaveURL(/repo=acme--api/);
-    await expect(inboxRows(page)).toHaveCount(20);
+    await expect(page).toHaveURL(/repo=acme--mobile/);
+    await expect(inboxRows(page)).toHaveCount(17);
   });
 
   test("switches the state filter between the open items and the done items", async ({ page }) => {
@@ -371,7 +431,7 @@ test.describe("inbox filter", () => {
     await page.getByRole("checkbox", { name: "Filter by state Done" }).click();
     await expect(page).not.toHaveURL(/state=/);
     await expect(page.getByRole("button", { name: "State: Unread" })).toBeVisible();
-    await expect(inboxRows(page)).toHaveCount(30);
+    await expect(inboxRows(page)).toHaveCount(17);
   });
 });
 
@@ -397,27 +457,25 @@ test.describe("inbox select", () => {
 
     await page.getByLabel("Select all visible").check();
 
-    await expect(page.getByText("30 selected", { exact: true })).toBeVisible();
+    await expect(page.getByText("17 selected", { exact: true })).toBeVisible();
     const checked = await inboxRows(page)
       .getByRole("checkbox")
       .evaluateAll((elements) =>
         elements.map((element) => (element as HTMLInputElement).checked)
       );
-    expect(checked).toEqual(Array.from({ length: 30 }, () => true));
+    expect(checked).toEqual(Array.from({ length: 17 }, () => true));
   });
 
   test("clears the selection with the escape key", async ({ page }) => {
     await page.goto("/");
 
     await page.getByLabel("Select all visible").check();
-    await expect(page.getByText("30 selected", { exact: true })).toBeVisible();
+    await expect(page.getByText("17 selected", { exact: true })).toBeVisible();
 
     await page.keyboard.press("Escape");
 
     await expect(page.getByText(/\d+ selected/)).toHaveCount(0);
-    await expect(
-      page.getByText("Select items to triage them in bulk", { exact: true })
-    ).toBeVisible();
+    await expect(page.getByRole("button", { name: "Clear 13" })).toBeVisible();
   });
 });
 
@@ -478,7 +536,7 @@ test.describe("inbox triage", () => {
   test("offers the triage actions in the item menu", async ({ page }) => {
     await page.goto("/");
 
-    await page.getByRole("button", { name: "Actions for Fix flaky login redirect" }).first().click();
+    await page.getByRole("button", { name: "Actions for Bump dependency range" }).first().click();
 
     const menu = page.getByRole("menu");
     await expect(menu).toBeVisible();
@@ -492,7 +550,7 @@ test.describe("inbox triage", () => {
       )
     ).toEqual([
       "Mark as done",
-      "Mark as unread",
+      "Mark as read",
       "Unsubscribe and mute",
       "Open details",
       "Open source",
@@ -534,5 +592,53 @@ test.describe("inbox triage", () => {
     await expect
       .poll(async () => (await standInRequests()).filter((r) => r.method === "PATCH"))
       .toEqual([{ method: "PATCH", path: "/notifications/threads/n_002" }]);
+  });
+});
+
+test.describe("resolved & fyi tray", () => {
+  test("inspects, unchecks an exception, sweeps, undoes losslessly before GitHub is called, then advances to the next repo", async ({
+    page,
+  }) => {
+    await page.goto("/");
+
+    // Select FYI-only repo acme/web (0 actionable, 10 resolved).
+    await page.getByRole("button", { name: "Filter by acme/web" }).click();
+    await expect(page).toHaveURL(/\?repo=acme--web$/);
+    await expect(page.getByText("Nothing needs review in acme/web")).toBeVisible();
+
+    const tray = page.locator('section[aria-label="Resolved and FYI receipts"]');
+    await expect(tray.getByRole("button", { name: "Releases (1)" })).toBeVisible();
+    await expect(tray.getByRole("button", { name: "Merged (4)" })).toBeVisible();
+    await expect(tray.getByRole("button", { name: "Closed (5)" })).toBeVisible();
+    await expect(tray.getByRole("button", { name: "Clear 10" })).toBeVisible();
+
+    // Inspect resolved items and uncheck one exception to keep.
+    await tray.getByRole("button", { name: "Inspect (10)" }).click();
+    const keepCheckbox = tray.getByRole("checkbox", {
+      name: "Include Fix flaky login redirect in clear",
+    });
+    await expect(keepCheckbox).toBeChecked();
+    await keepCheckbox.uncheck();
+    await expect(tray.getByRole("button", { name: "Clear 9" })).toBeVisible();
+
+    // Sweep the 9 remaining resolved receipts; Undo banner opens immediately.
+    await tray.getByRole("button", { name: "Clear 9" }).click();
+    await expect(page.getByText("Cleared 9 resolved items.")).toBeVisible();
+    await expect(tray.getByRole("button", { name: "Clear 1" })).toBeVisible();
+
+    // Undo within the 10-second grace window restores all 9 without touching GitHub.
+    await page.getByRole("button", { name: "Undo", exact: true }).click();
+    await expect(page.getByText("Restored 9 resolved items.")).toBeVisible();
+    await expect(tray.getByRole("button", { name: "Clear 10" })).toBeVisible();
+    expect((await standInRequests()).filter((r) => r.method === "DELETE")).toEqual([]);
+
+    // Sweep all 10 with the w keyboard shortcut, then jump straight to acme/api.
+    await page.keyboard.press("w");
+    await expect(page.getByText("Cleared 10 resolved items.")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "acme/web is clear" })).toBeVisible();
+
+    await page.getByRole("button", { name: "Next repo: acme/api" }).click();
+    await expect(page).toHaveURL(/\?repo=acme--api$/);
+    await expect(inboxRows(page)).toHaveCount(8);
   });
 });

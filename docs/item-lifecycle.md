@@ -112,13 +112,21 @@ settled names which layer confirmed.
   Every page carries the facets, quiet groups and total of the whole
   inbox. Optimistic changes apply to every loaded page and to the
   palette's single page through `lib/notifications-cache.ts`. Select all
-  and the quick selects act on the loaded rows.
+  acts on the loaded rows; the Resolved & FYI tray sweep resolves matching
+  open main-flow rows across the full backlog on the server.
 
 ## State transitions
 
 - unread main flow -> done: optimistic remove from list plus cache,
   `isDone=1` and a queued write-back in one transaction, background push,
   the write-back stays queued while the push fails.
+- resolved tray -> done -> undo: `POST /api/notifications/bulk` with
+  `sweep: true` marks matching open main-flow resolved items (releases,
+  merged PRs, closed threads) done and enqueues `done` write-backs with a
+  10-second background-drain delay. Sending `action: "undo"` within that
+  window deletes un-attempted queued write-backs and restores `isDone=0`
+  without setting `localUnread=1` or contacting GitHub; rows already
+  pushed fall back to `isDone=0, isRead=0, localUnread=1`.
 - done -> unread: `isDone=0, localUnread=1`, queued retries for those ids
   deleted, row returns to unread placement per current rhythm.
 - quiet collapsed -> main flow: rhythm set to immediate, snooze expiry, or

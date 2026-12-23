@@ -14,6 +14,7 @@ import {
   resolveSubject,
   setSubscriptionIgnored,
 } from "@/lib/github";
+import { delayedDrainIds } from "@/lib/background-drain";
 import { drainQueue, getQueuedThreadIds, queueHealthJson } from "@/lib/queue";
 import { refreshActiveSubjects } from "@/lib/subject-states";
 import {
@@ -71,9 +72,13 @@ export async function POST(
   const repoThreadIds = new Set(repoRows.map((row) => row.id));
 
   // Drain pending write-backs for this repository first so GitHub reflects
-  // local triage before we reconcile from GitHub's listing.
+  // local triage before we reconcile from GitHub's listing, skipping any
+  // swept rows still inside their undo grace window.
   const pending = await getQueuedThreadIds(db);
-  const repoPending = new Set([...pending].filter((tid) => repoThreadIds.has(tid)));
+  const delayed = delayedDrainIds();
+  const repoPending = new Set(
+    [...pending].filter((tid) => repoThreadIds.has(tid) && !delayed.has(tid))
+  );
   if (repoPending.size > 0) {
     const drained = await drainQueue(
       db,

@@ -52,13 +52,14 @@ test.describe("sidebar multi-select", () => {
     await expect(web).toHaveAttribute("aria-pressed", "true");
     await expect(mobile).toHaveAttribute("aria-pressed", "true");
     await expect(api).toHaveAttribute("aria-pressed", "false");
-    await expect(inboxRows(page)).toHaveCount(20);
+    // acme/web has 10 resolved receipts and acme/mobile has 9 actionable + 1 resolved.
+    await expect(inboxRows(page)).toHaveCount(9);
     await expect(sidebar.getByRole("status").first()).toHaveText(/2 selected/);
 
     // Shift+click ranges from the last anchor (mobile) up to web.
     await web.click({ modifiers: ["Shift"] });
     await expect(api).toHaveAttribute("aria-pressed", "true");
-    await expect(inboxRows(page)).toHaveCount(30);
+    await expect(inboxRows(page)).toHaveCount(17);
 
     await sidebar.getByRole("button", { name: "Clear repository selection" }).click();
     await expect(web).toHaveAttribute("aria-pressed", "false");
@@ -71,7 +72,7 @@ test.describe("sidebar multi-select", () => {
     const sidebar = page.locator('section[aria-label="Repository filters"]');
     await sidebar.getByRole("button", { name: "Filter by acme/web" }).click();
     await sidebar.getByRole("checkbox", { name: "Select acme/mobile" }).click();
-    await expect(inboxRows(page)).toHaveCount(20);
+    await expect(inboxRows(page)).toHaveCount(9);
     const flashes = await countLoadingFlashes(page);
 
     const patchResponses: string[] = [];
@@ -115,7 +116,7 @@ test.describe("sidebar multi-select", () => {
 
     // The status updates before the filtered list finishes loading; wait for
     // the rows so the baseline is the loaded list, not the loading state.
-    await expect(inboxRows(page)).toHaveCount(30);
+    await expect(inboxRows(page)).toHaveCount(17);
     const before = await inboxRows(page).count();
     await sidebar
       .getByRole("button", { name: "Filter by acme/api" })
@@ -144,7 +145,7 @@ test.describe("sidebar multi-select", () => {
       .getByRole("button", { name: "Filter by acme/mobile" })
       .click({ modifiers: ["Shift"] });
     await expect(sidebar.getByRole("status").first()).toHaveText(/3 selected/);
-    await expect(inboxRows(page)).toHaveCount(30);
+    await expect(inboxRows(page)).toHaveCount(17);
     const flashes = await countLoadingFlashes(page);
 
     // Hold the write back, so only a local update can clear the rows.
@@ -211,7 +212,7 @@ test.describe("sidebar multi-select", () => {
       .getByRole("button", { name: "Filter by acme/mobile" })
       .click({ modifiers: ["Shift"] });
     await expect(sidebar.getByRole("status").first()).toHaveText(/3 selected/);
-    await expect(inboxRows(page)).toHaveCount(30);
+    await expect(inboxRows(page)).toHaveCount(17);
 
     await sidebar
       .getByRole("button", { name: "Filter by acme/api" })
@@ -225,7 +226,7 @@ test.describe("sidebar multi-select", () => {
 
     await page.keyboard.press("Escape");
     await expect(confirm).toHaveCount(0);
-    await expect(inboxRows(page)).toHaveCount(30);
+    await expect(inboxRows(page)).toHaveCount(17);
 
     await sidebar
       .getByRole("button", { name: "Filter by acme/api" })

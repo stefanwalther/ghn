@@ -13,11 +13,12 @@ import {
   type SQL,
 } from "drizzle-orm";
 import type { Db } from "@/db/client";
+import { RELEASE_ITEM_SQL } from "@/db/resolved-sql";
 import { notifications, repositories, type Repository } from "@/db/schema";
 import { readTransaction, type Tx } from "@/db/tx";
 import { chunkIds } from "@/lib/batch";
 import { formatDueDate, isDue } from "@/lib/digest";
-import { ageBounds, TYPE_FILTERS, type AgeFilter } from "@/lib/filters";
+import { ageBounds, TYPE_FILTERS, type AgeFilter, type ResolvedCategory } from "@/lib/filters";
 import { formatSnoozeUntil, isSnoozed, isWoke, wokeAtOf } from "@/lib/snooze";
 import type { InboxFilters } from "@/lib/view-state";
 
@@ -85,8 +86,54 @@ export function parsePageLimit(raw: string | null): number {
   return Math.min(MAX_PAGE_SIZE, Math.max(1, parsed));
 }
 
+/** Which slice of the main flow a page returns. */
+export type InboxBucket = "all" | "actionable" | "resolved";
+
+/** Reads `?bucket=`. Defaults to `"all"` for backward compatibility. */
+export function parseBucket(raw: string | null): InboxBucket {
+  if (raw === "actionable" || raw === "resolved") return raw;
+  return "all";
+}
+
 const n = notifications;
 const r = repositories;
+const releaseExpr = sql.raw(RELEASE_ITEM_SQL);
+
+/**
+ * Mutually-exclusive resolved receipt predicates mirroring `resolvedCategoryOf`
+ * in `lib/filters.ts` (`release -> merged -> closed`). Every column and
+ * expression is covered by `notifications_facets_idx`.
+ */
+export function resolvedCategoryPredicate(category: ResolvedCategory): SQL {
+  if (category === "release") return sql`${releaseExpr} = 1`;
+  if (category === "merged") {
+    return sql`(${releaseExpr} = 0 AND (${n.reason} = 'merged' OR ${n.prMerged} = 1))`;
+  }
+  return sql`(${releaseExpr} = 0 AND ${n.reason} != 'merged' AND ${n.prMerged} != 1 AND ${n.subjectState} = 'closed')`;
+}
+
+export function resolvedPredicate(): SQL {
+  return sql`(${releaseExpr} = 1 OR ${n.reason} = 'merged' OR ${n.prMerged} = 1 OR ${n.subjectState} = 'closed')`;
+}
+
+export function actionablePredicate(): SQL {
+  return sql`(${releaseExpr} = 0 AND ${n.reason} != 'merged' AND ${n.prMerged} != 1 AND (${n.subjectState} IS NULL OR ${n.subjectState} != 'closed'))`;
+}
+
+export function resolvedCategoriesCondition(categories: readonly ResolvedCategory[]): SQL {
+  const unique = [...new Set(categories)];
+  if (unique.length === 0) return sql`0`;
+  if (unique.length === 3) return resolvedPredicate();
+  return unique.length === 1
+    ? resolvedCategoryPredicate(unique[0]!)
+    : or(...unique.map(resolvedCategoryPredicate))!;
+}
+
+function bucketCondition(bucket: InboxBucket | undefined): SQL | undefined {
+  if (bucket === "actionable") return actionablePredicate();
+  if (bucket === "resolved") return resolvedPredicate();
+  return undefined;
+}
 
 /** Unread-only shows the open rows, done-only the done rows, both shows all. */
 export function stateCondition(states: InboxFilters["states"]): SQL | undefined {
@@ -229,9 +276,51 @@ export function cursorCondition(cursor: NotificationCursor): SQL {
   return sql`(${n.createdAt}, ${n.id}) < (${cursor.createdAt}, ${cursor.id})`;
 }
 
+export interface SweepIdsInput {
+  categories: readonly ResolvedCategory[];
+  repos?: string[];
+  types?: string[];
+  ages?: AgeFilter[];
+  excludeIds?: string[];
+  now: number;
+}
+
+/**
+ * Resolves every open main-flow notification matching the resolved tray's
+ * active filters and selected receipt categories, excluding any unchecked IDs.
+ * Quiet and snoozed repositories are never touched because they are not part
+ * of the tray.
+ */
+export function sweepIdsQuery(db: DbOrTx, input: SweepIdsInput) {
+  const repos = input.repos ?? [];
+  const types = input.types ?? [];
+  const ages = input.ages ?? [];
+  const excludeIds = input.excludeIds ?? [];
+  const excludeConds: SQL[] = [];
+  for (const chunk of chunkIds(excludeIds)) {
+    excludeConds.push(notInArray(n.id, chunk));
+  }
+  return db
+    .select({ id: n.id, repositoryId: n.repositoryId })
+    .from(n)
+    .leftJoin(r, eq(r.id, n.repositoryId))
+    .where(
+      and(
+        eq(n.isDone, 0),
+        placementMain(input.now),
+        repoCondition(repos),
+        typeCondition(types),
+        ageCondition(ages, input.now),
+        resolvedCategoriesCondition(input.categories),
+        ...excludeConds
+      )
+    );
+}
+
 export interface InboxQuery {
   filters: InboxFilters;
   now: number;
+  bucket?: InboxBucket;
 }
 
 function filterConditions(
@@ -281,6 +370,7 @@ export function inboxPageQuery(
       and(
         filterConditions(query, "none"),
         placementMain(query.now),
+        bucketCondition(query.bucket),
         page.cursor ? cursorCondition(page.cursor) : undefined
       )
     )
@@ -333,6 +423,7 @@ export function inboxOpenPageQuery(
         repoPredicate,
         typeCondition(filters.types),
         ageCondition(filters.ages, now),
+        bucketCondition(query.bucket),
         page.cursor ? cursorCondition(page.cursor) : undefined
       )
     )
@@ -371,6 +462,9 @@ export function inboxFacetQuery(db: DbOrTx, { filters, now }: InboxQuery) {
       closed: countWhere(typePredicate("closed")),
       typed: countWhere(typed),
       typedUnread: countWhere(and(typed, eq(n.isRead, 0))),
+      resolvedRelease: countWhere(and(typed, resolvedCategoryPredicate("release"))),
+      resolvedMerged: countWhere(and(typed, resolvedCategoryPredicate("merged"))),
+      resolvedClosed: countWhere(and(typed, resolvedCategoryPredicate("closed"))),
     })
     .from(n)
     .where(
@@ -518,6 +612,13 @@ export interface InboxDigestGroup {
   wokeAt: number | null;
 }
 
+export interface ResolvedSummary {
+  total: number;
+  release: number;
+  merged: number;
+  closed: number;
+}
+
 export interface InboxFacets {
   types: { value: string; label: string; count: number }[];
   repos: {
@@ -525,6 +626,7 @@ export interface InboxFacets {
     fullName: string;
     main: number;
     quiet: number;
+    resolved: number;
     pending: number;
     unread: number;
     snoozedUntil: number | null;
@@ -536,13 +638,14 @@ export interface InboxFacets {
 }
 
 export interface InboxPage {
-  /** Main flow rows matching the filters across every page. */
+  /** Main flow rows matching the filters (and active bucket) across every page. */
   totalCount: number;
   hasMore: boolean;
   nextCursor: string | null;
   mainFlow: InboxPageItem[];
   collapsedSection: InboxDigestGroup[];
   facets: InboxFacets;
+  resolvedSummary: ResolvedSummary;
 }
 
 /** Reads one page of the inbox with its full-backlog facets and digest groups. */
@@ -566,21 +669,32 @@ export async function readInboxPage(
     const repoFilter = filters.repos.length === 0 ? null : new Set(filters.repos);
     const perRepo = new Map<
       string,
-      { main: number; quiet: number; pending: number; unread: number; quietUnread: number }
+      {
+        main: number;
+        quiet: number;
+        resolved: number;
+        pending: number;
+        unread: number;
+        quietUnread: number;
+      }
     >();
     const reasonCounts = new Map<string, number>();
     const typeCount: Record<string, number> = { all: 0, pull_request: 0, merged: 0, closed: 0 };
+    const resolvedSummary: ResolvedSummary = { total: 0, release: 0, merged: 0, closed: 0 };
     for (const group of groups) {
       const inMain = group.isDone === 1 || showsOpenRows(reposById.get(group.repositoryId), now);
       const stats = perRepo.get(group.repositoryId) ?? {
         main: 0,
         quiet: 0,
+        resolved: 0,
         pending: 0,
         unread: 0,
         quietUnread: 0,
       };
+      const groupResolved = group.resolvedRelease + group.resolvedMerged + group.resolvedClosed;
       if (inMain) {
         stats.main += group.typed;
+        stats.resolved += groupResolved;
       } else {
         stats.quiet += group.typed;
         stats.quietUnread += group.typedUnread;
@@ -595,6 +709,10 @@ export async function readInboxPage(
         typeCount.merged! += group.merged;
         typeCount.closed! += group.closed;
         reasonCounts.set(group.reason, (reasonCounts.get(group.reason) ?? 0) + group.total);
+        resolvedSummary.release += group.resolvedRelease;
+        resolvedSummary.merged += group.resolvedMerged;
+        resolvedSummary.closed += group.resolvedClosed;
+        resolvedSummary.total += groupResolved;
       }
     }
 
@@ -611,6 +729,7 @@ export async function readInboxPage(
           fullName: repo.fullName,
           main: stats?.main ?? 0,
           quiet: stats?.quiet ?? 0,
+          resolved: stats?.resolved ?? 0,
           pending: stats?.pending ?? 0,
           unread: stats?.unread ?? 0,
           snoozedUntil: repo.snoozedUntil,
@@ -626,7 +745,13 @@ export async function readInboxPage(
     // pass it give the main flow total and the quiet digest groups. The
     // groups come in the order of their newest quiet row.
     const inView = [...perRepo].filter(([id]) => repoFilter === null || repoFilter.has(id));
-    const totalCount = inView.reduce((total, [, stats]) => total + stats.main, 0);
+    const mainTotal = inView.reduce((total, [, stats]) => total + stats.main, 0);
+    const totalCount =
+      query.bucket === "actionable"
+        ? Math.max(0, mainTotal - resolvedSummary.total)
+        : query.bucket === "resolved"
+          ? resolvedSummary.total
+          : mainTotal;
     const quietInView = inView.filter(([, stats]) => stats.quiet > 0);
     const newestQuiet = new Map(
       quietInView.length === 0
@@ -668,6 +793,7 @@ export async function readInboxPage(
         mainFlow: [],
         collapsedSection,
         facets,
+        resolvedSummary,
       };
     }
 
@@ -723,6 +849,7 @@ export async function readInboxPage(
       mainFlow,
       collapsedSection,
       facets,
+      resolvedSummary,
     };
   });
 }

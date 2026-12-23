@@ -30,6 +30,7 @@ import {
   writeSyncState,
   writeSyncStates,
 } from "@/lib/sync";
+import { delayedDrainIds } from "@/lib/background-drain";
 import { drainQueue, getQueuedThreadIds, queueHealthJson } from "@/lib/queue";
 import { retryPendingSubjects } from "@/lib/subject-retries";
 import { invalidateThreadCache } from "@/lib/thread-preview-cache";
@@ -100,13 +101,19 @@ export async function POST(request: Request) {
   }
 
   const pending = await getQueuedThreadIds(db);
-  if (pending.size > 0) {
-    const drained = await drainQueue(db, (threadId, action) =>
-      action === "done"
-        ? markThreadDone(token, threadId)
-        : action === "read"
-          ? markThreadRead(token, threadId)
-          : setSubscriptionIgnored(token, threadId, true)
+  const delayed = delayedDrainIds();
+  const readyToDrain = new Set([...pending].filter((id) => !delayed.has(id)));
+  if (readyToDrain.size > 0) {
+    const drained = await drainQueue(
+      db,
+      (threadId, action) =>
+        action === "done"
+          ? markThreadDone(token, threadId)
+          : action === "read"
+            ? markThreadRead(token, threadId)
+            : setSubscriptionIgnored(token, threadId, true),
+      8,
+      readyToDrain
     );
     await healDrainedWritebacks(db, drained.succeededItems);
   }

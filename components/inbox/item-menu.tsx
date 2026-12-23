@@ -37,9 +37,9 @@ function menuSections(item: InboxItem, isRepoSelected?: boolean): MenuSection[] 
       heading: "Triage",
       items: [
         { value: "done", label: "Mark as done", hint: "d" },
-        item.isRead === 0
-          ? { value: "read", label: "Mark as read", hint: "r" }
-          : { value: "unread", label: "Mark as unread", hint: "u" },
+        item.isDone === 1 || item.isRead !== 0
+          ? { value: "unread", label: "Mark as unread", hint: "u" }
+          : { value: "read", label: "Mark as read", hint: "r" },
         { value: "unsubscribe", label: "Unsubscribe and mute", hint: "⇧U" },
       ],
     },

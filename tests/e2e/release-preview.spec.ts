@@ -35,9 +35,15 @@ test.describe("release preview", () => {
   test("reads and triages a release without leaving the app", async ({ page }) => {
     await page.goto("/");
 
-    const row = page.locator("#notification-n_rel_e2e");
-    await expect(row).toBeVisible();
-    await row.getByText("E2E nightly v9.9.9-e2e", { exact: true }).click();
+    // Releases sit in the Resolved & FYI tray by default; Inspect reveals them
+    // and opens the full release preview drawer without leaving the inbox.
+    const tray = page.locator('section[aria-label="Resolved and FYI receipts"]');
+    await expect(tray).toBeVisible();
+    await tray.getByRole("button", { name: /^Inspect \(/ }).click();
+
+    const releaseButton = tray.getByRole("button", { name: /E2E nightly v9\.9\.9-e2e/ });
+    await expect(releaseButton).toBeVisible();
+    await releaseButton.click();
 
     const drawer = page.getByRole("dialog", { name: "Preview drawer" });
     await expect(drawer).toBeVisible();
@@ -51,6 +57,6 @@ test.describe("release preview", () => {
     await expect(drawer.getByText("786 Bytes", { exact: true })).toBeVisible();
 
     await drawer.getByRole("button", { name: "Done", exact: true }).click();
-    await expect(row).toHaveCount(0);
+    await expect(releaseButton).toHaveCount(0);
   });
 });

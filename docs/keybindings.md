@@ -14,6 +14,7 @@ means `Ctrl` on Linux.
 | Keys | Action |
 |---|---|
 | `j` / `k` | Move focus down / up, or to the next / previous thread when details are open |
+| `n` / `p` | Jump to the next or previous repository with open items |
 | `[` / `]` | Jump to the previous / next thread while details are open |
 | `o` | Open the focused thread in a new tab |
 | `Shift+D` | Open the focused thread details in the side panel |
@@ -39,6 +40,7 @@ Triaging acts on the selection, or on the focused row when nothing is selected.
 |---|---|
 | `x` | Toggle the focused row |
 | `d` | Mark done |
+| `w` | Clear the Resolved & FYI tray (with 10-second Undo) |
 | `Shift+U` | Unsubscribe, with confirmation |
 | `u` | Mark unread |
 | `r` | Mark read |

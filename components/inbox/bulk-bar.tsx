@@ -20,13 +20,7 @@ export function BulkBar({
   showHints: boolean;
 }) {
   if (selectedCount === 0) {
-    return (
-      <div className="flex min-h-[56px] flex-wrap items-center gap-2 rounded-lg bg-card p-3 shadow-sm">
-        <span className="text-xs text-muted-foreground">
-          Select items to triage them in bulk
-        </span>
-      </div>
-    );
+    return null;
   }
   return (
     <div className="flex min-h-[56px] flex-wrap items-center gap-2 rounded-lg bg-card p-3 shadow-sm">

@@ -41,6 +41,16 @@ export const TYPE_FILTERS: { value: string; label: string }[] = [
   { value: "security_advisory", label: "Security advisory" },
 ];
 
+export type ResolvedCategory = "release" | "merged" | "closed";
+
+export const RESOLVED_CATEGORIES: readonly { value: ResolvedCategory; label: string }[] = [
+  { value: "release", label: "Releases" },
+  { value: "merged", label: "Merged" },
+  { value: "closed", label: "Closed" },
+];
+
+const RESOLVED_FILTER_TYPES = new Set<string>(["release", "merged", "closed"]);
+
 export const QUICK_SELECTS: { value: string; label: string }[] = [
   { value: "release", label: "All releases" },
   { value: "merged", label: "All merged" },
@@ -74,6 +84,48 @@ export function isClosedItem(input: {
 }): boolean {
   if (isMergedItem(input)) return false;
   return input.subjectState === "closed";
+}
+
+/**
+ * Classifies an item into one mutually-exclusive resolved receipt bucket, or
+ * `null` when it needs human review. Precedence (`release -> merged -> closed`)
+ * ensures a merged release-please PR counts once under Releases rather than
+ * double-counting across chips.
+ */
+export function resolvedCategoryOf(input: {
+  reason: string;
+  subject: string;
+  subjectType?: string | null;
+  subjectState?: string | null;
+  prMerged?: boolean | null;
+}): ResolvedCategory | null {
+  if (isReleaseItem(input)) return "release";
+  if (isMergedItem(input)) return "merged";
+  if (isClosedItem(input)) return "closed";
+  return null;
+}
+
+export function isResolvedItem(input: {
+  reason: string;
+  subject: string;
+  subjectType?: string | null;
+  subjectState?: string | null;
+  prMerged?: boolean | null;
+}): boolean {
+  return resolvedCategoryOf(input) !== null;
+}
+
+/**
+ * True when the inbox should separate actionable items from the Resolved & FYI
+ * tray. Dissolves automatically whenever the user views Done/All states or
+ * explicitly filters by Release, Merged, or Closed.
+ */
+export function isResolvedTrayActive(filters: {
+  states: readonly string[];
+  types: readonly string[];
+}): boolean {
+  if (!(filters.states.length === 1 && filters.states[0] === "unread")) return false;
+  return !filters.types.some((t) => RESOLVED_FILTER_TYPES.has(t));
 }
 
 export function matchesTypeFilter(

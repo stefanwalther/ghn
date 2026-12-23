@@ -18,10 +18,14 @@ import type {
   WorkflowRun,
 } from "@/lib/github";
 import type { BulkAction } from "./inbox-state";
+import type { ResolvedCategory } from "./filters";
+import type { InboxBucket, ResolvedSummary } from "./notifications-query";
 import {
   applyBulkToCache,
   applyRepoDoneToCache,
   applyRepoReadToCache,
+  applySweepToCache,
+  bucketOfKey,
   clearRepoWokeInCache,
   filtersOfKey,
   flattenPages,
@@ -31,6 +35,7 @@ import {
   snapshotRepoWokeInCache,
   type NotificationsCache,
   type RepoWokeSnapshot,
+  type SweepCacheScope,
 } from "./notifications-cache";
 import { buildRepoBulkBody, type RepoBulkFilterScope } from "./repo-bulk-scope";
 import { syncErrorMessage } from "./sync-errors";
@@ -115,10 +120,11 @@ export interface NotificationsResponse {
   mainFlow: InboxItem[];
   collapsedSection: DigestGroup[];
   facets: { types: TypeFacet[]; repos: RepoFacet[] };
+  resolvedSummary?: ResolvedSummary;
   lastSyncAt: number | null;
   stale: boolean;
   queueDepth: number;
-  /** Main flow rows matching the filters, loaded or not. */
+  /** Main flow rows matching the filters (and active bucket), loaded or not. */
   totalCount: number;
   hasMore: boolean;
   /** Fetches the page after this one; null on the last page. */
@@ -152,9 +158,10 @@ export type ThreadDetailsResponse = ThreadDetails & {
 /** Same URL shape as the hand-rolled loader, so routes and caches line up. */
 export function notificationsUrl(
   filters: InboxFilters,
-  page?: { limit?: number; cursor?: string | null }
+  page?: { limit?: number; cursor?: string | null; bucket?: InboxBucket }
 ): string {
   const params = new URLSearchParams(serializeInboxFilters(filters));
+  if (page?.bucket && page.bucket !== "all") params.set("bucket", page.bucket);
   if (typeof page?.limit === "number") params.set("limit", String(page.limit));
   if (page?.cursor) params.set("cursor", page.cursor);
   const query = params.toString();
@@ -195,15 +202,20 @@ function nextPageCursor(last: NotificationsResponse): string | undefined {
  * nears the end of what it has. `data` reads as one response with every
  * loaded row and the full-backlog facets.
  */
-export function useInfiniteNotifications(filters: InboxFilters) {
+export function useInfiniteNotifications(
+  filters: InboxFilters,
+  options?: { bucket?: InboxBucket; enabled?: boolean }
+) {
+  const bucket = options?.bucket ?? "all";
   return useInfiniteQuery({
-    queryKey: queryKeys.notifications(filters),
+    queryKey: queryKeys.notifications(filters, null, bucket),
     queryFn: ({ pageParam }) =>
-      fetchNotificationsPage(notificationsUrl(filters, { cursor: pageParam })),
+      fetchNotificationsPage(notificationsUrl(filters, { cursor: pageParam, bucket })),
     initialPageParam: null as string | null,
     getNextPageParam: nextPageCursor,
     select: flattenPages,
     placeholderData: keepPreviousData,
+    enabled: options?.enabled,
   });
 }
 
@@ -216,13 +228,19 @@ type CacheSnapshot = Array<[QueryKey, NotificationsCache | undefined]>;
  */
 async function updateNotificationCaches(
   client: QueryClient,
-  change: (data: NotificationsCache, filters: InboxFilters) => NotificationsCache
+  change: (
+    data: NotificationsCache,
+    filters: InboxFilters,
+    bucket: InboxBucket
+  ) => NotificationsCache
 ): Promise<CacheSnapshot> {
   await client.cancelQueries({ queryKey: ["notifications"] });
   const previous = client.getQueriesData<NotificationsCache>({ queryKey: ["notifications"] });
   for (const [key, data] of previous) {
     const filters = filtersOfKey(key);
-    if (data && filters) client.setQueryData<NotificationsCache>(key, change(data, filters));
+    if (data && filters) {
+      client.setQueryData<NotificationsCache>(key, change(data, filters, bucketOfKey(key)));
+    }
   }
   return previous;
 }
@@ -316,8 +334,11 @@ export function usePrefetchThreads(ids: ReadonlyArray<string | null | undefined>
 
 export interface BulkMutationBody {
   updated?: number;
+  ids?: string[];
   queued?: number;
   remote?: string;
+  undoWindowMs?: number;
+  lossless?: boolean;
   repositoryId?: string;
   repositoryIds?: string[];
 }
@@ -356,6 +377,79 @@ export function useBulkAction() {
     // The server commits before it answers, so the caller is free as soon
     // as the request returns. The confirming refetch runs on its own and
     // must not hold the bulk bar or keyboard triage.
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: ["notifications"] });
+      void client.invalidateQueries({ queryKey: queryKeys.repositories() });
+    },
+  });
+}
+
+export interface SweepVariables extends SweepCacheScope {
+  categories: ResolvedCategory[];
+  delayMs?: number;
+}
+
+/**
+ * Sweeps finished receipts (releases, merged PRs, closed items) matching the
+ * tray's active filters and categories. Commits locally at once with a delayed
+ * GitHub drain so Undo can roll back cleanly before any remote DELETE fires.
+ */
+export function useSweepResolved() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: SweepVariables) =>
+      fetchJson<BulkMutationBody>(
+        "/api/notifications/bulk",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sweep: true,
+            categories: vars.categories,
+            repos: vars.repos,
+            types: vars.types,
+            ages: vars.ages,
+            excludeIds: vars.excludeIds,
+            ...(typeof vars.delayMs === "number" ? { delayMs: vars.delayMs } : {}),
+          }),
+          cache: "no-store",
+        },
+        BULK_TIMEOUT_MS
+      ),
+    onMutate: async (vars) => {
+      const previous = await updateNotificationCaches(client, (data, view, bucket) =>
+        applySweepToCache(data, view, bucket, vars)
+      );
+      return { previous };
+    },
+    onError: (_error, _vars, context) => {
+      restoreNotificationCaches(client, context?.previous);
+    },
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: ["notifications"] });
+      void client.invalidateQueries({ queryKey: queryKeys.repositories() });
+    },
+  });
+}
+
+/**
+ * Restores swept rows via `action: "undo"`. When called within the sweep's
+ * delay window, queued GitHub writebacks are withdrawn before firing.
+ */
+export function useUndoBulk() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { ids: string[] }) =>
+      fetchJson<BulkMutationBody>(
+        "/api/notifications/bulk",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: vars.ids, action: "undo" }),
+          cache: "no-store",
+        },
+        BULK_TIMEOUT_MS
+      ),
     onSettled: () => {
       void client.invalidateQueries({ queryKey: ["notifications"] });
       void client.invalidateQueries({ queryKey: queryKeys.repositories() });
@@ -685,10 +779,10 @@ export function useSyncRequestConsumer(): void {
  * Central sync flow: manual refresh, poll window, and the truthful header
  * state derived from the shared notifications, connection, and sync store.
  */
-export function useSyncFlow(filters: InboxFilters) {
+export function useSyncFlow(filters: InboxFilters, options?: { bucket?: InboxBucket }) {
   const client = useQueryClient();
   useSyncRequestConsumer();
-  const notifQuery = useInfiniteNotifications(filters);
+  const notifQuery = useInfiniteNotifications(filters, { bucket: options?.bucket });
   const connectionQuery = useConnection();
   const syncing = useUIStore((s) => s.activeSyncRuns.length > 0);
   const pollSecs = useUIStore((s) => s.syncPollSecs);

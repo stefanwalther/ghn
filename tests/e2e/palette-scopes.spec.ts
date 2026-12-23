@@ -11,10 +11,19 @@ import { expect, inboxNotificationIds, inboxRows, test } from "./fixtures";
  * same ground truths asserted through the sidebar).
  */
 
-const WEB_IDS = ["n_001", "n_004", "n_007", "n_010", "n_013", "n_016", "n_019", "n_022", "n_025", "n_028"];
-const MOBILE_IDS = ["n_003", "n_006", "n_009", "n_012", "n_015", "n_018", "n_021", "n_024", "n_027", "n_030"];
+const MOBILE_ACTIONABLE_IDS = [
+  "n_003",
+  "n_006",
+  "n_009",
+  "n_015",
+  "n_018",
+  "n_021",
+  "n_024",
+  "n_027",
+  "n_030",
+];
 const RELEASE_IDS = ["n_005", "n_012", "n_019", "n_026"];
-const DAY_IDS = ["n_001", "n_002", "n_003", "n_004", "n_005", "n_006", "n_007"];
+const DAY_ACTIONABLE_IDS = ["n_002", "n_003", "n_006"];
 
 /** Opens the palette the power-user way and returns the search box. */
 async function openPalette(page: Page) {
@@ -113,8 +122,10 @@ test.describe("palette search scopes", () => {
     await page.keyboard.press("Shift+Enter");
 
     await expect(page).toHaveURL(/\?repo=acme--web$/);
-    await expect(inboxRows(page)).toHaveCount(10);
-    await expect.poll(() => inboxNotificationIds(page)).toEqual(WEB_IDS);
+    // All 10 acme/web notifications are resolved receipts sitting in the tray.
+    await expect(inboxRows(page)).toHaveCount(0);
+    await expect(page.getByText("Nothing needs review in acme/web")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Clear 10" })).toBeVisible();
   });
 
   test("repo rows filter the inbox to it; threads sharing the name rank first", async ({
@@ -131,8 +142,8 @@ test.describe("palette search scopes", () => {
     await dialog.getByRole("option", { name: /^acme\/mobile/ }).click();
 
     await expect(page).toHaveURL(/\?repo=acme--mobile$/);
-    await expect(inboxRows(page)).toHaveCount(10);
-    await expect.poll(() => inboxNotificationIds(page)).toEqual(MOBILE_IDS);
+    await expect(inboxRows(page)).toHaveCount(MOBILE_ACTIONABLE_IDS.length);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(MOBILE_ACTIONABLE_IDS);
   });
 
   test("repo: scopes to repositories only", async ({ page }) => {
@@ -238,7 +249,7 @@ test.describe("palette search scopes", () => {
 
     await palette(page).getByRole("option", { name: /Last 24 hours/ }).click();
     await expect(page).toHaveURL(/age=24h/);
-    await expect.poll(() => inboxNotificationIds(page)).toEqual(DAY_IDS);
+    await expect.poll(() => inboxNotificationIds(page)).toEqual(DAY_ACTIONABLE_IDS);
   });
 
   test("filter values preserve the other active filters", async ({ page }) => {

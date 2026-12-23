@@ -59,8 +59,18 @@ function pagePayload(items: InboxItem[], next: string | null): NotificationsResp
     collapsedSection: [],
     facets: {
       types: [{ value: "all", label: "All", count: TOTAL }],
-      repos: [{ id: "acme--web", fullName: "acme/web", main: TOTAL, quiet: 0, isSnoozed: false }],
+      repos: [
+        {
+          id: "acme--web",
+          fullName: "acme/web",
+          main: TOTAL,
+          quiet: 0,
+          resolved: 15,
+          isSnoozed: false,
+        },
+      ],
     },
+    resolvedSummary: { release: 15, merged: 0, closed: 0, total: 15 },
     lastSyncAt: null,
     stale: false,
     queueDepth: 0,
@@ -90,10 +100,10 @@ beforeEach(() => {
     if (url.startsWith("/api/notifications/bulk")) {
       return bulkGate ?? Response.json({ updated: 1, action: "done", remote: "background", queued: 1 });
     }
-    if (url === "/api/notifications") {
+    if (url === "/api/notifications?bucket=actionable") {
       return Response.json(pagePayload(ALL.slice(0, FIRST_PAGE), "page-2"));
     }
-    if (url === "/api/notifications?cursor=page-2") {
+    if (url === "/api/notifications?bucket=actionable&cursor=page-2") {
       return Response.json(pagePayload(ALL.slice(FIRST_PAGE), null));
     }
     if (url.startsWith("/api/notifications")) {
@@ -128,7 +138,7 @@ describe("a paged inbox", () => {
     await screen.findByText("Item 0");
     expect(screen.getByText(`Showing ${FIRST_PAGE} of ${TOTAL} items`)).toBeInTheDocument();
     // The window shows the top of the list, far from the end of page one.
-    expect(notificationReads()).toEqual(["/api/notifications"]);
+    expect(notificationReads()).toEqual(["/api/notifications?bucket=actionable"]);
   });
 
   test("scrolling within 30 rows of the end loads the next page", async () => {
@@ -136,7 +146,10 @@ describe("a paged inbox", () => {
     await screen.findByText("Item 0");
     act(() => window.scrollTo({ top: ROW * 40 }));
     await screen.findByText(`${TOTAL} items`);
-    expect(notificationReads()).toEqual(["/api/notifications", "/api/notifications?cursor=page-2"]);
+    expect(notificationReads()).toEqual([
+      "/api/notifications?bucket=actionable",
+      "/api/notifications?bucket=actionable&cursor=page-2",
+    ]);
   });
 
   test("stepping with j near the end loads the next page and keeps the focus", async () => {
@@ -145,7 +158,10 @@ describe("a paged inbox", () => {
     // The first j lands on row 0, so this reaches row 50: 30 rows from the end.
     pressJ(FIRST_PAGE - 30 + 1);
     await screen.findByText(`${TOTAL} items`);
-    expect(notificationReads()).toEqual(["/api/notifications", "/api/notifications?cursor=page-2"]);
+    expect(notificationReads()).toEqual([
+      "/api/notifications?bucket=actionable",
+      "/api/notifications?bucket=actionable&cursor=page-2",
+    ]);
     const focusedId = `notification-${makeItem(FIRST_PAGE - 30).id}`;
     await waitFor(() => expect(document.activeElement?.id).toBe(focusedId));
 
@@ -163,11 +179,11 @@ describe("a paged inbox", () => {
     expect(await screen.findByText(`${FIRST_PAGE} selected`)).toBeInTheDocument();
   });
 
-  test("a quick select picks among the loaded rows only", async () => {
+  test("the resolved tray reflects the full-backlog summary across pages", async () => {
     renderWithQuery(<InboxPage />);
     await screen.findByText("Item 0");
-    fireEvent.click(screen.getByRole("button", { name: "All releases" }));
-    expect(await screen.findByText(`${FIRST_PAGE / 10} selected`)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Clear 15" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Releases (15)" })).toBeInTheDocument();
   });
 
   test("an optimistic done reaches the loaded pages and the palette's page", async () => {
@@ -192,7 +208,11 @@ describe("a paged inbox", () => {
 
     await screen.findByText(`${TOTAL - 1} items`);
     const inbox = client.getQueryData<NotificationPages>(
-      queryKeys.notifications({ repos: [], states: ["unread"], types: [], ages: [] })
+      queryKeys.notifications(
+        { repos: [], states: ["unread"], types: [], ages: [] },
+        null,
+        "actionable"
+      )
     );
     expect(inbox?.pages).toHaveLength(2);
     expect(inbox?.pages[1]?.mainFlow.some((i) => i.id === target.id)).toBe(false);

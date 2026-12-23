@@ -237,6 +237,7 @@ export interface RepoCount {
   id: string;
   main: number;
   quiet: number;
+  resolved?: number;
   isSnoozed?: boolean;
 }
 
@@ -355,6 +356,45 @@ export function nextRepoAfterMarkDone(
     .filter((r) => !emptied.has(r.id)).length;
   if (survivorsBefore < remaining.length) return remaining[survivorsBefore]?.id ?? "all";
   return remaining[remaining.length - 1]?.id ?? "all";
+}
+
+/**
+ * Picks the next or previous repository to review (`n` / `p` shortcuts and the
+ * empty-repo Next button). When `preferActionable` is true (active resolved
+ * tray), prefers non-snoozed repositories with actionable items
+ * (`main - resolved > 0`) before falling back to any non-snoozed repository
+ * with open main-flow items (`main > 0`). When false (dissolved tray), steps
+ * across every non-snoozed repository with `main > 0`.
+ */
+export function nextRepoToReview(
+  repos: RepoCount[],
+  activeRepoId: string | null,
+  delta: 1 | -1 = 1,
+  opts?: { preferActionable?: boolean }
+): string | null {
+  const preferActionable = opts?.preferActionable ?? true;
+  const regular = repos.filter((r) => !r.isSnoozed);
+  const actionable = preferActionable
+    ? regular.filter((r) => Math.max(0, r.main - (r.resolved ?? 0)) > 0)
+    : [];
+  const candidates = actionable.length > 0 ? actionable : regular.filter((r) => r.main > 0);
+  const others = activeRepoId ? candidates.filter((r) => r.id !== activeRepoId) : candidates;
+  if (others.length === 0) return null;
+  if (!activeRepoId) {
+    return delta > 0 ? others[0]!.id : others[others.length - 1]!.id;
+  }
+  const activeIdx = regular.findIndex((r) => r.id === activeRepoId);
+  if (activeIdx === -1) {
+    return delta > 0 ? others[0]!.id : others[others.length - 1]!.id;
+  }
+  const candidateIds = new Set(others.map((r) => r.id));
+  const total = regular.length;
+  for (let step = 1; step <= total; step += 1) {
+    const idx = (activeIdx + delta * step + total) % total;
+    const candidate = regular[idx];
+    if (candidate && candidateIds.has(candidate.id)) return candidate.id;
+  }
+  return others[0]!.id;
 }
 
 export interface PollWindow {

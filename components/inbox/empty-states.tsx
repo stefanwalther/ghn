@@ -1,19 +1,35 @@
 import { Inbox } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
-export function EmptyInbox({ state = "unread" }: { state?: "unread" | "all" | "done" }) {
+export function EmptyInbox({
+  state = "unread",
+  repoName,
+  nextRepoName,
+  onNextRepo,
+}: {
+  state?: "unread" | "all" | "done";
+  repoName?: string;
+  nextRepoName?: string;
+  onNextRepo?: () => void;
+}) {
   const heading =
-    state === "done"
-      ? "Nothing finished yet"
-      : state === "all"
-        ? "Nothing here"
-        : "All caught up";
+    repoName != null && state === "unread"
+      ? `${repoName} is clear`
+      : state === "done"
+        ? "Nothing finished yet"
+        : state === "all"
+          ? "Nothing here"
+          : "All caught up";
   const copy =
-    state === "done"
-      ? "Triage from the unread inbox and finished items land here."
-      : state === "all"
-        ? "No notifications match. New ones appear here as they arrive."
-        : "No unread items. Either everything is peaceful, or the upstream is suspiciously quiet. New digests appear here when due.";
+    repoName != null && state === "unread"
+      ? nextRepoName
+        ? "No remaining notifications in this repository. Jump straight to the next repository with open work."
+        : "No remaining notifications in this repository."
+      : state === "done"
+        ? "Triage from the unread inbox and finished items land here."
+        : state === "all"
+          ? "No notifications match. New ones appear here as they arrive."
+          : "No unread items. Either everything is peaceful, or the upstream is suspiciously quiet. New digests appear here when due.";
   return (
     <div className="rounded-lg bg-card p-10 text-center shadow-sm">
       <Inbox className="mx-auto h-8 w-8 text-muted-foreground" aria-hidden />
@@ -21,6 +37,45 @@ export function EmptyInbox({ state = "unread" }: { state?: "unread" | "all" | "d
       <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">
         {copy}
       </p>
+      {nextRepoName && onNextRepo ? (
+        <Button variant="outline" size="sm" onClick={onNextRepo} className="mt-4">
+          Next repo: {nextRepoName}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Shown when every remaining notification in the current view is a finished
+ * receipt sitting in the Resolved & FYI tray above.
+ */
+export function ResolvedOnlyEmptyState({
+  repoName,
+  resolvedCount,
+  nextRepoName,
+  onNextRepo,
+}: {
+  repoName?: string;
+  resolvedCount: number;
+  nextRepoName?: string;
+  onNextRepo?: () => void;
+}) {
+  const heading = repoName ? `Nothing needs review in ${repoName}` : "Nothing needs review";
+  const noun =
+    resolvedCount === 1 ? "notification is a resolved receipt" : "notifications are resolved receipts";
+  return (
+    <div className="rounded-lg bg-card p-10 text-center shadow-sm">
+      <Inbox className="mx-auto h-8 w-8 text-muted-foreground" aria-hidden />
+      <h2 className="mt-3 font-semibold">{heading}</h2>
+      <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">
+        All {resolvedCount} remaining {noun} in the tray above. Clear them or inspect first.
+      </p>
+      {nextRepoName && onNextRepo ? (
+        <Button variant="outline" size="sm" onClick={onNextRepo} className="mt-4">
+          Skip to {nextRepoName}
+        </Button>
+      ) : null}
     </div>
   );
 }
