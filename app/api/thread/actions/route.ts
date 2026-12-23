@@ -52,7 +52,7 @@ export async function POST(request: Request) {
   if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
     return NextResponse.json({ error: "invalid body" }, { status: 400 });
   }
-  const body = payload as { id?: unknown; action?: unknown; method?: unknown };
+  const body = payload as { id?: unknown; action?: unknown; method?: unknown; sha?: unknown };
   if (typeof body.id !== "string" || !body.id) {
     return NextResponse.json({ error: "missing id" }, { status: 400 });
   }
@@ -64,6 +64,8 @@ export async function POST(request: Request) {
     (METHODS as readonly string[]).includes(body.method)
       ? (body.method as PullMergeMethod)
       : "squash";
+  const sha =
+    typeof body.sha === "string" && body.sha.trim().length > 0 ? body.sha.trim() : undefined;
 
   const rows = await db.select().from(notifications).where(eq(notifications.id, body.id));
   const row = rows[0];
@@ -82,8 +84,10 @@ export async function POST(request: Request) {
 
   switch (body.action) {
     case "merge": {
-      const result = await mergePullRequest(token, { ...coords, method });
-      return NextResponse.json(result, { status: result.ok ? 200 : 502 });
+      const result = await mergePullRequest(token, { ...coords, method, sha });
+      return NextResponse.json(result, {
+        status: result.ok ? 200 : result.staleHead ? 409 : 502,
+      });
     }
     case "enable_auto_merge":
     case "disable_auto_merge": {

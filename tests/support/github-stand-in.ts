@@ -385,7 +385,23 @@ export async function startGitHubStandIn(
           /^\/repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/merge$/
         );
         if (mergeMatch && method === "PUT") {
-          const requested = safeParse(body) as { merge_method?: unknown };
+          const requested = safeParse(body) as { merge_method?: unknown; sha?: unknown };
+          const pullPath = `/repos/${mergeMatch[1]}/${mergeMatch[2]}/pulls/${mergeMatch[3]}`;
+          const subject = subjects.get(pullPath) as
+            | { head?: { sha?: unknown } | null }
+            | undefined;
+          const currentHeadSha =
+            typeof subject?.head?.sha === "string" ? subject.head.sha : null;
+          if (
+            typeof requested?.sha === "string" &&
+            currentHeadSha &&
+            requested.sha !== currentHeadSha
+          ) {
+            reply(409, {
+              message: "Head branch was modified. Review and try the merge again.",
+            });
+            return;
+          }
           reply(200, {
             merged: true,
             message: "Pull Request successfully merged",

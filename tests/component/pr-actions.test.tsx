@@ -93,7 +93,9 @@ describe("PullRequestActions", () => {
     ).toBeInTheDocument();
     expect(calls).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: "Confirm Squash and merge?" }));
-    await waitFor(() => expect(calls).toEqual([{ id: "n_001", action: "merge", method: "squash" }]));
+    await waitFor(() =>
+      expect(calls).toEqual([{ id: "n_001", action: "merge", method: "squash", sha: "head" }])
+    );
     expect(await screen.findByText("Merged.")).toBeInTheDocument();
   });
 
@@ -179,6 +181,19 @@ describe("PullRequestActions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Squash and merge" }));
     fireEvent.click(await screen.findByRole("button", { name: "Confirm Squash and merge?" }));
     expect(await screen.findByText("Merge failed (405).")).toBeInTheDocument();
+  });
+
+  test("a stale head sha rejection shows the notice and refreshes the thread preview", async () => {
+    stubActions(
+      { ok: false, staleHead: true, message: "Head branch was modified." },
+      409
+    );
+    const { client } = renderWithQuery(<PullRequestActions {...baseProps} />);
+    const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+    fireEvent.click(screen.getByRole("button", { name: "Squash and merge" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm Squash and merge?" }));
+    expect(await screen.findByText("Head branch was modified.")).toBeInTheDocument();
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["thread", "n_001"] });
   });
 
   test("a pre-action error keeps the generic transport notice", async () => {

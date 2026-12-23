@@ -1180,15 +1180,17 @@ function mutationOk(
 
 export async function mergePullRequest(
   token: string,
-  input: { owner: string; repo: string; number: number; method: PullMergeMethod }
-): Promise<PullMutationResult & { sha?: string }> {
+  input: { owner: string; repo: string; number: number; method: PullMergeMethod; sha?: string }
+): Promise<PullMutationResult & { sha?: string; staleHead?: boolean }> {
   try {
+    const body: Record<string, string> = { merge_method: input.method };
+    if (input.sha) body.sha = input.sha;
     const res = await fetch(
       `${apiBase()}/repos/${input.owner}/${input.repo}/pulls/${input.number}/merge`,
       {
         method: "PUT",
         headers: { ...baseHeaders(token), "Content-Type": "application/json" },
-        body: JSON.stringify({ merge_method: input.method }),
+        body: JSON.stringify(body),
       }
     );
     const payload = (await res.json().catch(() => null)) as {
@@ -1204,6 +1206,7 @@ export async function mergePullRequest(
     }
     return {
       ok: false,
+      staleHead: res.status === 409 ? true : undefined,
       message:
         typeof payload?.message === "string" ? payload.message : `Merge failed (${res.status}).`,
     };

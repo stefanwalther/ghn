@@ -233,6 +233,33 @@ describe("POST /api/thread/actions", () => {
     expect(blocked).toEqual([]);
   });
 
+  test("merge forwards the previewed head sha and rejects a stale sha with 409", async () => {
+    const matching = await postAction({
+      id: "n_001",
+      action: "merge",
+      method: "squash",
+      sha: SHA,
+    });
+    expect(matching.status).toBe(200);
+    expect(matching.body.ok).toBe(true);
+    const firstMerge = standIn.requests.find((r) => r.path === "/repos/acme/web/pulls/1/merge");
+    expect(firstMerge && JSON.parse(firstMerge.body ?? "{}")).toEqual({
+      merge_method: "squash",
+      sha: SHA,
+    });
+
+    const stale = await postAction({
+      id: "n_001",
+      action: "merge",
+      method: "squash",
+      sha: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+    });
+    expect(stale.status).toBe(409);
+    expect(stale.body.ok).toBe(false);
+    expect(stale.body.staleHead).toBe(true);
+    expect(String(stale.body.message)).toContain("Head branch was modified");
+  });
+
   test("close and reopen patch the pull state", async () => {
     const closed = await postAction({ id: "n_001", action: "close" });
     expect(closed.status).toBe(200);

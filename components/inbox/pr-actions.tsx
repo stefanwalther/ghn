@@ -38,19 +38,21 @@ interface ActionResult {
   ok: boolean;
   message?: string;
   sha?: string;
+  staleHead?: boolean;
 }
 
 async function runThreadAction(
   id: string,
   action: string,
-  method?: PullMergeMethod
+  method?: PullMergeMethod,
+  sha?: string
 ): Promise<ActionResult> {
   const res = await fetchWithTimeout(
     "/api/thread/actions",
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id, action, method }),
+      body: JSON.stringify({ id, action, method, ...(sha ? { sha } : {}) }),
     },
     REQUEST_TIMEOUT_MS
   );
@@ -60,6 +62,7 @@ async function runThreadAction(
       ok: data.ok,
       message: typeof data.message === "string" ? data.message : undefined,
       sha: typeof data.sha === "string" ? data.sha : undefined,
+      staleHead: data.staleHead === true ? true : undefined,
     };
   }
   if (!res.ok) {
@@ -152,11 +155,21 @@ export function PullRequestActions({
   }, [menuOpen]);
 
   const mutation = useMutation({
-    mutationFn: ({ action, method }: { action: string; method?: PullMergeMethod }) =>
-      runThreadAction(itemId, action, method),
+    mutationFn: ({
+      action,
+      method,
+      sha,
+    }: {
+      action: string;
+      method?: PullMergeMethod;
+      sha?: string;
+    }) => runThreadAction(itemId, action, method, sha),
     onSuccess: (result, variables) => {
       if (!result.ok) {
         setNotice({ tone: "err", text: result.message ?? "GitHub refused the action." });
+        if (result.staleHead) {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.thread(itemId) });
+        }
         return;
       }
       if (variables.method) {
@@ -285,11 +298,11 @@ export function PullRequestActions({
     }
   }
 
-  function fire(action: string, method?: PullMergeMethod) {
+  function fire(action: string, method?: PullMergeMethod, sha?: string) {
     disarm();
     setArmedMenu(null);
     setNotice(null);
-    mutation.mutate({ action, method });
+    mutation.mutate({ action, method, sha });
   }
 
   function pressPrimary() {
@@ -317,7 +330,7 @@ export function PullRequestActions({
       timer.current = setTimeout(() => setArmed(false), 3000);
       return;
     }
-    fire("merge", control.method);
+    fire("merge", control.method, pull?.headSha ?? undefined);
   }
 
   function pressEntry(entry: MenuEntry) {
