@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.2](https://github.com/stefanwalther/ghn/compare/ghn-v0.19.1...ghn-v0.19.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **inbox:** make mark-done confirm button default ([#191](https://github.com/stefanwalther/ghn/issues/191)) ([3b727e3](https://github.com/stefanwalther/ghn/commit/3b727e333e5c25df70d0d48c3d6eb1640a583e84))
+
 ## [0.19.1](https://github.com/stefanwalther/ghn/compare/ghn-v0.19.0...ghn-v0.19.1) (2026-12-10)
 
 
