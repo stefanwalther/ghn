@@ -9,14 +9,33 @@ import { expect, inboxRows, resetDatabase, test } from "./fixtures";
  * must not move the scroll position, the focus or the selection.
  */
 
+const ACTIONABLE_SEED_IDS = [
+  "n_002",
+  "n_003",
+  "n_006",
+  "n_008",
+  "n_009",
+  "n_011",
+  "n_014",
+  "n_015",
+  "n_017",
+  "n_018",
+  "n_020",
+  "n_021",
+  "n_023",
+  "n_024",
+  "n_027",
+  "n_029",
+  "n_030",
+];
 const EXTRA = 250;
-const TOTAL = 30 + EXTRA;
+const TOTAL = ACTIONABLE_SEED_IDS.length + EXTRA;
 
-/** The id of the row at `index` in list order: the seeded rows come first. */
+/** The id of the row at `index` in list order: the seeded actionable rows come first. */
 function rowId(index: number): string {
-  return index < 30
-    ? `notification-n_${String(index + 1).padStart(3, "0")}`
-    : `notification-p_${String(index - 30).padStart(3, "0")}`;
+  return index < ACTIONABLE_SEED_IDS.length
+    ? `notification-${ACTIONABLE_SEED_IDS[index]}`
+    : `notification-p_${String(index - ACTIONABLE_SEED_IDS.length).padStart(3, "0")}`;
 }
 
 test.describe("inbox pagination", () => {

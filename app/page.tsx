@@ -5,7 +5,13 @@ import * as React from "react";
 import dynamic from "next/dynamic";
 import { BulkBar, type BulkAction } from "@/components/inbox/bulk-bar";
 import { DigestSection } from "@/components/inbox/digest-section";
-import { EmptyInbox, ErrorInbox, LoadingInbox, QuietEmptyState } from "@/components/inbox/empty-states";
+import {
+  EmptyInbox,
+  ErrorInbox,
+  LoadingInbox,
+  QuietEmptyState,
+  ResolvedOnlyEmptyState,
+} from "@/components/inbox/empty-states";
 import { FilterSidebar } from "@/components/inbox/filter-sidebar";
 import { InboxFilters } from "@/components/inbox/inbox-filters";
 import type { ItemMenuAction } from "@/components/inbox/item-menu";
@@ -15,6 +21,12 @@ import {
   type InboxItem,
   type NotificationListHandle,
 } from "@/components/inbox/notification-list";
+import {
+  computeSweepCount,
+  countExcludedByCategory,
+  ResolvedTray,
+  SweepUndoBanner,
+} from "@/components/inbox/resolved-tray";
 import { Button } from "@/components/ui/button";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
 import {
@@ -45,8 +57,10 @@ import {
   useMarkRepoDone,
   useMarkRepoRead,
   useRepoSync,
+  useSweepResolved,
   useSyncFlow,
   useThreadSync,
+  useUndoBulk,
   useUpdateRepository,
   type BulkMutationBody,
   type RepoSyncResponse,
@@ -58,11 +72,18 @@ import {
   sameRepoBulkScope,
 } from "@/lib/repo-bulk-scope";
 import { useUIStore } from "@/lib/ui-store";
-import { selectByQuickFilter } from "@/lib/filters";
+import {
+  isResolvedTrayActive,
+  RESOLVED_CATEGORIES,
+  resolvedCategoryOf,
+  type ResolvedCategory,
+} from "@/lib/filters";
+import type { InboxBucket, ResolvedSummary } from "@/lib/notifications-query";
 import {
   applyPendingIntents,
   nextFocusIndex,
   nextRepoAfterMarkDone,
+  nextRepoToReview,
   nextSelection,
   toggleAllSelection,
   type PendingIntent,
@@ -96,6 +117,19 @@ import { cn } from "@/lib/utils";
 /** Max concurrent per-repo force syncs in a bulk selection, keeping below the browser socket cap and GitHub secondary rate limits. */
 const BULK_FORCE_SYNC_CONCURRENCY = 3;
 
+const DEFAULT_RESOLVED_CATEGORIES: Record<ResolvedCategory, boolean> = {
+  release: true,
+  merged: true,
+  closed: true,
+};
+
+const EMPTY_RESOLVED_SUMMARY: ResolvedSummary = {
+  release: 0,
+  merged: 0,
+  closed: 0,
+  total: 0,
+};
+
 // The preview drawer (markdown, checks, comments) loads the first time a
 // thread opens, not with the inbox.
 const ItemDrawer = dynamic(
@@ -112,7 +146,9 @@ function InboxView() {
   const searchParams = useSearchParams();
   const filters = parseInboxFilters(searchParams);
   const client = useQueryClient();
-  const notifKey = queryKeys.notifications(filters);
+  const trayActive = isResolvedTrayActive(filters);
+  const mainBucket: InboxBucket = trayActive ? "actionable" : "all";
+  const notifKey = queryKeys.notifications(filters, null, mainBucket);
   // Sent triage intents not yet confirmed. The displayed list folds these
   // over the last trusted server snapshot, so pre-commit refetches can
   // never restore rows that optimistic triage just removed.
@@ -128,6 +164,17 @@ function InboxView() {
     setNotice(msg);
     if (msg !== null) setNoticeKind(kind);
   }
+  const [activeCategories, setActiveCategories] = React.useState<
+    Record<ResolvedCategory, boolean>
+  >(DEFAULT_RESOLVED_CATEGORIES);
+  const [inspectOpen, setInspectOpen] = React.useState(false);
+  const [excludedIds, setExcludedIds] = React.useState<Set<string>>(new Set());
+  const [sweepUndo, setSweepUndo] = React.useState<{
+    ids: string[];
+    count: number;
+    expiresAt: number;
+    secondsLeft: number;
+  } | null>(null);
   const [confirmUnsub, setConfirmUnsub] = React.useState<string[] | null>(null);
   const [confirmDone, setConfirmDone] = React.useState<{
     repositoryIds: string[];
@@ -142,10 +189,23 @@ function InboxView() {
     action: BulkAction;
     ids: string[];
   } | null>(null);
+  const [confirmSweep, setConfirmSweep] = React.useState<{
+    count: number;
+    categories: ResolvedCategory[];
+    excludeIds: string[];
+    excludedByCategory: Record<ResolvedCategory, number>;
+    repos: string[];
+    types: string[];
+    ages: Filters["ages"];
+    breakdown: string;
+  } | null>(null);
   const confirmDialogRef = React.useRef<HTMLDivElement>(null);
   useDialogFocus(
     confirmDialogRef,
-    confirmUnsub !== null || confirmDone !== null || confirmBulk !== null
+    confirmUnsub !== null ||
+      confirmDone !== null ||
+      confirmBulk !== null ||
+      confirmSweep !== null
   );
   // Per-repo pending set: only the syncing repo spins, every other repo stays
   // usable while a large background write-back drains. Replaces the old
@@ -248,6 +308,8 @@ function InboxView() {
     });
   }
   const bulkMutation = useBulkAction();
+  const sweepMutation = useSweepResolved();
+  const undoBulkMutation = useUndoBulk();
   const markRepoDoneMutation = useMarkRepoDone();
   const markRepoReadMutation = useMarkRepoRead();
   const {
@@ -257,9 +319,10 @@ function InboxView() {
   const { syncRepo, syncingRepoIds } = useRepoSync();
   const updateRepo = useUpdateRepository();
   const bulkBusy = bulkMutation.isPending;
+  const sweepBusy = sweepMutation.isPending || undoBulkMutation.isPending;
   // Central sync flow: manual refresh, poll window, and the truthful header
   // state derived from the shared notifications and connection entries.
-  const sync = useSyncFlow(filters);
+  const sync = useSyncFlow(filters, { bucket: mainBucket });
   const {
     lastSyncAt,
     serverNow: syncServerNow,
@@ -270,10 +333,28 @@ function InboxView() {
     pollSecs,
   } = sync;
 
-  const notifQuery = useInfiniteNotifications(filters);
+  const notifQuery = useInfiniteNotifications(filters, { bucket: mainBucket });
   const serverList = React.useMemo(
     () => notifQuery.data?.mainFlow ?? [],
     [notifQuery.data]
+  );
+  const resolvedSummary = React.useMemo(
+    () => notifQuery.data?.resolvedSummary ?? EMPTY_RESOLVED_SUMMARY,
+    [notifQuery.data]
+  );
+  const resolvedQuery = useInfiniteNotifications(filters, {
+    bucket: "resolved",
+    enabled: trayActive && inspectOpen && resolvedSummary.total > 0,
+  });
+  const resolvedItems = React.useMemo(
+    () => resolvedQuery.data?.mainFlow ?? [],
+    [resolvedQuery.data]
+  );
+  const clearCount = computeSweepCount(
+    resolvedSummary,
+    activeCategories,
+    resolvedItems,
+    excludedIds
   );
   const collapsed = notifQuery.data?.collapsedSection ?? [];
   const quietTotal = collapsed.reduce((n, g) => n + g.pendingCount, 0);
@@ -468,6 +549,39 @@ function InboxView() {
     settleRequests();
   }, [urlKey]);
 
+  // Reset the resolved tray's local inspection state whenever filters change so
+  // unchecked items or toggled-off chips never carry over to a different view.
+  React.useEffect(() => {
+    setInspectOpen(false);
+    setExcludedIds(new Set());
+    setActiveCategories(DEFAULT_RESOLVED_CATEGORIES);
+  }, [urlKey]);
+
+  React.useEffect(() => {
+    if (resolvedSummary.total === 0) {
+      setInspectOpen(false);
+    }
+  }, [resolvedSummary.total]);
+
+  const sweepUndoExpiresAt = sweepUndo?.expiresAt ?? null;
+  React.useEffect(() => {
+    if (sweepUndoExpiresAt === null || undoBulkMutation.isPending) return;
+    const tick = () => {
+      const remainingMs = sweepUndoExpiresAt - Date.now();
+      if (remainingMs <= 0) {
+        setSweepUndo(null);
+        return;
+      }
+      const nextSecs = Math.max(1, Math.ceil(remainingMs / 1000));
+      setSweepUndo((prev) =>
+        prev && prev.secondsLeft !== nextSecs ? { ...prev, secondsLeft: nextSecs } : prev
+      );
+    };
+    tick();
+    const timer = setInterval(tick, 250);
+    return () => clearInterval(timer);
+  }, [sweepUndoExpiresAt, undoBulkMutation.isPending]);
+
   /** The filter the next change should build on: the newest request, else the URL. */
   function latestFilters(): Filters {
     settleRequests();
@@ -520,8 +634,128 @@ function InboxView() {
     setSelected((prev) => toggleAllSelection(items, prev));
   }
 
-  function quickSelect(reason: string) {
-    setSelected(new Set(selectByQuickFilter(items, reason)));
+  function toggleResolvedCategory(category: ResolvedCategory) {
+    setActiveCategories((prev) => ({ ...prev, [category]: !prev[category] }));
+  }
+
+  function toggleExcludeResolved(id: string) {
+    setExcludedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function handleSweep(opts?: {
+    confirmed?: boolean;
+    captured?: {
+      categories: ResolvedCategory[];
+      excludeIds: string[];
+      excludedByCategory: Record<ResolvedCategory, number>;
+      repos: string[];
+      types: string[];
+      ages: Filters["ages"];
+    };
+  }) {
+    if (!opts?.confirmed && notifQuery.isPlaceholderData) return;
+    const categories =
+      opts?.captured?.categories ??
+      RESOLVED_CATEGORIES.map((c) => c.value).filter((c) => activeCategories[c]);
+    const excludeIds = opts?.captured?.excludeIds ?? [...excludedIds];
+    const excludedByCategory =
+      opts?.captured?.excludedByCategory ??
+      countExcludedByCategory(resolvedItems, excludedIds);
+    const repos = opts?.captured?.repos ?? filters.repos;
+    const types = opts?.captured?.types ?? filters.types;
+    const ages = opts?.captured?.ages ?? filters.ages;
+    if (categories.length === 0 || (!opts?.captured && clearCount <= 0)) return;
+    if (!opts?.confirmed && clearCount > BULK_CONFIRM_THRESHOLD) {
+      const parts = RESOLVED_CATEGORIES.flatMap((c) => {
+        if (!activeCategories[c.value]) return [];
+        const net = Math.max(0, resolvedSummary[c.value] - excludedByCategory[c.value]);
+        return net > 0 ? [`${net} ${c.label.toLowerCase()}`] : [];
+      });
+      setConfirmSweep({
+        count: clearCount,
+        categories,
+        excludeIds,
+        excludedByCategory,
+        repos,
+        types,
+        ages,
+        breakdown: parts.join(", "),
+      });
+      return;
+    }
+    setNotice(null);
+    if (drawerItem && !excludeIds.includes(drawerItem.id)) {
+      const cat = resolvedCategoryOf(drawerItem);
+      if (cat && categories.includes(cat)) {
+        setDrawerItem(null);
+      }
+    }
+    try {
+      const body = await sweepMutation.mutateAsync({
+        categories,
+        repos,
+        types,
+        ages,
+        excludeIds,
+        excludedByCategory,
+      });
+      const updated = typeof body?.updated === "number" ? body.updated : 0;
+      const ids = Array.isArray(body?.ids) ? body.ids : [];
+      setInspectOpen(false);
+      setExcludedIds(new Set());
+      if (updated > 0 && ids.length > 0) {
+        const windowMs = Math.max(1000, body?.undoWindowMs ?? 10_000);
+        setSweepUndo({
+          ids,
+          count: updated,
+          expiresAt: Date.now() + windowMs,
+          secondsLeft: Math.max(1, Math.ceil(windowMs / 1000)),
+        });
+      } else {
+        setSweepUndo(null);
+      }
+    } catch {
+      say("Clearing resolved items failed. Restored previous state.");
+    }
+  }
+
+  async function handleUndoSweep() {
+    const current = sweepUndo;
+    if (!current || current.ids.length === 0 || undoBulkMutation.isPending) return;
+    setNotice(null);
+    try {
+      const body = await undoBulkMutation.mutateAsync({ ids: current.ids });
+      setSweepUndo(null);
+      await client
+        .refetchQueries({ queryKey: ["notifications"] }, { cancelRefetch: false })
+        .catch(() => null);
+      const restored = typeof body?.updated === "number" ? body.updated : current.count;
+      if (restored > 0) {
+        say(
+          `Restored ${restored} resolved ${restored === 1 ? "item" : "items"}.`,
+          "info"
+        );
+      }
+    } catch {
+      say("Undo failed. Restore from the Done view if needed.");
+    }
+  }
+
+  function stepRepo(delta: 1 | -1) {
+    const current = filters.repos.length === 1 ? filters.repos[0]! : null;
+    const target = nextRepoToReview(repoFacets, current, delta, {
+      preferActionable: trayActive,
+    });
+    if (!target) return;
+    setQuietView(false);
+    setSelected(new Set());
+    setFocusIdx(null);
+    setFilters({ ...latestFilters(), repos: [target] });
   }
 
   function openDrawer(item: InboxItem) {
@@ -1312,7 +1546,6 @@ function InboxView() {
   // Stable handlers so the memoized rows skip renders that don't touch them.
   const onRowToggle = useStableCallback(toggle);
   const onToggleAll = useStableCallback(toggleAll);
-  const onQuickSelect = useStableCallback(quickSelect);
   const onRowMenuAction = useStableCallback(menuAction);
   const onRowOpen = useStableCallback(openDrawer);
   const onDismissWoke = useStableCallback(dismissWoke);
@@ -1329,7 +1562,9 @@ function InboxView() {
 
   React.useEffect(() => {
     if (!drawerItem) return;
-    const fresh = items.find((i) => i.id === drawerItem.id);
+    const fresh =
+      items.find((i) => i.id === drawerItem.id) ??
+      resolvedItems.find((i) => i.id === drawerItem.id);
     if (
       fresh &&
       (fresh.isRead !== drawerItem.isRead ||
@@ -1340,7 +1575,7 @@ function InboxView() {
     ) {
       setDrawerItem(fresh);
     }
-  }, [items, drawerItem]);
+  }, [items, resolvedItems, drawerItem]);
 
   const itemsRef = React.useRef(items);
   itemsRef.current = items;
@@ -1432,6 +1667,21 @@ function InboxView() {
     void apply(target.action, target.ids, { confirmed: true });
   }
 
+  function confirmPendingSweep(target: NonNullable<typeof confirmSweep>) {
+    setConfirmSweep(null);
+    void handleSweep({
+      confirmed: true,
+      captured: {
+        categories: target.categories,
+        excludeIds: target.excludeIds,
+        excludedByCategory: target.excludedByCategory,
+        repos: target.repos,
+        types: target.types,
+        ages: target.ages,
+      },
+    });
+  }
+
   function isConfirmDialogEnterFallback(e: KeyboardEvent): boolean {
     if (
       e.key !== "Enter" ||
@@ -1477,6 +1727,10 @@ function InboxView() {
           setConfirmBulk(null);
           return;
         }
+        if (confirmSweep) {
+          setConfirmSweep(null);
+          return;
+        }
         if (drawerItem) setDrawerItem(null);
         else setSelected(new Set());
         return;
@@ -1501,6 +1755,29 @@ function InboxView() {
         }
         return;
       }
+      if (confirmSweep) {
+        if (isConfirmDialogEnterFallback(e)) {
+          e.preventDefault();
+          confirmPendingSweep(confirmSweep);
+        }
+        return;
+      }
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "z" &&
+        sweepUndo !== null &&
+        !e.defaultPrevented &&
+        !(
+          e.target instanceof Element &&
+          e.target.closest('aside[aria-label="Inbox filters"]')
+        )
+      ) {
+        e.preventDefault();
+        void handleUndoSweep();
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const drawerOpen = drawerItem !== null;
       const activeId = drawerOpen ? drawerItem.id : focusIdx !== null ? items[focusIdx]?.id : undefined;
@@ -1522,6 +1799,18 @@ function InboxView() {
           if (drawerOpen) stepDrawer(-1);
           else moveFocus(-1);
           break;
+        case "n":
+          if (!drawerOpen) {
+            e.preventDefault();
+            stepRepo(1);
+          }
+          break;
+        case "p":
+          if (!drawerOpen) {
+            e.preventDefault();
+            stepRepo(-1);
+          }
+          break;
         case "[":
           if (drawerOpen) {
             e.preventDefault();
@@ -1540,6 +1829,20 @@ function InboxView() {
         case "d":
           if (selected.size > 0) apply("done");
           else if (activeId) apply("done", [activeId]);
+          break;
+        case "w":
+          if (
+            !drawerOpen &&
+            trayActive &&
+            !quietView &&
+            selected.size === 0 &&
+            resolvedSummary.total > 0 &&
+            clearCount > 0 &&
+            !sweepBusy
+          ) {
+            e.preventDefault();
+            void handleSweep();
+          }
           break;
         case "u":
           if (selected.size > 0) apply("unread");
@@ -1604,6 +1907,22 @@ function InboxView() {
     return () => window.removeEventListener("keydown", listener);
   }, []);
 
+  const activeSingleRepoId = filters.repos.length === 1 ? (filters.repos[0] ?? null) : null;
+  const activeSingleRepoName = activeSingleRepoId ? repoDisplayName(activeSingleRepoId) : undefined;
+  const nextRepoId = nextRepoToReview(repoFacets, activeSingleRepoId, 1, {
+    preferActionable: trayActive,
+  });
+  const nextRepoName = nextRepoId ? repoDisplayName(nextRepoId) : undefined;
+  const showBulkBar = selected.size > 0;
+  const showResolvedTray =
+    !showBulkBar &&
+    status === "ready" &&
+    !quietView &&
+    trayActive &&
+    resolvedSummary.total > 0;
+  const showListToolbar = status === "ready" && !quietView && items.length > 0;
+  const showTopBar = showBulkBar || showResolvedTray || showListToolbar;
+
   return (
     <div className="flex w-full max-w-6xl flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1650,6 +1969,7 @@ function InboxView() {
               activeType={filters.types}
               repos={repoFacets}
               activeRepo={filters.repos}
+              splitResolved={trayActive}
               onTypesChange={setTypeSelection}
               onReposChange={setRepoSelection}
               repoFilter={repoListFilter}
@@ -1753,27 +2073,62 @@ function InboxView() {
         </aside>
         <div className="flex min-w-0 flex-1 flex-col gap-4">
           <InboxFilters filters={filters} onChange={setFilters} />
-          <div className="sticky top-2 z-10 flex flex-col gap-2 bg-background pb-2">
-            <BulkBar
-              selectedCount={selected.size}
-              busy={bulkBusy}
-              showHints={showHints}
-              onAction={apply}
-              onClear={() => setSelected(new Set())}
-            />
-            {status === "ready" && items.length > 0 ? (
-              <div className="rounded-lg bg-card shadow-sm">
-                <ListToolbar
-                  items={items}
-                  totalCount={totalCount}
-                  selected={selected}
+          {showTopBar ? (
+            <div
+              className={cn(
+                "flex flex-col gap-2 bg-background pb-2",
+                !inspectOpen && "sticky top-2 z-10"
+              )}
+            >
+              <BulkBar
+                selectedCount={selected.size}
+                busy={bulkBusy}
+                showHints={showHints}
+                onAction={apply}
+                onClear={() => setSelected(new Set())}
+              />
+              {showResolvedTray ? (
+                <ResolvedTray
+                  summary={resolvedSummary}
+                  activeCategories={activeCategories}
+                  onToggleCategory={toggleResolvedCategory}
+                  inspectOpen={inspectOpen}
+                  onToggleInspect={() => setInspectOpen((prev) => !prev)}
+                  resolvedItems={resolvedItems}
+                  resolvedLoading={resolvedQuery.isFetching}
+                  resolvedHasMore={resolvedQuery.hasNextPage === true}
+                  onLoadMoreResolved={() => void resolvedQuery.fetchNextPage()}
+                  excludedIds={excludedIds}
+                  onToggleExclude={toggleExcludeResolved}
+                  onOpenItem={openDrawer}
+                  onSweep={() => void handleSweep()}
+                  busy={sweepBusy || notifQuery.isPlaceholderData}
                   showHints={showHints}
-                  onToggleAll={toggleAll}
-                  onQuickSelect={quickSelect}
+                  showRepoName={filters.repos.length !== 1}
                 />
-              </div>
-            ) : null}
-          </div>
+              ) : null}
+              {showListToolbar ? (
+                <div className="rounded-lg bg-card shadow-sm">
+                  <ListToolbar
+                    items={items}
+                    totalCount={totalCount}
+                    heading={trayActive ? "Needs review" : undefined}
+                    selected={selected}
+                    showHints={showHints}
+                    onToggleAll={toggleAll}
+                  />
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {sweepUndo ? (
+            <SweepUndoBanner
+              count={sweepUndo.count}
+              secondsLeft={sweepUndo.secondsLeft}
+              busy={undoBulkMutation.isPending}
+              onUndo={() => void handleUndoSweep()}
+            />
+          ) : null}
           {notice ? (
             <p
               role={noticeKind === "error" ? "alert" : "status"}
@@ -1856,7 +2211,14 @@ function InboxView() {
           {status === "loading" ? <LoadingInbox /> : null}
           {status === "error" ? <ErrorInbox onRetry={() => void notifQuery.refetch()} /> : null}
           {status === "ready" && items.length === 0 && !quietView ? (
-            showQuietNotice ? (
+            trayActive && resolvedSummary.total > 0 ? (
+              <ResolvedOnlyEmptyState
+                repoName={activeSingleRepoName}
+                resolvedCount={resolvedSummary.total}
+                nextRepoName={nextRepoName}
+                onNextRepo={nextRepoId ? () => stepRepo(1) : undefined}
+              />
+            ) : showQuietNotice ? (
               <QuietEmptyState
                 total={quietTotal}
                 repoName={activeQuietGroup?.repositoryName}
@@ -1878,7 +2240,12 @@ function InboxView() {
                 busy={updateRepo.isPending}
               />
             ) : (
-              <EmptyInbox state={displayState(filters)} />
+              <EmptyInbox
+                state={displayState(filters)}
+                repoName={activeSingleRepoName}
+                nextRepoName={nextRepoName}
+                onNextRepo={nextRepoId ? () => stepRepo(1) : undefined}
+              />
             )
           ) : null}
           {status === "ready" && !quietView && items.length > 0 ? (
@@ -1892,7 +2259,6 @@ function InboxView() {
           activeRepos={filters.repos}
           onToggle={onRowToggle}
           onToggleAll={onToggleAll}
-          onQuickSelect={onQuickSelect}
           onMenuAction={onRowMenuAction}
           onOpen={onRowOpen}
           onDismissWoke={onDismissWoke}
@@ -2029,6 +2395,40 @@ function InboxView() {
                 onClick={() => confirmPendingBulk(confirmBulk)}
               >
                 Mark {confirmBulk.ids.length} done
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {confirmSweep ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4">
+          <div
+            ref={confirmDialogRef}
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="confirm-sweep-title"
+            aria-describedby="confirm-sweep-desc"
+            className="w-full max-w-sm rounded-lg bg-card p-6 shadow-md"
+          >
+            <h2 id="confirm-sweep-title" className="font-semibold">
+              Clear {confirmSweep.count} resolved items?
+            </h2>
+            <p id="confirm-sweep-desc" className="mt-2 text-sm text-muted-foreground">
+              Marks {confirmSweep.count} finished notifications done
+              {confirmSweep.breakdown ? ` (${confirmSweep.breakdown})` : ""}.
+              Undo stays available for 10 seconds before changes sync to GitHub.
+            </p>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <Button type="button" variant="ghost" onClick={() => setConfirmSweep(null)}>
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                data-autofocus
+                className="focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+                onClick={() => confirmPendingSweep(confirmSweep)}
+              >
+                Clear {confirmSweep.count}
               </Button>
             </div>
           </div>

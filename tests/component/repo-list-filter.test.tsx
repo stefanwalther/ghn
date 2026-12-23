@@ -505,7 +505,9 @@ describe("FilterSidebar group actions", () => {
   test("a pruned repository left in the filter is never an action target", () => {
     const props = renderGroup({ initialRepos: ["acme--web", "other--docs", "acme--old"] });
     // The filter still holds it, so the bar counts it and Clear can drop it.
-    expect(screen.getAllByRole("status")[1]).toHaveTextContent("3 selected");
+    expect(
+      within(screen.getByRole("region", { name: "Repository filters" })).getByRole("status")
+    ).toHaveTextContent("3 selected");
     fireEvent.contextMenu(row("acme/web"));
     expect(screen.getByRole("menu", { name: "Actions for 2 repositories" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("menuitem", { name: /^In 1 hour/ }));

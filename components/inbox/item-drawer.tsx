@@ -355,9 +355,11 @@ export const ItemDrawer = React.memo(function ItemDrawer({
             <Button
               size="sm"
               variant="ghost"
-              onClick={() => onAction(item, item.isRead === 0 ? "read" : "unread")}
+              onClick={() =>
+                onAction(item, item.isDone === 1 || item.isRead !== 0 ? "unread" : "read")
+              }
             >
-              {item.isRead === 0 ? "Mark as read" : "Mark as unread"}
+              {item.isDone === 1 || item.isRead !== 0 ? "Mark as unread" : "Mark as read"}
             </Button>
             <Button size="sm" variant="secondary" onClick={() => onAction(item, "unsubscribe")}>
               Unsubscribe

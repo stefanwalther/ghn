@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
-import { decodeCursor, parsePageLimit, readInboxPage } from "@/lib/notifications-query";
+import { decodeCursor, parseBucket, parsePageLimit, readInboxPage } from "@/lib/notifications-query";
 import { parseInboxFilters } from "@/lib/view-state";
 import { readSyncStatus } from "@/lib/sync";
 import { failedWritebackDepth } from "@/lib/queue";
@@ -22,6 +22,7 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "invalid cursor" }, { status: 400 });
   }
   const filters = parseInboxFilters(url.searchParams);
+  const bucket = parseBucket(url.searchParams.get("bucket"));
   const limit = parsePageLimit(url.searchParams.get("limit"));
   const now = nowMs();
 
@@ -29,7 +30,7 @@ export async function GET(request: Request) {
   // Only pushes that already failed are waiting on GitHub. Rows queued by a
   // triage action a moment ago are still being delivered in the background.
   const queueDepth = await failedWritebackDepth(db);
-  const page = await readInboxPage(db, { filters, now }, { limit, cursor });
+  const page = await readInboxPage(db, { filters, now, bucket }, { limit, cursor });
 
   return NextResponse.json({ now, lastSyncAt, stale, queueDepth, ...page });
 }

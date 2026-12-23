@@ -290,8 +290,16 @@ async function readLegacyInboxPage(
   const repoFilter = filters.repos.length === 0 ? null : new Set(filters.repos);
   const perRepo = new Map<
     string,
-    { main: number; quiet: number; pending: number; unread: number; quietUnread: number }
+    {
+      main: number;
+      quiet: number;
+      resolved: number;
+      pending: number;
+      unread: number;
+      quietUnread: number;
+    }
   >();
+  const resolvedSummary = { release: 0, merged: 0, closed: 0, total: 0 };
   const reasonCounts = new Map<string, number>();
   const typeCount: Record<string, number> = { all: 0, pull_request: 0, merged: 0, closed: 0 };
   for (const group of groups) {
@@ -301,12 +309,18 @@ async function readLegacyInboxPage(
     const stats = perRepo.get(group.repositoryId) ?? {
       main: 0,
       quiet: 0,
+      resolved: 0,
       pending: 0,
       unread: 0,
       quietUnread: 0,
     };
+    const groupResolved =
+      group.resolvedRelease + group.resolvedMerged + group.resolvedClosed;
     if (inMain) {
       stats.main += group.typed;
+      if (group.isDone === 0) {
+        stats.resolved += groupResolved;
+      }
     } else {
       stats.quiet += group.typed;
       stats.quietUnread += group.typedUnread;
@@ -321,6 +335,12 @@ async function readLegacyInboxPage(
       typeCount.merged! += group.merged;
       typeCount.closed! += group.closed;
       reasonCounts.set(group.reason, (reasonCounts.get(group.reason) ?? 0) + group.total);
+      if (group.isDone === 0) {
+        resolvedSummary.release += group.resolvedRelease;
+        resolvedSummary.merged += group.resolvedMerged;
+        resolvedSummary.closed += group.resolvedClosed;
+        resolvedSummary.total += groupResolved;
+      }
     }
   }
 
@@ -337,6 +357,7 @@ async function readLegacyInboxPage(
         fullName: repo.fullName,
         main: stats?.main ?? 0,
         quiet: stats?.quiet ?? 0,
+        resolved: stats?.resolved ?? 0,
         pending: stats?.pending ?? 0,
         unread: stats?.unread ?? 0,
         snoozedUntil: repo.snoozedUntil,
@@ -424,6 +445,7 @@ async function readLegacyInboxPage(
     mainFlow,
     collapsedSection,
     facets,
+    resolvedSummary,
   };
 }
 

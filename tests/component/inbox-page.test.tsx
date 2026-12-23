@@ -251,8 +251,10 @@ describe("inbox screen", () => {
     expect(list.getByText("acme/web")).toBeInTheDocument();
     expect(screen.getByText("2 items")).toBeInTheDocument();
 
-    expect(callsTo(fetchMock, "/api/notifications")).toHaveLength(1);
-    expect(callsTo(fetchMock, "/api/notifications")[0]?.[0]).toBe("/api/notifications");
+    expect(callsTo(fetchMock, "/api/notifications?bucket=actionable")).toHaveLength(1);
+    expect(callsTo(fetchMock, "/api/notifications?bucket=actionable")[0]?.[0]).toBe(
+      "/api/notifications?bucket=actionable"
+    );
   });
 
   test("shows the empty state when the inbox has no items", async () => {
@@ -332,7 +334,7 @@ describe("inbox screen", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     expect(await screen.findByText("Fix flaky login redirect")).toBeInTheDocument();
-    expect(callsTo(fetchMock, "/api/notifications")).toHaveLength(2);
+    expect(callsTo(fetchMock, "/api/notifications?bucket=actionable")).toHaveLength(2);
   });
 
   test("a type filter change replaces the route with the matching query string", async () => {
@@ -562,7 +564,7 @@ describe("inbox screen", () => {
 
     // The optimistic update is followed by a reload of the list.
     await waitFor(() => {
-      expect(callsTo(fetchMock, "/api/notifications")).toHaveLength(2);
+      expect(callsTo(fetchMock, "/api/notifications?bucket=actionable")).toHaveLength(2);
     });
   });
 
@@ -652,9 +654,11 @@ describe("inbox screen", () => {
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
 
     // The bulk request is still gated, so any count change is optimistic.
+    // Once Release drops to 0, it folds under the empty-filters toggle.
     expect(
       await within(screen.getByRole("button", { name: "Show all" })).findByText("0")
     ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Show 1 empty" }));
     expect(
       await within(screen.getByRole("button", { name: "Filter by Release" })).findByText(
         "0"
@@ -1478,7 +1482,9 @@ describe("inbox screen", () => {
     expect(init?.method).toBe("POST");
     expect(init?.body).toBe("{}");
     await waitFor(() => {
-      expect(callsTo(fetchMock, "/api/notifications").length).toBeGreaterThanOrEqual(2);
+      expect(
+        callsTo(fetchMock, "/api/notifications?bucket=actionable").length
+      ).toBeGreaterThanOrEqual(2);
     });
   });
 
@@ -1861,7 +1867,7 @@ describe("repo-wide inbox actions", () => {
         bulkCalled = true;
         return orig(input, init);
       }
-      if (url === "/api/notifications" && bulkCalled) {
+      if (url.startsWith("/api/notifications") && !url.includes("/bulk") && bulkCalled) {
         return Response.json({ ...notificationsPayload, mainFlow: [secondItem] });
       }
       return orig(input, init);
@@ -2964,7 +2970,7 @@ describe("sidebar multi-select bulk fan-out", () => {
 
     // The PR rows stay on screen while the unfiltered view loads.
     await waitFor(() => {
-      expect(callsTo(fetchMock, "/api/notifications")).toHaveLength(1);
+      expect(callsTo(fetchMock, "/api/notifications?bucket=actionable")).toHaveLength(1);
     });
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
@@ -3068,6 +3074,7 @@ describe("sidebar multi-select bulk fan-out", () => {
 
     // Switch filters while the dialog remains open to a view where acme/web
     // has zero pending items, then confirm the saved dialog.
+    fireEvent.click(screen.getByRole("button", { name: "Show 1 empty" }));
     withLiveRoute(() => {
       act(() => {
         fireEvent.click(screen.getByRole("button", { name: "Filter by Mention" }));
@@ -4110,5 +4117,388 @@ describe("sidebar multi-select bulk fan-out", () => {
     expect(calledRepos).toHaveLength(3);
     expect(calledRepos).not.toContain("acme--docs");
     expect(calledRepos).not.toContain("acme--sdk");
+  });
+});
+
+describe("actionable-first inbox and resolved tray", () => {
+  const actionableItem: InboxItem = {
+    ...secondItem,
+    id: "act_1",
+    repositoryId: "acme--api",
+    repositoryName: "acme/api",
+    subject: "Review rate limiter retry",
+    subjectType: "PullRequest",
+    subjectState: "open",
+    reason: "review_requested",
+    prMerged: false,
+  };
+  const releaseReceipt: InboxItem = {
+    ...firstItem,
+    id: "rel_1",
+    repositoryId: "acme--api",
+    repositoryName: "acme/api",
+    subject: "v3.1.0",
+    subjectType: "Release",
+    subjectState: null,
+    reason: "release",
+    prMerged: false,
+  };
+  const mergedReceipt: InboxItem = {
+    ...firstItem,
+    id: "mrg_1",
+    repositoryId: "acme--api",
+    repositoryName: "acme/api",
+    subject: "Upgrade deps",
+    subjectType: "PullRequest",
+    subjectState: "closed",
+    reason: "subscribed",
+    prMerged: true,
+  };
+
+  function trayPayload(overrides: Partial<{ mainFlow: InboxItem[]; total: number; release: number; merged: number; closed: number }> = {}) {
+    const release = overrides.release ?? 1;
+    const merged = overrides.merged ?? 1;
+    const closed = overrides.closed ?? 0;
+    const total = overrides.total ?? release + merged + closed;
+    return {
+      lastSyncAt: null,
+      stale: false,
+      mainFlow: overrides.mainFlow ?? [actionableItem],
+      collapsedSection: [],
+      resolvedSummary: { release, merged, closed, total },
+      facets: {
+        types: [
+          { value: "all", label: "All", count: (overrides.mainFlow ?? [actionableItem]).length + total },
+          { value: "review_requested", label: "Review requested", count: 1 },
+          { value: "release", label: "Release", count: release },
+        ],
+        repos: [
+          { id: "acme--web", fullName: "acme/web", main: 2, quiet: 0, resolved: 2, isSnoozed: false },
+          { id: "acme--api", fullName: "acme/api", main: 3, quiet: 0, resolved: total, isSnoozed: false },
+          { id: "acme--cli", fullName: "acme/cli", main: 2, quiet: 0, resolved: 0, isSnoozed: false },
+        ],
+      },
+    };
+  }
+
+  beforeEach(() => {
+    nav.params = new URLSearchParams("");
+    localStorage.clear();
+    sessionStorage.clear();
+    resetUIStore();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  test("inspects resolved items lazily, respects unchecked exclusions on Clear, and undoes via Undo button", async () => {
+    let swept = false;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.sweep) {
+          swept = true;
+          return Response.json({
+            updated: 1,
+            ids: ["rel_1"],
+            action: "done",
+            remote: "background",
+            queued: 1,
+            undoWindowMs: 10_000,
+          });
+        }
+        if (body.action === "undo") {
+          swept = false;
+          return Response.json({ updated: 1, action: "undo", lossless: true });
+        }
+      }
+      if (url.includes("bucket=resolved")) {
+        return Response.json({
+          ...trayPayload(),
+          mainFlow: swept ? [mergedReceipt] : [releaseReceipt, mergedReceipt],
+        });
+      }
+      if (url.includes("/api/notifications")) {
+        return Response.json(
+          swept ? trayPayload({ release: 0, merged: 1, total: 1 }) : trayPayload()
+        );
+      }
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Review rate limiter retry");
+
+    // Tray shows above Needs review; resolved bucket has not been fetched yet.
+    expect(screen.getByText("Needs review")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Clear 2" })).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes("bucket=resolved"))).toBe(false);
+
+    // Expanding Inspect lazily fetches bucket=resolved.
+    fireEvent.click(screen.getByRole("button", { name: "Inspect (2)" }));
+    expect(await screen.findByText("v3.1.0")).toBeInTheDocument();
+    expect(screen.getByText("Upgrade deps")).toBeInTheDocument();
+
+    // Unchecking one item excludes it from Clear.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Include Upgrade deps in clear" }));
+    expect(screen.getByRole("button", { name: "Clear 1" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear 1" }));
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+    expect(JSON.parse(String(callsTo(fetchMock, "/api/notifications/bulk")[0]![1]?.body))).toEqual({
+      sweep: true,
+      categories: ["release", "merged", "closed"],
+      repos: [],
+      types: [],
+      ages: [],
+      excludeIds: ["mrg_1"],
+    });
+
+    // Undo banner appears and posts action: "undo".
+    expect(await screen.findByText("Cleared 1 resolved item.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(2);
+    });
+    expect(JSON.parse(String(callsTo(fetchMock, "/api/notifications/bulk")[1]![1]?.body))).toEqual({
+      ids: ["rel_1"],
+      action: "undo",
+    });
+    expect(await screen.findByText("Restored 1 resolved item.")).toBeInTheDocument();
+  });
+
+  test("w sweeps the tray, Cmd+Z undoes it, and n/p step between repositories", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.sweep) {
+          return Response.json({
+            updated: 2,
+            ids: ["rel_1", "mrg_1"],
+            action: "done",
+            remote: "background",
+            queued: 2,
+            undoWindowMs: 10_000,
+          });
+        }
+        return Response.json({ updated: 2, action: "undo", lossless: true });
+      }
+      if (url.includes("/api/notifications")) return Response.json(trayPayload());
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Review rate limiter retry");
+
+    // w triggers sweep
+    fireEvent.keyDown(window, { key: "w" });
+    expect(await screen.findByText("Cleared 2 resolved items.")).toBeInTheDocument();
+
+    // Cmd+Z triggers undo
+    fireEvent.keyDown(window, { key: "z", metaKey: true });
+    expect(await screen.findByText("Restored 2 resolved items.")).toBeInTheDocument();
+
+    // n jumps to the first actionable repo (skipping fyi-only acme/web), then p steps backward
+    nav.replace.mockClear();
+    fireEvent.keyDown(window, { key: "n" });
+    expect(nav.replace).toHaveBeenLastCalledWith("/?repo=acme--api");
+
+    fireEvent.keyDown(window, { key: "p" });
+    expect(nav.replace).toHaveBeenLastCalledWith("/?repo=acme--cli");
+  });
+
+  test("sweeping more than 25 resolved items asks for confirmation with breakdown", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        return Response.json({ updated: 30, ids: ["rel_1"], action: "done", undoWindowMs: 10_000 });
+      }
+      if (url.includes("/api/notifications")) {
+        return Response.json(trayPayload({ release: 10, merged: 12, closed: 8, total: 30 }));
+      }
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Review rate limiter retry");
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear 30" }));
+    const dialog = await screen.findByRole("alertdialog", { name: /Clear 30 resolved items/ });
+    expect(within(dialog).getByText(/10 releases, 12 merged, 8 closed/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Clear 30" })).toHaveFocus();
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+
+    // Escape closes without sweeping.
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+
+    // Re-open, drop focus to document body, and confirm with Enter fallback.
+    fireEvent.click(screen.getByRole("button", { name: "Clear 30" }));
+    const dialog2 = await screen.findByRole("alertdialog", { name: /Clear 30 resolved items/ });
+    const confirmBtn = within(dialog2).getByRole("button", { name: "Clear 30" });
+    expect(confirmBtn).toHaveFocus();
+    confirmBtn.blur();
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+  });
+
+  test("sweep confirmation breakdown subtracts excluded items and keeps them in the tray", async () => {
+    const resolvedBucket = [
+      {
+        ...firstItem,
+        id: "rel_1",
+        repositoryId: "acme--web",
+        repositoryName: "acme/web",
+        subject: "v3.1.0",
+        subjectType: "Release",
+        subjectState: null,
+        reason: "release",
+        prMerged: false,
+      },
+      {
+        ...firstItem,
+        id: "mrg_1",
+        repositoryId: "acme--web",
+        repositoryName: "acme/web",
+        subject: "Upgrade deps",
+        subjectType: "PullRequest",
+        subjectState: "closed",
+        reason: "merged",
+        prMerged: true,
+      },
+    ];
+    let resolveBulk: ((res: Response) => void) | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        return new Promise<Response>((resolve) => {
+          resolveBulk = resolve;
+        });
+      }
+      if (url.includes("bucket=resolved")) {
+        return Response.json(
+          trayPayload({ mainFlow: resolvedBucket, release: 10, merged: 12, closed: 8, total: 30 })
+        );
+      }
+      if (url.includes("/api/notifications")) {
+        return Response.json(trayPayload({ release: 10, merged: 12, closed: 8, total: 30 }));
+      }
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Review rate limiter retry");
+
+    // Inspect and uncheck one release before clicking Clear 29.
+    fireEvent.click(screen.getByRole("button", { name: "Inspect (30)" }));
+    expect(await screen.findByText("v3.1.0")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Include v3.1.0 in clear" }));
+    expect(screen.getByRole("button", { name: "Clear 29" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear 29" }));
+    const dialog = await screen.findByRole("alertdialog", { name: /Clear 29 resolved items/ });
+    expect(within(dialog).getByText(/9 releases, 12 merged, 8 closed/)).toBeInTheDocument();
+
+    // Confirm: while the request is in flight, optimistic cache preserves the 1 excluded release.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Clear 29" }));
+    await waitFor(() => expect(resolveBulk).not.toBeNull());
+    expect(screen.getByRole("region", { name: "Resolved and FYI receipts" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Releases (1)" })).toBeInTheDocument();
+    resolveBulk!(
+      Response.json({ updated: 29, ids: ["mrg_1"], action: "done", undoWindowMs: 10_000 })
+    );
+  });
+
+  test("undo banner expires on wall-clock window even while hovered, and n includes all repos in state=done", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/notifications/bulk")) {
+        return Response.json({
+          updated: 2,
+          ids: ["rel_1", "mrg_1"],
+          action: "done",
+          undoWindowMs: 1000,
+        });
+      }
+      if (url.includes("/api/notifications")) return Response.json(trayPayload());
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Review rate limiter retry");
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear 2" }));
+    const banner = (await screen.findByText("Cleared 2 resolved items.")).closest('[role="status"]');
+    expect(banner).not.toBeNull();
+    // Hovering the banner does not freeze the server deadline.
+    fireEvent.mouseEnter(banner!);
+    await waitFor(
+      () => expect(screen.queryByText("Cleared 2 resolved items.")).not.toBeInTheDocument(),
+      { timeout: 2500 }
+    );
+    cleanup();
+
+    // In state=done (tray dissolved), n steps to acme/web rather than skipping it.
+    nav.params = new URLSearchParams("state=done");
+    nav.replace.mockClear();
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Review rate limiter retry");
+    fireEvent.keyDown(window, { key: "n" });
+    expect(nav.replace).toHaveBeenLastCalledWith("/?repo=acme--web&state=done");
+  });
+
+  test("shows ResolvedOnlyEmptyState for an FYI-only repo and bypasses the tray on type=release or state=done", async () => {
+    nav.params = new URLSearchParams("repo=acme--web");
+    const fetchMock = installFetch({
+      notifications: trayPayload({ mainFlow: [], release: 1, merged: 1, total: 2 }),
+    });
+    renderWithQuery(<InboxPage />);
+    expect(await screen.findByText("Nothing needs review in acme/web")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Skip to acme/api" }));
+    expect(nav.replace).toHaveBeenLastCalledWith("/?repo=acme--api");
+    cleanup();
+
+    // Bypass on type=release: no bucket=actionable, no Resolved & FYI tray
+    nav.params = new URLSearchParams("type=release");
+    fetchMock.mockClear();
+    renderWithQuery(<InboxPage />);
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(([u]) => String(u) === "/api/notifications?type=release")
+      ).toBe(true);
+    });
+    expect(screen.queryByRole("region", { name: "Resolved and FYI receipts" })).not.toBeInTheDocument();
+    cleanup();
+
+    // Bypass on state=done
+    nav.params = new URLSearchParams("state=done");
+    fetchMock.mockClear();
+    renderWithQuery(<InboxPage />);
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(([u]) => String(u) === "/api/notifications?state=done")
+      ).toBe(true);
+    });
+    expect(screen.queryByRole("region", { name: "Resolved and FYI receipts" })).not.toBeInTheDocument();
   });
 });

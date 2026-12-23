@@ -80,7 +80,7 @@ test.describe("inbox filter persistence", () => {
   test("filter clicks keep the list on screen with no loading placeholder", async ({ page }) => {
     await countLoadingPlaceholders(page);
     await page.goto("/");
-    await expect(inboxRows(page)).toHaveCount(30);
+    await expect(inboxRows(page)).toHaveCount(17);
     await page.evaluate(() => {
       (window as unknown as { __loadingMounts: number }).__loadingMounts = 0;
     });

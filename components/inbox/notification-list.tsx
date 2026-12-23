@@ -91,6 +91,7 @@ export function itemCountLabel(loaded: number, total: number = loaded): string {
 export function ListToolbar({
   items,
   totalCount,
+  heading,
   selected,
   showHints,
   onToggleAll,
@@ -99,10 +100,12 @@ export function ListToolbar({
   items: InboxItem[];
   /** Every matching row, loaded or not. Defaults to the loaded rows. */
   totalCount?: number;
+  /** Optional section label shown beside the item count (e.g. "Needs review"). */
+  heading?: string;
   selected: Set<string>;
   showHints: boolean;
   onToggleAll: () => void;
-  onQuickSelect: (reason: string) => void;
+  onQuickSelect?: (reason: string) => void;
 }) {
   const allSelected = items.length > 0 && items.every((i) => selected.has(i.id));
   const someSelected = !allSelected && items.some((i) => selected.has(i.id));
@@ -114,28 +117,36 @@ export function ListToolbar({
         onChange={onToggleAll}
         aria-label="Select all visible"
       />
-      <span className="text-xs text-muted-foreground">
-        {itemCountLabel(items.length, totalCount)}
+      <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+        {heading ? <span className="font-medium text-foreground">{heading}</span> : null}
+        {heading ? <span aria-hidden="true">·</span> : null}
+        <span>{itemCountLabel(items.length, totalCount)}</span>
       </span>
-      <span className="ml-auto flex items-center gap-1">
-        {showHints ? (
-          <span className="mr-1 flex items-center gap-1 text-xs text-muted-foreground">
-            <Kbd>j</Kbd>/<Kbd>k</Kbd> move <Kbd>x</Kbd> select <Kbd>a</Kbd> all
-          </span>
-        ) : null}
-        <span className="text-xs text-muted-foreground">Quick select:</span>
-        {QUICK_SELECTS.map((q) => (
-          <Button
-            key={q.value}
-            variant="ghost"
-            size="sm"
-            onClick={() => onQuickSelect(q.value)}
-            className="px-2 text-xs text-muted-foreground"
-          >
-            {q.label}
-          </Button>
-        ))}
-      </span>
+      {showHints || onQuickSelect ? (
+        <span className="ml-auto flex items-center gap-1">
+          {showHints ? (
+            <span className="mr-1 flex items-center gap-1 text-xs text-muted-foreground">
+              <Kbd>j</Kbd>/<Kbd>k</Kbd> move <Kbd>x</Kbd> select <Kbd>a</Kbd> all
+            </span>
+          ) : null}
+          {onQuickSelect ? (
+            <>
+              <span className="text-xs text-muted-foreground">Quick select:</span>
+              {QUICK_SELECTS.map((q) => (
+                <Button
+                  key={q.value}
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => onQuickSelect(q.value)}
+                  className="px-2 text-xs text-muted-foreground"
+                >
+                  {q.label}
+                </Button>
+              ))}
+            </>
+          ) : null}
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -185,7 +196,7 @@ export function NotificationList({
   activeRepos?: string[];
   onToggle: (id: string) => void;
   onToggleAll: () => void;
-  onQuickSelect: (reason: string) => void;
+  onQuickSelect?: (reason: string) => void;
   onMenuAction: (item: InboxItem, action: ItemMenuAction) => void;
   onOpen: (item: InboxItem) => void;
   onDismissWoke?: (repositoryId: string) => void;

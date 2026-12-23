@@ -62,19 +62,19 @@ test.describe("notification row menu", () => {
     // Tall enough for the menu to fit beside the first row's actions.
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/");
-    await expect(inboxRows(page)).toHaveCount(30);
+    await expect(inboxRows(page)).toHaveCount(17);
     await page.keyboard.press("j");
-    await expect(page.locator("#notification-n_001")).toBeFocused();
+    await expect(page.locator("#notification-n_002")).toBeFocused();
 
     await page.keyboard.press("m");
-    const menu = page.getByRole("menu", { name: "Actions for Fix flaky login redirect" });
+    const menu = page.getByRole("menu", { name: "Actions for Bump dependency range" });
     await expect(menu).toBeVisible();
     await expectInsideViewport(page, menu);
     // Keyboard-opened, it sits next to the row's own actions button, below
     // it or above it when the space below is short, and never over it.
     const trigger = page
-      .locator("#notification-n_001")
-      .getByRole("button", { name: "Actions for Fix flaky login redirect" });
+      .locator("#notification-n_002")
+      .getByRole("button", { name: "Actions for Bump dependency range" });
     const [menuBox, triggerBox] = [(await menu.boundingBox())!, (await trigger.boundingBox())!];
     const below = menuBox.y >= triggerBox.y + triggerBox.height;
     const above = menuBox.y + menuBox.height <= triggerBox.y;
@@ -85,18 +85,18 @@ test.describe("notification row menu", () => {
     await page.keyboard.press("Escape");
     await expect(menu).toHaveCount(0);
     await expect(trigger).toBeFocused();
-    expect(await focusedRowId(page)).toBe("notification-n_001");
+    expect(await focusedRowId(page)).toBe("notification-n_002");
 
     // The list keys still work from there.
     await page.keyboard.press("j");
-    await expect(page.locator("#notification-n_002")).toBeFocused();
+    await expect(page.locator("#notification-n_003")).toBeFocused();
   });
 
   test("right-click opens the menu at the pointer; Escape hands focus to the row", async ({
     page,
   }) => {
     await page.goto("/");
-    await expect(inboxRows(page)).toHaveCount(30);
+    await expect(inboxRows(page)).toHaveCount(17);
     const row = page.locator("#notification-n_003");
     await row.scrollIntoViewIfNeeded();
     const box = (await row.boundingBox())!;
@@ -121,7 +121,7 @@ test.describe("notification row menu", () => {
   }) => {
     await page.setViewportSize({ width: 1280, height: 600 });
     await page.goto("/");
-    await expect(inboxRows(page)).toHaveCount(30);
+    await expect(inboxRows(page)).toHaveCount(17);
     // The lowest row on screen, clicked near its bottom edge.
     const rows = await inboxRows(page).evaluateAll((elements) =>
       elements

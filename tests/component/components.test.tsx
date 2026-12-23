@@ -426,6 +426,16 @@ describe("ItemMenu", () => {
     expect(within(menu).queryByRole("menuitem", { name: /Mark as read/ })).not.toBeInTheDocument();
   });
 
+  test("offers to mark a done item unread even when it was never read", () => {
+    renderMenu({ ...item, isRead: 0, isDone: 1 });
+
+    fireEvent.click(screen.getByRole("button", { name: "Actions for Fix flaky login redirect" }));
+
+    const menu = screen.getByRole("menu");
+    expect(within(menu).getByRole("menuitem", { name: /Mark as unread/ })).toBeInTheDocument();
+    expect(within(menu).queryByRole("menuitem", { name: /Mark as read/ })).not.toBeInTheDocument();
+  });
+
   test("moves the focus through the menu with the arrow keys", () => {
     renderMenu();
 
@@ -1230,11 +1240,11 @@ describe("BulkBar", () => {
     return props;
   }
 
-  test("asks for a selection when nothing is selected", () => {
+  test("stays hidden when nothing is selected", () => {
     renderBar({ selectedCount: 0 });
 
-    expect(screen.getByText("Select items to triage them in bulk")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Done" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/selected/)).not.toBeInTheDocument();
   });
 
   test("shows the number of selected items and the bulk actions", () => {

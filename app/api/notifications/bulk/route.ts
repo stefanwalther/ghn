@@ -1,16 +1,20 @@
 import { NextResponse } from "next/server";
 import { nowMs } from "@/lib/clock";
-import { and, inArray, isNotNull, lte, sql } from "drizzle-orm";
-import { mutedSubjects, notifications, repositories } from "@/db/schema";
+import { and, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
+import { mutedSubjects, notifications, repositories, writebackQueue } from "@/db/schema";
 import {
   validateBulkInput,
   validateBulkRepoInput,
   validateBulkReposInput,
+  validateSweepInput,
   type BulkRepoScope,
 } from "@/lib/bulk";
-import { scheduleBackgroundDrain } from "@/lib/background-drain";
+import {
+  cancelDelayedDrainsForIds,
+  scheduleBackgroundDrain,
+} from "@/lib/background-drain";
 import { chunkIds } from "@/lib/batch";
-import { actionableIdsQuery } from "@/lib/notifications-query";
+import { actionableIdsQuery, sweepIdsQuery } from "@/lib/notifications-query";
 import {
   clearQueuedWritebacksSync,
   enqueueWritebacksSync,
@@ -171,6 +175,48 @@ export async function POST(request: Request) {
   const { db } = await import("@/db/client");
   const body: unknown = await request.json().catch(() => null);
 
+  // Resolved & FYI tray sweep: clears open main-flow receipts matching the
+  // chosen categories and active filters in one atomic commit, delaying the
+  // GitHub write-back for the undo window so Undo can cancel it cleanly.
+  if (hasKey(body, "sweep")) {
+    const checked = validateSweepInput(body);
+    if (!checked.ok) {
+      return NextResponse.json(
+        { error: "sweep requires non-empty categories of release, merged, closed" },
+        { status: checked.status }
+      );
+    }
+    const now = nowMs();
+    const matched = writeTransaction(db, (tx) => {
+      const rows = sweepIdsQuery(tx, {
+        categories: checked.categories,
+        repos: checked.repos,
+        types: checked.types,
+        ages: checked.ages,
+        excludeIds: checked.excludeIds,
+        now,
+      }).all();
+      if (rows.length === 0) return [];
+      const ids = rows.map((row) => row.id);
+      const affectedRepoIds = [...new Set(rows.map((row) => row.repositoryId))];
+      commitRemoteBackedSync(tx, ids, "done", now, [], affectedRepoIds);
+      return ids;
+    });
+    if (matched.length === 0) {
+      return NextResponse.json({ updated: 0, ids: [], action: "done" });
+    }
+    notifyQueueChanged();
+    scheduleBackgroundDrain(matched, "done", { delayMs: checked.delayMs });
+    return NextResponse.json({
+      updated: matched.length,
+      ids: matched,
+      action: "done",
+      remote: "background",
+      queued: matched.length,
+      undoWindowMs: checked.delayMs,
+    });
+  }
+
   // Repo-scoped bulk for one or several repositories:
   // { repositoryId | repositoryIds, action: "done" | "read", states?, types?, ages? }.
   // The optional filter fields mirror GET /api/notifications so the menu
@@ -212,6 +258,61 @@ export async function POST(request: Request) {
   }
   const { ids, action } = checked;
 
+  if (action === "undo") {
+    const result = writeTransaction(db, (tx) => {
+      const existing = readExistingSync(tx, ids);
+      if (existing.length !== ids.length) return { missing: true as const };
+      // Intercept any threads still sitting in an unfired undo delay window
+      // before inspecting writeback_queue. Because this transaction is
+      // synchronous and sync skips delayed ids, only threads withdrawn here
+      // (and still un-attempted in writeback_queue) are guaranteed never to
+      // have been sent to GitHub. Any thread whose drain already fired or is
+      // mid-flight falls back to localUnread=1 so future syncs keep it open.
+      const withdrawnFromDelay = cancelDelayedDrainsForIds(ids);
+      const unattempted = new Set<string>();
+      if (withdrawnFromDelay.size > 0) {
+        for (const chunk of chunkIds([...withdrawnFromDelay])) {
+          const queued = tx
+            .select({ threadId: writebackQueue.threadId })
+            .from(writebackQueue)
+            .where(
+              and(
+                inArray(writebackQueue.threadId, chunk),
+                eq(writebackQueue.action, "done"),
+                eq(writebackQueue.attempts, 0),
+                isNull(writebackQueue.lastError)
+              )
+            )
+            .all();
+          for (const row of queued) unattempted.add(row.threadId);
+        }
+      }
+      const cleared = clearQueuedWritebacksSync(tx, ids);
+      const withdrawnIds = ids.filter((id) => unattempted.has(id));
+      const pushedIds = ids.filter((id) => !unattempted.has(id));
+      if (withdrawnIds.length > 0) {
+        updateChunked(tx, withdrawnIds, { isDone: 0, localUnread: 0 });
+      }
+      if (pushedIds.length > 0) {
+        updateChunked(tx, pushedIds, { isDone: 0, isRead: 0, localUnread: 1 });
+      }
+      return {
+        missing: false as const,
+        cleared,
+        lossless: withdrawnIds.length === ids.length,
+      };
+    });
+    if (result.missing) {
+      return NextResponse.json({ error: "unknown notification id" }, { status: 422 });
+    }
+    if (result.cleared > 0) notifyQueueChanged();
+    return NextResponse.json({
+      updated: ids.length,
+      action: "undo",
+      lossless: result.lossless,
+    });
+  }
+
   if (action === "unread") {
     // Validate all ID chunks and apply the local mutation in one transaction so
     // a concurrent table reset cannot split validation across snapshots.
@@ -224,6 +325,7 @@ export async function POST(request: Request) {
     if (result.missing) {
       return NextResponse.json({ error: "unknown notification id" }, { status: 422 });
     }
+    cancelDelayedDrainsForIds(ids);
     if (result.cleared > 0) notifyQueueChanged();
     return NextResponse.json({ updated: ids.length, action });
   }

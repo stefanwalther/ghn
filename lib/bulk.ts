@@ -1,9 +1,12 @@
-import { AGE_FILTERS, type AgeFilter } from "@/lib/filters";
+import { AGE_FILTERS, type AgeFilter, type ResolvedCategory } from "@/lib/filters";
 import type { StateFilter } from "@/lib/view-state";
 
-const ACTIONS = new Set(["done", "unread", "read", "unsubscribe"]);
+const ACTIONS = new Set(["done", "unread", "read", "unsubscribe", "undo"]);
 const VALID_STATES = new Set<string>(["unread", "done"]);
 const VALID_AGES = new Set<string>(AGE_FILTERS.map((a) => a.value));
+const VALID_SWEEP_CATEGORIES = new Set<string>(["release", "merged", "closed"]);
+const DEFAULT_SWEEP_DELAY_MS = 10_000;
+const MAX_SWEEP_DELAY_MS = 15_000;
 
 export function validateBulkInput(
   ids: unknown,
@@ -134,6 +137,83 @@ export function validateBulkReposInput(
   const scope = parseBulkRepoScope(filters);
   if (!scope) return { ok: false, status: 400 };
   return { ok: true, repositoryIds: clean, action, ...scope };
+}
+
+export type ValidatedSweepInput =
+  | {
+      ok: true;
+      categories: ResolvedCategory[];
+      repos: string[];
+      types?: string[];
+      ages?: AgeFilter[];
+      excludeIds: string[];
+      delayMs: number;
+    }
+  | { ok: false; status: number };
+
+/**
+ * Validates a resolved-tray sweep request:
+ * `{ sweep: true, categories, repos?, types?, ages?, excludeIds?, delayMs? }`.
+ */
+export function validateSweepInput(body: Record<string, unknown>): ValidatedSweepInput {
+  if (body.sweep !== true || !Array.isArray(body.categories)) {
+    return { ok: false, status: 400 };
+  }
+  const categories: ResolvedCategory[] = [];
+  for (const raw of body.categories) {
+    if (typeof raw !== "string" || !VALID_SWEEP_CATEGORIES.has(raw)) {
+      return { ok: false, status: 400 };
+    }
+    if (!categories.includes(raw as ResolvedCategory)) {
+      categories.push(raw as ResolvedCategory);
+    }
+  }
+  if (categories.length === 0) return { ok: false, status: 400 };
+
+  const repos: string[] = [];
+  if (body.repos !== undefined) {
+    if (!Array.isArray(body.repos)) return { ok: false, status: 400 };
+    for (const raw of body.repos) {
+      if (typeof raw !== "string" || raw.trim().length === 0) {
+        return { ok: false, status: 400 };
+      }
+      const trimmed = raw.trim();
+      if (trimmed !== "all" && !repos.includes(trimmed)) repos.push(trimmed);
+    }
+  }
+
+  const excludeIds: string[] = [];
+  if (body.excludeIds !== undefined) {
+    if (!Array.isArray(body.excludeIds)) return { ok: false, status: 400 };
+    for (const raw of body.excludeIds) {
+      if (typeof raw !== "string" || raw.length === 0) return { ok: false, status: 400 };
+      if (!excludeIds.includes(raw)) excludeIds.push(raw);
+    }
+  }
+
+  let delayMs = DEFAULT_SWEEP_DELAY_MS;
+  if (body.delayMs !== undefined) {
+    if (typeof body.delayMs !== "number" || !Number.isFinite(body.delayMs) || body.delayMs < 0) {
+      return { ok: false, status: 400 };
+    }
+    delayMs = Math.min(MAX_SWEEP_DELAY_MS, Math.round(body.delayMs));
+  }
+
+  const scope = parseBulkRepoScope({
+    types: body.types,
+    ages: body.ages,
+  });
+  if (!scope) return { ok: false, status: 400 };
+
+  return {
+    ok: true,
+    categories,
+    repos,
+    types: scope.types,
+    ages: scope.ages,
+    excludeIds,
+    delayMs,
+  };
 }
 
 function bulkActionLabel(action: string): string {

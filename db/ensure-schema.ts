@@ -1,3 +1,5 @@
+import { RELEASE_ITEM_SQL } from "./resolved-sql";
+
 /**
  * The subset of the SQLite API this module needs.
  *
@@ -25,11 +27,18 @@ function tableInfo(sqlite: SqliteLike, table: string): string[] {
   );
 }
 
-function indexExists(sqlite: SqliteLike, name: string): boolean {
-  return (
-    queryAll(sqlite, "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", name)
-      .length > 0
+function indexSql(sqlite: SqliteLike, name: string): string | null {
+  const rows = queryAll(
+    sqlite,
+    "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+    name
   );
+  const first = rows[0] as { sql?: unknown } | undefined;
+  return typeof first?.sql === "string" ? first.sql : null;
+}
+
+function indexExists(sqlite: SqliteLike, name: string): boolean {
+  return indexSql(sqlite, name) !== null;
 }
 
 /**
@@ -165,6 +174,17 @@ CREATE INDEX IF NOT EXISTS writeback_queue_failed_idx
   // states. The two single-column indexes these replace are prefixes of
   // them. The facets count from one covering index, so they never read the
   // table rows.
+  // Recreate the covering facet index when an older database lacks the
+  // release-subject expression, so facet aggregation stays table-lookup free.
+  const existingFacetSql = indexSql(sqlite, "notifications_facets_idx");
+  if (!existingFacetSql || !existingFacetSql.includes("chore(main): release")) {
+    sqlite.exec(`
+DROP INDEX IF EXISTS notifications_facets_idx;
+CREATE INDEX notifications_facets_idx
+  ON notifications (is_done, repository_id, reason, is_read, created_at,
+    subject_type, subject_state, pr_merged, id, ${RELEASE_ITEM_SQL});
+`);
+  }
   sqlite.exec(`
 CREATE INDEX IF NOT EXISTS notifications_done_created_idx
   ON notifications (is_done, created_at DESC, id DESC);
@@ -173,9 +193,6 @@ CREATE INDEX IF NOT EXISTS notifications_repo_done_created_idx
 CREATE INDEX IF NOT EXISTS notifications_created_idx
   ON notifications (created_at DESC, id DESC);
 DROP INDEX IF EXISTS notifications_repo_read_idx;
-CREATE INDEX IF NOT EXISTS notifications_facets_idx
-  ON notifications (is_done, repository_id, reason, is_read, created_at,
-    subject_type, subject_state, pr_merged, id);
 DROP INDEX IF EXISTS notifications_repo_idx;
 DROP INDEX IF EXISTS notifications_done_idx;
 `);

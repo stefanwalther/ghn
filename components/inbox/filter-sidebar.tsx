@@ -38,6 +38,8 @@ export interface RepoFacet {
   fullName: string;
   main: number;
   quiet: number;
+  /** Resolved receipt rows among `main` under the current filter. */
+  resolved?: number;
   /** Not-done rows among the current filter; drives the done button. */
   pending?: number;
   /** Unread rows among the current filter; drives the read button. */
@@ -591,6 +593,7 @@ function AllRow({
   ariaLabel,
   label,
   count,
+  secondaryCount,
   onClick,
   showCheck = true,
   list,
@@ -600,6 +603,8 @@ function AllRow({
   ariaLabel: string;
   label: string;
   count: number;
+  /** Optional muted secondary figure shown beside the main count badge. */
+  secondaryCount?: React.ReactNode;
   onClick: () => void;
   /** False for view switches that are not part of a filter selection. */
   showCheck?: boolean;
@@ -655,7 +660,10 @@ function AllRow({
     >
       {showCheck ? <CheckGlyph checked={checked} /> : null}
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      <Badge variant="muted">{count}</Badge>
+      <span className="flex shrink-0 items-center gap-1.5">
+        {secondaryCount}
+        <Badge variant="muted">{count}</Badge>
+      </span>
     </button>
   );
 }
@@ -880,6 +888,7 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
   onForceSync,
   repoSyncing,
   onCopied,
+  splitResolved = false,
   preview,
   pointer,
   keys,
@@ -908,6 +917,8 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
   /** True while this repository has a force sync in flight. */
   repoSyncing?: boolean;
   onCopied?: (id: string, ok: boolean) => void;
+  /** Split main counts into actionable badge + muted fyi count. */
+  splitResolved?: boolean;
 }) {
   const [contextAnchor, setContextAnchor] = React.useState<{ x: number; y: number } | null>(null);
   // Acting on a selected row acts on the whole selection, the way Finder and
@@ -924,6 +935,9 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
   const doneBusy = (repoBusy ?? false) || (markAllDoneBusy ?? false);
   const readBusy = (repoBusy ?? false) || (markAllReadBusy ?? false);
   const forceSyncDisabled = syncing || (repoBusy ?? false);
+  const resolvedCount = splitResolved ? Math.min(r.main, r.resolved ?? 0) : 0;
+  const actionableCount = splitResolved ? Math.max(0, r.main - resolvedCount) : r.main;
+  const fyiOnly = splitResolved && actionableCount === 0 && resolvedCount > 0;
   const triggerStyle: React.CSSProperties = {
     position: "absolute",
     top: "50%",
@@ -982,7 +996,20 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
             </span>
           ) : null}
           {r.quiet > 0 ? <span className="text-xs text-muted-foreground">+{r.quiet}</span> : null}
-          <Badge variant="muted">{r.main}</Badge>
+          {fyiOnly ? (
+            <span className="font-mono text-xs tabular-nums text-muted-foreground">
+              {resolvedCount} fyi
+            </span>
+          ) : (
+            <>
+              {resolvedCount > 0 ? (
+                <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                  +{resolvedCount} fyi
+                </span>
+              ) : null}
+              <Badge variant="muted">{actionableCount}</Badge>
+            </>
+          )}
         </span>
       }
       menu={
@@ -1043,7 +1070,9 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
         ) : null
       }
     >
-      {r.fullName}
+      <span className={cn(fyiOnly && !selected && "font-normal text-muted-foreground")}>
+        {r.fullName}
+      </span>
       {r.isSnoozed && !snoozedSection ? (
         <span className="font-normal text-muted-foreground"> · snoozed</span>
       ) : null}
@@ -1175,6 +1204,7 @@ export function FilterSidebar({
   onQuietView,
   repoFilter,
   onRepoFilterChange,
+  splitResolved = false,
 }: {
   types: TypeFacet[];
   /** Single "all"/value for backward compat, or a multi-select list (empty = all). */
@@ -1215,6 +1245,8 @@ export function FilterSidebar({
   /** Optional controlled repo-list filter; falls back to local state. */
   repoFilter?: string;
   onRepoFilterChange?: (query: string) => void;
+  /** Show actionable vs muted fyi counts on repository rows. */
+  splitResolved?: boolean;
 }) {
   // Render open on the server and first client paint; saved prefs apply after
   // mount so hydration stays consistent.
@@ -1224,6 +1256,7 @@ export function FilterSidebar({
     snoozed: false,
     quiet: false,
   });
+  const [showEmptyTypes, setShowEmptyTypes] = React.useState(false);
   // Controlled when the inbox wires the palette handoff through; otherwise
   // local so the sidebar works standalone in tests and embeds.
   const [internalFilter, setInternalFilter] = React.useState("");
@@ -1326,7 +1359,12 @@ export function FilterSidebar({
     ...(collapsed.snoozed ? [] : snoozedRepos),
   ].map((r) => r.id);
   const typeRows = types.filter((t) => t.value !== "all");
-  const typeOrder = collapsed.types ? [] : typeRows.map((t) => t.value);
+  const activeOrPopulatedTypeRows = typeRows.filter(
+    (t) => t.count > 0 || activeTypeSet.has(t.value)
+  );
+  const hiddenTypeCount = typeRows.length - activeOrPopulatedTypeRows.length;
+  const visibleTypeRows = showEmptyTypes ? typeRows : activeOrPopulatedTypeRows;
+  const typeOrder = collapsed.types ? [] : visibleTypeRows.map((t) => t.value);
   const allTypesCount = types.find((t) => t.value === "all")?.count ?? 0;
 
   // Undo for the one mistake that hurts: a plain click, "All", Clear, or
@@ -1650,9 +1688,17 @@ export function FilterSidebar({
     markAllReadBusy,
     onForceSync: rowForceSync,
     onCopied: rowCopied,
+    splitResolved,
     pointer: repoPointer,
     keys: repoKeys,
   };
+  const totalMainCount = repos.reduce((n, r) => n + r.main, 0);
+  const totalResolvedCount = splitResolved
+    ? repos.reduce((n, r) => n + Math.min(r.main, r.resolved ?? 0), 0)
+    : 0;
+  const totalAllReposBadge = splitResolved
+    ? Math.max(0, totalMainCount - totalResolvedCount)
+    : totalMainCount;
 
   return (
     <div
@@ -1674,59 +1720,6 @@ export function FilterSidebar({
         restore(entry);
       }}
     >
-      <section aria-label="Type filters">
-        <SectionHeader
-          label="Filters"
-          summary={activeTypeLabel}
-          collapsed={collapsed.types}
-          ariaName="type filters"
-          onToggle={() => toggle("types")}
-          list="types"
-        />
-        <SelectionBar
-          list="types"
-          count={activeTypeList.length}
-          noun={["filter", "filters"]}
-          previewCount={typePreview?.count ?? null}
-          undo={typeUndo ? typeUndo.previous.length : null}
-          undoId={typeUndo?.id}
-          onUndo={() => typeUndo && restore(typeUndo)}
-          undoPaused={undoHeld}
-          onHoldChange={holdUndo}
-          onClear={() => typeSelection.replace([])}
-          clearLabel="Clear type filters"
-        />
-        {collapsed.types ? null : (
-          <div className="flex flex-col gap-0.5">
-            <AllRow
-              checked={activeTypeList.length === 0}
-              ariaLabel="Show all"
-              label="All"
-              count={allTypesCount}
-              onClick={() => typeSelection.replace([])}
-              list="types"
-              keys={typeKeys}
-            />
-            {typeRows.map((t) => (
-              <SelectableRow
-                key={t.value}
-                list="types"
-                id={t.value}
-                name={t.label}
-                ariaLabel={`Filter by ${t.label}`}
-                selected={activeTypeSet.has(t.value)}
-                onGesture={typeSelection.apply}
-                preview={rowPreview(typePreview, t.value)}
-                pointer={typePointer}
-                keys={typeKeys}
-                trailing={<Badge variant="muted">{t.count}</Badge>}
-              >
-                {t.label}
-              </SelectableRow>
-            ))}
-          </div>
-        )}
-      </section>
       <section aria-label="Repository filters">
         <SectionHeader
           label="Repositories"
@@ -1821,7 +1814,14 @@ export function FilterSidebar({
               checked={activeRepoList.length === 0}
               ariaLabel="Show all repositories"
               label="All repositories"
-              count={repos.reduce((n, r) => n + r.main, 0)}
+              count={totalAllReposBadge}
+              secondaryCount={
+                totalResolvedCount > 0 ? (
+                  <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                    +{totalResolvedCount} fyi
+                  </span>
+                ) : undefined
+              }
               onClick={() => repoSelection.replace([])}
               list="repos"
               keys={repoKeys}
@@ -1906,6 +1906,68 @@ export function FilterSidebar({
           )}
         </section>
       ) : null}
+      <section aria-label="Type filters">
+        <SectionHeader
+          label="Filters"
+          summary={activeTypeLabel}
+          collapsed={collapsed.types}
+          ariaName="type filters"
+          onToggle={() => toggle("types")}
+          list="types"
+        />
+        <SelectionBar
+          list="types"
+          count={activeTypeList.length}
+          noun={["filter", "filters"]}
+          previewCount={typePreview?.count ?? null}
+          undo={typeUndo ? typeUndo.previous.length : null}
+          undoId={typeUndo?.id}
+          onUndo={() => typeUndo && restore(typeUndo)}
+          undoPaused={undoHeld}
+          onHoldChange={holdUndo}
+          onClear={() => typeSelection.replace([])}
+          clearLabel="Clear type filters"
+        />
+        {collapsed.types ? null : (
+          <div className="flex flex-col gap-0.5">
+            <AllRow
+              checked={activeTypeList.length === 0}
+              ariaLabel="Show all"
+              label="All"
+              count={allTypesCount}
+              onClick={() => typeSelection.replace([])}
+              list="types"
+              keys={typeKeys}
+            />
+            {visibleTypeRows.map((t) => (
+              <SelectableRow
+                key={t.value}
+                list="types"
+                id={t.value}
+                name={t.label}
+                ariaLabel={`Filter by ${t.label}`}
+                selected={activeTypeSet.has(t.value)}
+                onGesture={typeSelection.apply}
+                preview={rowPreview(typePreview, t.value)}
+                pointer={typePointer}
+                keys={typeKeys}
+                trailing={<Badge variant="muted">{t.count}</Badge>}
+              >
+                {t.label}
+              </SelectableRow>
+            ))}
+            {hiddenTypeCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => setShowEmptyTypes((prev) => !prev)}
+                className="mt-0.5 cursor-pointer rounded-md px-3 py-1.5 text-left text-xs text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {showEmptyTypes ? "Hide empty" : `Show ${hiddenTypeCount} empty`}
+              </button>
+            ) : null}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

@@ -7,6 +7,7 @@ export interface ShortcutDef {
 
 export const SHORTCUTS: ShortcutDef[] = [
   { key: "j / k", label: "Move down / up", description: "Move focus between rows, or to the next / previous thread when details are open", group: "Navigate" },
+  { key: "n / p", label: "Next / prev repo", description: "Jump to the next or previous repository with open items", group: "Navigate" },
   { key: "[ / ]", label: "Prev / next in details", description: "Jump to the previous / next thread while details are open", group: "Navigate" },
   { key: "o", label: "Open", description: "Open the focused thread in a new tab", group: "Navigate" },
   { key: "Ctrl / Cmd + click", label: "Add filters", description: "In the filter sidebar, click shows only that row, Ctrl/Cmd+click or the checkbox adds or removes it, Shift+click selects a range; right-click a selected repo to act on all selected", group: "Navigate" },
@@ -18,6 +19,7 @@ export const SHORTCUTS: ShortcutDef[] = [
   { key: "Shift+D", label: "Details", description: "Open the focused thread details in the side panel", group: "Navigate" },
   { key: "x / Space", label: "Select", description: "Toggle the focused row", group: "Triage" },
   { key: "d", label: "Done", description: "Mark selection done (or the focused row)", group: "Triage" },
+  { key: "w", label: "Clear resolved", description: "Clear the Resolved & FYI tray (with 10-second Undo)", group: "Triage" },
   { key: "Shift+U", label: "Unsubscribe", description: "Unsubscribe selection (or the focused row), with confirmation", group: "Triage" },
   { key: "u", label: "Unread", description: "Mark selection unread (or the focused row)", group: "Triage" },
   { key: "r", label: "Read", description: "Mark selection read (or the focused row)", group: "Triage" },
