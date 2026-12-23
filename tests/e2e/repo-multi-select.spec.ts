@@ -199,4 +199,54 @@ test.describe("sidebar multi-select", () => {
     await expect(page).toHaveURL(/repo=acme--web/);
     await expect(page).toHaveURL(/repo=acme--api/);
   });
+
+  test("mark-done confirmation defaults to OK so Escape cancels and Enter confirms", async ({
+    page,
+  }) => {
+    await page.goto("/");
+
+    const sidebar = page.locator('section[aria-label="Repository filters"]');
+    await sidebar.getByRole("button", { name: "Filter by acme/web" }).click();
+    await sidebar
+      .getByRole("button", { name: "Filter by acme/mobile" })
+      .click({ modifiers: ["Shift"] });
+    await expect(sidebar.getByRole("status").first()).toHaveText(/3 selected/);
+    await expect(inboxRows(page)).toHaveCount(30);
+
+    await sidebar
+      .getByRole("button", { name: "Filter by acme/api" })
+      .click({ button: "right" });
+    const menu = page.getByRole("menu", { name: "Actions for 3 repositories" });
+    await menu.getByRole("menuitem", { name: /^Mark all as done/ }).click();
+
+    const confirm = page.getByRole("alertdialog", { name: "Mark 30 as done?" });
+    await expect(confirm).toBeVisible();
+    await expect(confirm.getByRole("button", { name: "Mark 30 done" })).toBeFocused();
+
+    await page.keyboard.press("Escape");
+    await expect(confirm).toHaveCount(0);
+    await expect(inboxRows(page)).toHaveCount(30);
+
+    await sidebar
+      .getByRole("button", { name: "Filter by acme/api" })
+      .click({ button: "right" });
+    await page
+      .getByRole("menu", { name: "Actions for 3 repositories" })
+      .getByRole("menuitem", { name: /^Mark all as done/ })
+      .click();
+
+    const retry = page.getByRole("alertdialog", { name: "Mark 30 as done?" });
+    await expect(retry).toBeVisible();
+    await expect(retry.getByRole("button", { name: "Mark 30 done" })).toBeFocused();
+
+    const answered = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/notifications/bulk") &&
+        response.request().method() === "POST"
+    );
+    await page.keyboard.press("Enter");
+    await expect(retry).toHaveCount(0);
+    expect((await answered).status()).toBe(200);
+    await expect(inboxRows(page)).toHaveCount(0);
+  });
 });

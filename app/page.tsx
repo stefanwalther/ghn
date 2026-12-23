@@ -1419,6 +1419,43 @@ function InboxView() {
   // current without removing and re-adding the listener on every render.
   const keyHandlerRef = React.useRef<(e: KeyboardEvent) => void>(() => {});
 
+  function confirmPendingDone(target: NonNullable<typeof confirmDone>) {
+    setConfirmDone(null);
+    void markRepoDone(target.repositoryIds, {
+      confirmed: true,
+      scope: target.scope,
+    });
+  }
+
+  function confirmPendingBulk(target: NonNullable<typeof confirmBulk>) {
+    setConfirmBulk(null);
+    void apply(target.action, target.ids, { confirmed: true });
+  }
+
+  function isConfirmDialogEnterFallback(e: KeyboardEvent): boolean {
+    if (
+      e.key !== "Enter" ||
+      e.defaultPrevented ||
+      e.repeat ||
+      e.isComposing ||
+      e.metaKey ||
+      e.ctrlKey ||
+      e.altKey ||
+      e.shiftKey ||
+      useUIStore.getState().paletteOpen
+    ) {
+      return false;
+    }
+    const dialog = confirmDialogRef.current;
+    const target = e.target instanceof Element ? e.target : null;
+    // Let any focused button inside the dialog (including Cancel) handle
+    // Enter natively so Tab-to-Cancel still cancels.
+    if (dialog && target && dialog.contains(target) && target.closest("button")) {
+      return false;
+    }
+    return true;
+  }
+
   React.useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") {
@@ -1450,8 +1487,20 @@ function InboxView() {
       // triage keys never act behind it.
       if (useUIStore.getState().helpOpen || hasOpenOverlay()) return;
       if (confirmUnsub) return;
-      if (confirmDone) return;
-      if (confirmBulk) return;
+      if (confirmDone) {
+        if (isConfirmDialogEnterFallback(e)) {
+          e.preventDefault();
+          confirmPendingDone(confirmDone);
+        }
+        return;
+      }
+      if (confirmBulk) {
+        if (isConfirmDialogEnterFallback(e)) {
+          e.preventDefault();
+          confirmPendingBulk(confirmBulk);
+        }
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const drawerOpen = drawerItem !== null;
       const activeId = drawerOpen ? drawerItem.id : focusIdx !== null ? items[focusIdx]?.id : undefined;
@@ -1893,10 +1942,12 @@ function InboxView() {
               undone from here.
             </p>
             <div className="mt-4 flex items-center justify-end gap-2">
-              <Button variant="ghost" data-autofocus onClick={() => setConfirmUnsub(null)}>
+              <Button type="button" variant="ghost" data-autofocus onClick={() => setConfirmUnsub(null)}>
                 Cancel
               </Button>
               <Button
+                type="button"
+                className="focus-visible:ring-offset-2 focus-visible:ring-offset-card"
                 onClick={() => {
                   const targets = confirmUnsub;
                   setConfirmUnsub(null);
@@ -1934,18 +1985,14 @@ function InboxView() {
               usable while it syncs. Restore from the Done view if needed.
             </p>
             <div className="mt-4 flex items-center justify-end gap-2">
-              <Button variant="ghost" data-autofocus onClick={() => setConfirmDone(null)}>
+              <Button type="button" variant="ghost" onClick={() => setConfirmDone(null)}>
                 Cancel
               </Button>
               <Button
-                onClick={() => {
-                  const target = confirmDone;
-                  setConfirmDone(null);
-                  void markRepoDone(target.repositoryIds, {
-                    confirmed: true,
-                    scope: target.scope,
-                  });
-                }}
+                type="button"
+                data-autofocus
+                className="focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+                onClick={() => confirmPendingDone(confirmDone)}
               >
                 Mark {confirmDone.total} done
               </Button>
@@ -1972,15 +2019,14 @@ function InboxView() {
               needed.
             </p>
             <div className="mt-4 flex items-center justify-end gap-2">
-              <Button variant="ghost" data-autofocus onClick={() => setConfirmBulk(null)}>
+              <Button type="button" variant="ghost" onClick={() => setConfirmBulk(null)}>
                 Cancel
               </Button>
               <Button
-                onClick={() => {
-                  const target = confirmBulk;
-                  setConfirmBulk(null);
-                  void apply(target.action, target.ids, { confirmed: true });
-                }}
+                type="button"
+                data-autofocus
+                className="focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+                onClick={() => confirmPendingBulk(confirmBulk)}
               >
                 Mark {confirmBulk.ids.length} done
               </Button>

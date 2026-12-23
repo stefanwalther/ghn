@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { renderWithQuery } from "./support/render-with-query";
 import { resetUIStore, useUIStore } from "@/lib/ui-store";
 import { queryKeys } from "@/lib/query-keys";
@@ -2162,6 +2163,308 @@ describe("repo-wide inbox actions", () => {
     expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
 
     fireEvent.click(screen.getByRole("button", { name: "Mark 30 done" }));
+
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+    const [, init] = callsTo(fetchMock, "/api/notifications/bulk")[0]!;
+    const body = JSON.parse(String(init?.body)) as { ids: string[]; action: string };
+    expect(body.action).toBe("done");
+    expect(body.ids).toHaveLength(30);
+  });
+
+  test("repo mark-done confirmation focuses the OK button so Enter confirms and Escape cancels", async () => {
+    const user = userEvent.setup();
+    const fetchMock = installFetch({
+      notifications: {
+        ...notificationsPayload,
+        facets: {
+          types: notificationsPayload.facets.types,
+          repos: [
+            {
+              id: "acme--web",
+              fullName: "acme/web",
+              main: 1,
+              quiet: 29,
+              isSnoozed: false,
+            },
+            {
+              id: "acme--api",
+              fullName: "acme/api",
+              main: 1,
+              quiet: 0,
+              isSnoozed: false,
+            },
+          ],
+        },
+      },
+    });
+    const orig = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/notifications/bulk")) {
+        return Response.json({
+          updated: 30,
+          action: "done",
+          remote: "background",
+          queued: 30,
+        });
+      }
+      return orig(input, init);
+    });
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    openRepoMenu();
+    await user.click(screen.getByRole("menuitem", { name: "Mark all as done (30)" }));
+
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+    const confirmBtn = within(dialog).getByRole("button", { name: "Mark 30 done" });
+    await waitFor(() => {
+      expect(confirmBtn).toHaveFocus();
+    });
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+
+    openRepoMenu();
+    await user.click(screen.getByRole("menuitem", { name: "Mark all as done (30)" }));
+    const retryDialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+    const retryConfirm = within(retryDialog).getByRole("button", { name: "Mark 30 done" });
+    await waitFor(() => {
+      expect(retryConfirm).toHaveFocus();
+    });
+
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+    const [, init] = callsTo(fetchMock, "/api/notifications/bulk")[0]!;
+    expect(JSON.parse(String(init?.body))).toEqual({
+      repositoryIds: ["acme--web"],
+      action: "done",
+      states: ["unread"],
+    });
+  });
+
+  test("repo mark-done confirmation still cancels when focus moves to Cancel before Enter", async () => {
+    const user = userEvent.setup();
+    const fetchMock = installFetch({
+      notifications: {
+        ...notificationsPayload,
+        facets: {
+          types: notificationsPayload.facets.types,
+          repos: [
+            {
+              id: "acme--web",
+              fullName: "acme/web",
+              main: 1,
+              quiet: 29,
+              isSnoozed: false,
+            },
+          ],
+        },
+      },
+    });
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    openRepoMenu();
+    await user.click(screen.getByRole("menuitem", { name: "Mark all as done (30)" }));
+
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+    const confirmBtn = within(dialog).getByRole("button", { name: "Mark 30 done" });
+    const cancelBtn = within(dialog).getByRole("button", { name: "Cancel" });
+    await waitFor(() => {
+      expect(confirmBtn).toHaveFocus();
+    });
+
+    await user.tab();
+    expect(cancelBtn).toHaveFocus();
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+  });
+
+  test("repo mark-done confirmation confirms on Enter when focus leaves the buttons", async () => {
+    const user = userEvent.setup();
+    const fetchMock = installFetch({
+      notifications: {
+        ...notificationsPayload,
+        facets: {
+          types: notificationsPayload.facets.types,
+          repos: [
+            {
+              id: "acme--web",
+              fullName: "acme/web",
+              main: 1,
+              quiet: 29,
+              isSnoozed: false,
+            },
+          ],
+        },
+      },
+    });
+    const orig = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/notifications/bulk")) {
+        return Response.json({
+          updated: 30,
+          action: "done",
+          remote: "background",
+          queued: 30,
+        });
+      }
+      return orig(input, init);
+    });
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    openRepoMenu();
+    await user.click(screen.getByRole("menuitem", { name: "Mark all as done (30)" }));
+
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+    const confirmBtn = within(dialog).getByRole("button", { name: "Mark 30 done" });
+    await waitFor(() => {
+      expect(confirmBtn).toHaveFocus();
+    });
+
+    // Clicking non-interactive dialog copy drops button focus; modified or other
+    // keys stay ignored while plain Enter still confirms.
+    await user.click(within(dialog).getByText("Mark 30 as done?"));
+    await user.keyboard("d");
+    await user.keyboard("{Shift>}{Enter}{/Shift}");
+    expect(screen.getByRole("alertdialog", { name: /Mark 30 as done/ })).toBeInTheDocument();
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+  });
+
+  test("opening repo mark-done with keyboard Enter waits for a second Enter to confirm", async () => {
+    const user = userEvent.setup();
+    const fetchMock = installFetch({
+      notifications: {
+        ...notificationsPayload,
+        facets: {
+          types: notificationsPayload.facets.types,
+          repos: [
+            {
+              id: "acme--web",
+              fullName: "acme/web",
+              main: 1,
+              quiet: 29,
+              isSnoozed: false,
+            },
+          ],
+        },
+      },
+    });
+    const orig = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/notifications/bulk")) {
+        return Response.json({
+          updated: 30,
+          action: "done",
+          remote: "background",
+          queued: 30,
+        });
+      }
+      return orig(input, init);
+    });
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    openRepoMenu();
+    const menuItem = screen.getByRole("menuitem", { name: "Mark all as done (30)" });
+    menuItem.focus();
+    await user.keyboard("{Enter}");
+
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+    await waitFor(() => {
+      expect(within(dialog).getByRole("button", { name: "Mark 30 done" })).toHaveFocus();
+    });
+
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+  });
+
+  test("large selection mark-done confirmation defaults to OK while unsubscribe keeps Cancel", async () => {
+    const user = userEvent.setup();
+    const manyItems = Array.from({ length: 30 }, (_, i) => ({
+      ...firstItem,
+      id: `sel_${i}`,
+      subject: `Bulk item ${i}`,
+    }));
+    const fetchMock = installFetch({
+      notifications: {
+        ...notificationsPayload,
+        mainFlow: manyItems,
+        facets: {
+          types: notificationsPayload.facets.types,
+          repos: [
+            {
+              id: "acme--web",
+              fullName: "acme/web",
+              main: 30,
+              quiet: 0,
+              isSnoozed: false,
+            },
+          ],
+        },
+      },
+    });
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Bulk item 0");
+
+    await user.click(screen.getByRole("checkbox", { name: "Select all visible" }));
+    await user.click(screen.getByRole("button", { name: "Unsubscribe" }));
+    const unsubDialog = await screen.findByRole("alertdialog", { name: /Unsubscribe from/ });
+    await waitFor(() => {
+      expect(within(unsubDialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    });
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    const bulkDialog = await screen.findByRole("alertdialog", { name: /Mark 30 selected as done/ });
+    await waitFor(() => {
+      expect(within(bulkDialog).getByRole("button", { name: "Mark 30 done" })).toHaveFocus();
+    });
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    const retryBulk = await screen.findByRole("alertdialog", { name: /Mark 30 selected as done/ });
+    await waitFor(() => {
+      expect(within(retryBulk).getByRole("button", { name: "Mark 30 done" })).toHaveFocus();
+    });
+    // Also confirm the fallback path when button focus is dropped.
+    await user.click(within(retryBulk).getByText("Mark 30 selected as done?"));
+    await user.keyboard("{Enter}");
 
     await waitFor(() => {
       expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
