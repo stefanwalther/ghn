@@ -161,6 +161,28 @@ describe("pull enrichment on GET /api/thread", () => {
     expect(payload.pull.reviewVerdict).toBe("changes_requested");
     expect(payload.pull.changesRequested).toBe(1);
   });
+
+  test("review pagination reads later pages before computing the verdict", async () => {
+    const reviews = [
+      { user: { login: "lead" }, state: "CHANGES_REQUESTED" },
+      ...Array.from({ length: 99 }, (_, idx) => ({
+        user: { login: `commenter-${idx}` },
+        state: "COMMENTED",
+      })),
+      { user: { login: "lead" }, state: "APPROVED" },
+    ];
+    standIn.setReviews(reviews);
+    const { GET } = await import("@/app/api/thread/route");
+    const res = await GET(new Request("http://localhost/api/thread?id=n_001"));
+    const payload = (await res.json()) as { pull: Record<string, unknown> };
+    expect(payload.pull.reviewVerdict).toBe("approved");
+    expect(payload.pull.approvals).toBe(1);
+    expect(payload.pull.changesRequested).toBe(0);
+    const reviewRequests = standIn.requests.filter((r) =>
+      r.path.startsWith("/repos/acme/web/pulls/1/reviews")
+    );
+    expect(reviewRequests).toHaveLength(2);
+  });
 });
 
 describe("POST /api/thread/actions", () => {

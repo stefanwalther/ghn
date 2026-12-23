@@ -399,7 +399,20 @@ export async function startGitHubStandIn(
           /^\/repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/reviews$/
         );
         if (reviewsMatch && method === "GET") {
-          reply(200, reviewsPayload);
+          const page = Number.parseInt(url.searchParams.get("page") ?? "1", 10);
+          const requestedPerPage = Number.parseInt(
+            url.searchParams.get("per_page") ?? "30",
+            10
+          );
+          const pageSize =
+            Number.isFinite(requestedPerPage) && requestedPerPage > 0 ? requestedPerPage : 30;
+          const start = (page - 1) * pageSize;
+          const slice = reviewsPayload.slice(start, start + pageSize);
+          const hasMore = start + pageSize < reviewsPayload.length;
+          const link = hasMore
+            ? `<http://${host}${path}?per_page=${pageSize}&page=${page + 1}>; rel="next"`
+            : undefined;
+          reply(200, slice, link ? { link } : undefined);
           return;
         }
 

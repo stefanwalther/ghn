@@ -1060,36 +1060,49 @@ export async function fetchPullRequestExtra(
     let approvals = 0;
     let changesRequested = 0;
     try {
-      const reviewsRes = await fetch(`${apiUrl}/reviews`, { headers });
-      if (reviewsRes.ok) {
-        const reviews = (await reviewsRes.json()) as Array<{
+      const reviews: Array<{ user?: unknown; state?: unknown }> = [];
+      let reviewsUrl: string | null = `${apiUrl}/reviews?per_page=100`;
+      let reviewsComplete = true;
+      for (let page = 0; page < 10 && reviewsUrl; page++) {
+        const reviewsRes = await fetch(reviewsUrl, { headers });
+        if (!reviewsRes.ok) {
+          reviewsComplete = false;
+          break;
+        }
+        const pageItems = (await reviewsRes.json()) as Array<{
           user?: unknown;
           state?: unknown;
         }>;
-        if (Array.isArray(reviews) && reviews.length > 0) {
-          const latestByUser = new Map<string, string>();
-          for (const review of reviews) {
-            const login = (review.user as { login?: unknown } | null | undefined)?.login;
-            const state = typeof review.state === "string" ? review.state : "";
-            if (typeof login !== "string" || !login) continue;
-            if (state === "APPROVED" || state === "CHANGES_REQUESTED") {
-              latestByUser.set(login, state);
-            } else if (!latestByUser.has(login)) {
-              latestByUser.set(login, "COMMENTED");
-            }
-          }
-          const states = [...latestByUser.values()];
-          approvals = states.filter((s) => s === "APPROVED").length;
-          changesRequested = states.filter((s) => s === "CHANGES_REQUESTED").length;
-          reviewVerdict =
-            changesRequested > 0
-              ? "changes_requested"
-              : approvals > 0
-                ? "approved"
-                : states.length > 0
-                  ? "pending"
-                  : "none";
+        if (!Array.isArray(pageItems)) {
+          reviewsComplete = false;
+          break;
         }
+        reviews.push(...pageItems);
+        reviewsUrl = nextPageUrl(reviewsRes.headers.get("link"));
+      }
+      if (reviewsComplete && reviews.length > 0) {
+        const latestByUser = new Map<string, string>();
+        for (const review of reviews) {
+          const login = (review.user as { login?: unknown } | null | undefined)?.login;
+          const state = typeof review.state === "string" ? review.state : "";
+          if (typeof login !== "string" || !login) continue;
+          if (state === "APPROVED" || state === "CHANGES_REQUESTED") {
+            latestByUser.set(login, state);
+          } else if (!latestByUser.has(login)) {
+            latestByUser.set(login, "COMMENTED");
+          }
+        }
+        const states = [...latestByUser.values()];
+        approvals = states.filter((s) => s === "APPROVED").length;
+        changesRequested = states.filter((s) => s === "CHANGES_REQUESTED").length;
+        reviewVerdict =
+          changesRequested > 0
+            ? "changes_requested"
+            : approvals > 0
+              ? "approved"
+              : states.length > 0
+                ? "pending"
+                : "none";
       }
     } catch {
       // Reviews are advisory; the pull payload below still stands on its own.
