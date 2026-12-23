@@ -102,6 +102,11 @@ describe("PullRequestActions", () => {
     renderWithQuery(<PullRequestActions {...baseProps} repoSettings={settingsSquash} />);
     fireEvent.click(screen.getByRole("button", { name: "More pull request actions" }));
     const menu = await screen.findByRole("menu");
+    let ancestor: HTMLElement | null = menu.parentElement;
+    while (ancestor) {
+      expect(ancestor.className).not.toContain("overflow-hidden");
+      ancestor = ancestor.parentElement;
+    }
     const merge = within(menu).getByRole("menuitem", { name: /Merge Disabled in this repo's settings/ });
     expect(merge).toHaveAttribute("disabled");
     expect(within(menu).getByRole("menuitem", { name: "Squash and merge" })).not.toHaveAttribute("disabled");

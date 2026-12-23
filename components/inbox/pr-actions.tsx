@@ -358,13 +358,13 @@ export function PullRequestActions({
     >
       <div className="flex flex-col gap-2">
         <h3 className="text-xs font-medium text-muted-foreground">GitHub</h3>
-        <div className="inline-flex items-stretch self-start overflow-hidden rounded-md" role="group" aria-label="Pull request actions">
+        <div className="inline-flex items-stretch self-start rounded-md" role="group" aria-label="Pull request actions">
           <Button
             size="sm"
             disabled={primaryDisabled}
             aria-live="polite"
             onClick={pressPrimary}
-            className="rounded-none border-0"
+            className="rounded-l-md rounded-r-none border-0"
           >
             {mutation.isPending
               ? "Working…"
@@ -387,7 +387,7 @@ export function PullRequestActions({
                 setMenuOpen((open) => !open);
                 setArmedMenu(null);
               }}
-              className="rounded-none border-0 px-2"
+              className="rounded-l-none rounded-r-md border-0 px-2"
             >
               <ChevronDown className="h-4 w-4" aria-hidden />
             </Button>
