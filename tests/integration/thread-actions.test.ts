@@ -312,6 +312,17 @@ describe("POST /api/thread/actions", () => {
     expect(del?.method).toBe("DELETE");
   });
 
+  test("delete branch returns failure on HTTP 422", async () => {
+    standIn.setScenario("/repos/acme/web/git/refs/heads/fix-login", {
+      status: 422,
+      body: { message: "Reference cannot be deleted" },
+    });
+    const { status, body } = await postAction({ id: "n_001", action: "delete_branch" });
+    expect(status).toBe(502);
+    expect(body.ok).toBe(false);
+    expect(body.message).toBe("Reference cannot be deleted");
+  });
+
   test("a rejected state update surfaces as a failure", async () => {
     standIn.setScenario("/repos/acme/web/pulls/1", { status: 500, body: {} });
     const { status, body } = await postAction({ id: "n_001", action: "close" });

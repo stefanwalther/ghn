@@ -1270,8 +1270,15 @@ export async function deleteBranch(
       `${apiBase()}/repos/${input.owner}/${input.repo}/git/refs/heads/${encodeURIComponent(input.branch)}`,
       { method: "DELETE", headers: baseHeaders(token) }
     );
-    if (res.ok || res.status === 422) return { ok: true };
-    return { ok: false, message: `Branch deletion failed (${res.status}).` };
+    if (res.ok) return { ok: true };
+    const payload = (await res.json().catch(() => null)) as { message?: unknown } | null;
+    return {
+      ok: false,
+      message:
+        typeof payload?.message === "string"
+          ? payload.message
+          : `Branch deletion failed (${res.status}).`,
+    };
   } catch {
     return { ok: false, message: "The branch deletion did not reach GitHub." };
   }
