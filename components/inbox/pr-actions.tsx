@@ -378,7 +378,12 @@ export function PullRequestActions({
     >
       <div className="flex flex-col gap-2">
         <h3 className="text-xs font-medium text-muted-foreground">GitHub</h3>
-        <div className="inline-flex items-stretch self-start rounded-md" role="group" aria-label="Pull request actions">
+        <div
+          className="relative inline-flex items-stretch self-start rounded-md"
+          role="group"
+          aria-label="Pull request actions"
+          ref={menuRef}
+        >
           <Button
             size="sm"
             disabled={primaryDisabled}
@@ -396,7 +401,7 @@ export function PullRequestActions({
             ) : null}
           </Button>
           <span aria-hidden="true" className="w-px shrink-0 bg-primary-foreground/25" />
-          <div className="relative flex items-stretch" ref={menuRef}>
+          <div className="flex items-stretch">
             <Button
               size="sm"
               disabled={mutation.isPending || entries.length === 0}
@@ -411,49 +416,49 @@ export function PullRequestActions({
             >
               <ChevronDown className="h-4 w-4" aria-hidden />
             </Button>
-            {menuOpen ? (
-              <div
-                role="menu"
-                aria-label="Pull request actions"
-                className="absolute right-0 z-20 mb-1 w-72 rounded-md border border-border bg-card p-1 text-card-foreground shadow-lg"
-                style={{ bottom: "100%" }}
-              >
-                {entries.map((entry) => {
-                  const disabled = Boolean(entry.disabledReason) || mutation.isPending;
-                  const armedNow = armedMenu === entry.key;
-                  return (
-                    <button
-                      key={entry.key}
-                      type="button"
-                      role="menuitem"
-                      disabled={disabled}
-                      title={entry.disabledReason}
-                      onClick={() => pressEntry(entry)}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-2 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-current"
-                    >
-                      {entry.key.startsWith("method-") &&
-                      control.kind === "merge" &&
-                      `method-${control.method}` === entry.key ? (
-                        <Check className="h-4 w-4 shrink-0" aria-hidden />
-                      ) : (
-                        <span className="w-4 shrink-0" aria-hidden />
-                      )}
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate">
-                          {armedNow ? `Confirm ${entry.label.toLowerCase()}?` : entry.label}
-                        </span>
-                        {entry.disabledReason ? (
-                          <span className="block truncate text-xs text-muted-foreground">
-                            {entry.disabledReason}
-                          </span>
-                        ) : null}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
           </div>
+          {menuOpen ? (
+            <div
+              role="menu"
+              aria-label="Pull request actions"
+              className="absolute left-0 z-20 mb-1 w-72 rounded-md border border-border bg-card p-1 text-card-foreground shadow-lg"
+              style={{ bottom: "100%", left: 0, maxWidth: "calc(100vw - 64px)" }}
+            >
+              {entries.map((entry) => {
+                const disabled = Boolean(entry.disabledReason) || mutation.isPending;
+                const armedNow = armedMenu === entry.key;
+                return (
+                  <button
+                    key={entry.key}
+                    type="button"
+                    role="menuitem"
+                    disabled={disabled}
+                    title={entry.disabledReason}
+                    onClick={() => pressEntry(entry)}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-2 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-current"
+                  >
+                    {entry.key.startsWith("method-") &&
+                    control.kind === "merge" &&
+                    `method-${control.method}` === entry.key ? (
+                      <Check className="h-4 w-4 shrink-0" aria-hidden />
+                    ) : (
+                      <span className="w-4 shrink-0" aria-hidden />
+                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate">
+                        {armedNow ? `Confirm ${entry.label.toLowerCase()}?` : entry.label}
+                      </span>
+                      {entry.disabledReason ? (
+                        <span className="block truncate text-xs text-muted-foreground">
+                          {entry.disabledReason}
+                        </span>
+                      ) : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
         </div>
         {allowed.length > 0 && isOpen ? (
           <p className="text-xs text-muted-foreground">

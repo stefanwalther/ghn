@@ -105,6 +105,9 @@ describe("PullRequestActions", () => {
     renderWithQuery(<PullRequestActions {...baseProps} repoSettings={settingsSquash} />);
     fireEvent.click(screen.getByRole("button", { name: "More pull request actions" }));
     const menu = await screen.findByRole("menu");
+    expect(menu.className).toContain("left-0");
+    expect(menu.className).not.toContain("right-0");
+    expect(menu.style.left).toBe("0px");
     let ancestor: HTMLElement | null = menu.parentElement;
     while (ancestor) {
       expect(ancestor.className).not.toContain("overflow-hidden");
