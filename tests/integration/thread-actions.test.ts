@@ -147,6 +147,13 @@ describe("pull enrichment on GET /api/thread", () => {
       allowAutoMerge: true,
       defaultBranch: "main",
     });
+    const pullFetches = standIn.requests.filter(
+      (r) => r.method === "GET" && r.path === "/repos/acme/web/pulls/1"
+    );
+    expect(pullFetches).toHaveLength(1);
+    expect(
+      standIn.requests.some((r) => r.path === `/repos/acme/web/commits/${SHA}/check-runs`)
+    ).toBe(true);
     expect(blocked).toEqual([]);
   });
 

@@ -109,7 +109,8 @@ export function PullRequestActions({
   const queryClient = useQueryClient();
   const [lastMethod, setLastMethod] = React.useState<PullMergeMethod | null>(null);
   const [menuOpen, setMenuOpen] = React.useState(false);
-  const [armed, setArmed] = React.useState(false);
+  const [armedHeadSha, setArmedHeadSha] = React.useState<string | null | undefined>(undefined);
+  const armed = armedHeadSha !== undefined;
   const [armedMenu, setArmedMenu] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<{ tone: "ok" | "err"; text: string } | null>(
     null
@@ -117,13 +118,25 @@ export function PullRequestActions({
   const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const menuRef = React.useRef<HTMLDivElement>(null);
 
+  const disarm = React.useCallback(() => {
+    setArmedHeadSha(undefined);
+    if (timer.current) {
+      clearTimeout(timer.current);
+      timer.current = null;
+    }
+  }, []);
+
   React.useEffect(() => {
     setLastMethod(loadLastMethod());
-    setArmed(false);
+    disarm();
     setArmedMenu(null);
     setMenuOpen(false);
     setNotice(null);
-  }, [itemId]);
+  }, [itemId, disarm]);
+
+  React.useEffect(() => {
+    disarm();
+  }, [pull?.headSha, disarm]);
 
   React.useEffect(
     () => () => {
@@ -290,14 +303,6 @@ export function PullRequestActions({
     });
   }
 
-  function disarm() {
-    setArmed(false);
-    if (timer.current) {
-      clearTimeout(timer.current);
-      timer.current = null;
-    }
-  }
-
   function fire(action: string, method?: PullMergeMethod, sha?: string) {
     disarm();
     setArmedMenu(null);
@@ -307,6 +312,8 @@ export function PullRequestActions({
 
   function pressPrimary() {
     if (mutation.isPending || primaryDisabled) return;
+    setMenuOpen(false);
+    setArmedMenu(null);
     if (control.kind === "resolve_conflicts") {
       window.open(sourceUrl, "_blank", "noopener,noreferrer");
       return;
@@ -325,12 +332,12 @@ export function PullRequestActions({
       return;
     }
     if (!armed) {
-      setArmed(true);
+      setArmedHeadSha(pull?.headSha ?? null);
       if (timer.current) clearTimeout(timer.current);
-      timer.current = setTimeout(() => setArmed(false), 3000);
+      timer.current = setTimeout(() => setArmedHeadSha(undefined), 3000);
       return;
     }
-    fire("merge", control.method, pull?.headSha ?? undefined);
+    fire("merge", control.method, armedHeadSha ?? undefined);
   }
 
   function pressEntry(entry: MenuEntry) {

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { eq } from "drizzle-orm";
 import { notifications } from "@/db/schema";
-import { fetchCheckSummary, fetchDependabotAlert, fetchPullRequestExtra, fetchRelease, fetchRepoMergeSettings, fetchSubjectContent, fetchThread, fetchThreadComments, fetchWorkflowRuns, getStoredToken, isReleaseApiUrl, parseBranchFromTitle, parseDependabotAlertCoords, parsePullCoords, parseRepoCoords, releaseApiUrlFromHtml, resolveSubjectHtmlUrl, subjectApiUrlFromHtml, subjectCommentsUrlFromHtml } from "@/lib/github";
+import { fetchCheckSummary, fetchDependabotAlert, fetchPullRequestSnapshot, fetchRelease, fetchRepoMergeSettings, fetchSubjectContent, fetchThread, fetchThreadComments, fetchWorkflowRuns, getStoredToken, isReleaseApiUrl, parseBranchFromTitle, parseDependabotAlertCoords, parsePullCoords, parseRepoCoords, releaseApiUrlFromHtml, resolveSubjectHtmlUrl, subjectApiUrlFromHtml, subjectCommentsUrlFromHtml } from "@/lib/github";
 
 export const dynamic = "force-dynamic";
 
@@ -106,23 +106,32 @@ export async function GET(request: Request) {
   if (!apiUrl) {
     return NextResponse.json({ error: "preview_unavailable" }, { status: 422 });
   }
-  const content = await fetchSubjectContent(token, apiUrl);
-  if (!content) {
-    return NextResponse.json({ error: "fetch_failed" }, { status: 502 });
-  }
   const commentsUrl = subjectCommentsUrlFromHtml(row.sourceUrl);
-  const comments = commentsUrl ? await fetchThreadComments(token, commentsUrl) : [];
   const coords = parsePullCoords(apiUrl);
-  const checks =
-    coords && content.headSha
-      ? await fetchCheckSummary(token, { ...coords, sha: content.headSha })
-      : null;
   if (!coords) {
-    return NextResponse.json({ ...content, comments, checks });
+    const content = await fetchSubjectContent(token, apiUrl);
+    if (!content) {
+      return NextResponse.json({ error: "fetch_failed" }, { status: 502 });
+    }
+    const comments = commentsUrl ? await fetchThreadComments(token, commentsUrl) : [];
+    return NextResponse.json({ ...content, comments, checks: null });
   }
-  const [extra, repoSettings] = await Promise.all([
-    fetchPullRequestExtra(token, apiUrl),
+  const [snapshot, comments, repoSettings] = await Promise.all([
+    fetchPullRequestSnapshot(token, apiUrl),
+    commentsUrl ? fetchThreadComments(token, commentsUrl) : Promise.resolve([]),
     fetchRepoMergeSettings(token, { owner: coords.owner, repo: coords.repo }),
   ]);
-  return NextResponse.json({ ...content, comments, checks, pull: extra, repoSettings });
+  if (!snapshot) {
+    return NextResponse.json({ error: "fetch_failed" }, { status: 502 });
+  }
+  const checks = snapshot.pull.headSha
+    ? await fetchCheckSummary(token, { ...coords, sha: snapshot.pull.headSha })
+    : null;
+  return NextResponse.json({
+    ...snapshot.content,
+    comments,
+    checks,
+    pull: snapshot.pull,
+    repoSettings,
+  });
 }

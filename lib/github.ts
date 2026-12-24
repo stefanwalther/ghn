@@ -626,6 +626,33 @@ export interface SubjectContent {
   headSha: string | null;
 }
 
+function parseSubjectContent(payload: {
+  title?: unknown;
+  body?: unknown;
+  state?: unknown;
+  user?: unknown;
+  html_url?: unknown;
+  draft?: unknown;
+  merged?: unknown;
+  head?: unknown;
+}): SubjectContent | null {
+  if (typeof payload.title !== "string" || typeof payload.html_url !== "string") {
+    return null;
+  }
+  const user = payload.user as { login?: unknown } | null | undefined;
+  const head = payload.head as { sha?: unknown } | null | undefined;
+  return {
+    title: payload.title,
+    body: typeof payload.body === "string" ? payload.body : null,
+    state: typeof payload.state === "string" ? payload.state : null,
+    authorLogin: typeof user?.login === "string" ? user.login : null,
+    htmlUrl: payload.html_url,
+    draft: typeof payload.draft === "boolean" ? payload.draft : null,
+    merged: typeof payload.merged === "boolean" ? payload.merged : null,
+    headSha: typeof head?.sha === "string" ? head.sha : null,
+  };
+}
+
 export async function fetchSubjectContent(
   token: string,
   apiUrl: string
@@ -643,21 +670,7 @@ export async function fetchSubjectContent(
       merged?: unknown;
       head?: unknown;
     };
-    if (typeof payload.title !== "string" || typeof payload.html_url !== "string") {
-      return null;
-    }
-    const user = payload.user as { login?: unknown } | null | undefined;
-    const head = payload.head as { sha?: unknown } | null | undefined;
-    return {
-      title: payload.title,
-      body: typeof payload.body === "string" ? payload.body : null,
-      state: typeof payload.state === "string" ? payload.state : null,
-      authorLogin: typeof user?.login === "string" ? user.login : null,
-      htmlUrl: payload.html_url,
-      draft: typeof payload.draft === "boolean" ? payload.draft : null,
-      merged: typeof payload.merged === "boolean" ? payload.merged : null,
-      headSha: typeof head?.sha === "string" ? head.sha : null,
-    };
+    return parseSubjectContent(payload);
   } catch {
     return null;
   }
@@ -1014,6 +1027,154 @@ function asStringList(value: unknown): string[] {
   return out;
 }
 
+interface RawPullPayload {
+  title?: unknown;
+  body?: unknown;
+  state?: unknown;
+  user?: unknown;
+  html_url?: unknown;
+  draft?: unknown;
+  merged?: unknown;
+  mergeable?: unknown;
+  mergeable_state?: unknown;
+  merged_by?: unknown;
+  merge_commit_sha?: unknown;
+  base?: unknown;
+  head?: unknown;
+  additions?: unknown;
+  deletions?: unknown;
+  changed_files?: unknown;
+  labels?: unknown;
+  node_id?: unknown;
+  requested_reviewers?: unknown;
+}
+
+async function buildPullRequestExtra(
+  payload: RawPullPayload,
+  headers: Record<string, string>,
+  apiUrl: string
+): Promise<PullRequestExtra> {
+  const base = payload.base as {
+    ref?: unknown;
+    sha?: unknown;
+    repo?: { full_name?: unknown } | null;
+  } | null | undefined;
+  const head = payload.head as {
+    ref?: unknown;
+    sha?: unknown;
+    label?: unknown;
+    repo?: { full_name?: unknown } | null;
+  } | null | undefined;
+  const labels = Array.isArray(payload.labels)
+    ? payload.labels.flatMap((l) =>
+        typeof (l as { name?: unknown }).name === "string"
+          ? [(l as { name: string }).name]
+          : []
+      )
+    : [];
+  const headRef = typeof head?.ref === "string" ? head.ref : null;
+
+  let reviewVerdict: PullReviewVerdict = "none";
+  let approvals = 0;
+  let changesRequested = 0;
+  try {
+    const reviews: Array<{ user?: unknown; state?: unknown }> = [];
+    let reviewsUrl: string | null = `${apiUrl}/reviews?per_page=100`;
+    let reviewsComplete = true;
+    for (let page = 0; page < 10 && reviewsUrl; page++) {
+      const reviewsRes = await fetch(reviewsUrl, { headers });
+      if (!reviewsRes.ok) {
+        reviewsComplete = false;
+        break;
+      }
+      const pageItems = (await reviewsRes.json()) as Array<{
+        user?: unknown;
+        state?: unknown;
+      }>;
+      if (!Array.isArray(pageItems)) {
+        reviewsComplete = false;
+        break;
+      }
+      reviews.push(...pageItems);
+      reviewsUrl = nextPageUrl(reviewsRes.headers.get("link"));
+    }
+    if (reviewsComplete && reviews.length > 0) {
+      const latestByUser = new Map<string, string>();
+      for (const review of reviews) {
+        const login = (review.user as { login?: unknown } | null | undefined)?.login;
+        const state = typeof review.state === "string" ? review.state : "";
+        if (typeof login !== "string" || !login) continue;
+        if (state === "APPROVED" || state === "CHANGES_REQUESTED") {
+          latestByUser.set(login, state);
+        } else if (!latestByUser.has(login)) {
+          latestByUser.set(login, "COMMENTED");
+        }
+      }
+      const states = [...latestByUser.values()];
+      approvals = states.filter((s) => s === "APPROVED").length;
+      changesRequested = states.filter((s) => s === "CHANGES_REQUESTED").length;
+      reviewVerdict =
+        changesRequested > 0
+          ? "changes_requested"
+          : approvals > 0
+            ? "approved"
+            : states.length > 0
+              ? "pending"
+              : "none";
+    }
+  } catch {
+    // Reviews are advisory; the pull payload below still stands on its own.
+  }
+
+  return {
+    mergeable: typeof payload.mergeable === "boolean" ? payload.mergeable : null,
+    mergeableState:
+      typeof payload.mergeable_state === "string" ? payload.mergeable_state : null,
+    mergedByLogin:
+      typeof (payload.merged_by as { login?: unknown } | null | undefined)?.login ===
+      "string"
+        ? (payload.merged_by as { login: string }).login
+        : null,
+    mergeCommitSha:
+      typeof payload.merge_commit_sha === "string" ? payload.merge_commit_sha : null,
+    baseRef: typeof base?.ref === "string" ? base.ref : null,
+    baseSha: typeof base?.sha === "string" ? base.sha : null,
+    baseRepoFullName:
+      typeof base?.repo?.full_name === "string" ? base.repo.full_name : null,
+    headRef,
+    headSha: typeof head?.sha === "string" ? head.sha : null,
+    headRepoFullName:
+      typeof head?.repo?.full_name === "string" ? head.repo.full_name : null,
+    additions: typeof payload.additions === "number" ? payload.additions : null,
+    deletions: typeof payload.deletions === "number" ? payload.deletions : null,
+    changedFiles: typeof payload.changed_files === "number" ? payload.changed_files : null,
+    labels,
+    nodeId: typeof payload.node_id === "string" ? payload.node_id : null,
+    reviewVerdict,
+    approvals,
+    changesRequested,
+    requestedReviewers: asStringList(payload.requested_reviewers),
+  };
+}
+
+export async function fetchPullRequestSnapshot(
+  token: string,
+  apiUrl: string
+): Promise<{ content: SubjectContent; pull: PullRequestExtra } | null> {
+  try {
+    const headers = baseHeaders(token);
+    const res = await fetch(apiUrl, { headers });
+    if (!res.ok) return null;
+    const payload = (await res.json()) as RawPullPayload;
+    const content = parseSubjectContent(payload);
+    if (!content) return null;
+    const pull = await buildPullRequestExtra(payload, headers, apiUrl);
+    return { content, pull };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchPullRequestExtra(
   token: string,
   apiUrl: string
@@ -1022,121 +1183,8 @@ export async function fetchPullRequestExtra(
     const headers = baseHeaders(token);
     const res = await fetch(apiUrl, { headers });
     if (!res.ok) return null;
-    const payload = (await res.json()) as {
-      mergeable?: unknown;
-      mergeable_state?: unknown;
-      merged_by?: unknown;
-      merge_commit_sha?: unknown;
-      base?: unknown;
-      head?: unknown;
-      additions?: unknown;
-      deletions?: unknown;
-      changed_files?: unknown;
-      labels?: unknown;
-      node_id?: unknown;
-      requested_reviewers?: unknown;
-    };
-    const base = payload.base as {
-      ref?: unknown;
-      sha?: unknown;
-      repo?: { full_name?: unknown } | null;
-    } | null | undefined;
-    const head = payload.head as {
-      ref?: unknown;
-      sha?: unknown;
-      label?: unknown;
-      repo?: { full_name?: unknown } | null;
-    } | null | undefined;
-    const labels = Array.isArray(payload.labels)
-      ? payload.labels.flatMap((l) =>
-          typeof (l as { name?: unknown }).name === "string"
-            ? [(l as { name: string }).name]
-            : []
-        )
-      : [];
-    const headRef = typeof head?.ref === "string" ? head.ref : null;
-
-    let reviewVerdict: PullReviewVerdict = "none";
-    let approvals = 0;
-    let changesRequested = 0;
-    try {
-      const reviews: Array<{ user?: unknown; state?: unknown }> = [];
-      let reviewsUrl: string | null = `${apiUrl}/reviews?per_page=100`;
-      let reviewsComplete = true;
-      for (let page = 0; page < 10 && reviewsUrl; page++) {
-        const reviewsRes = await fetch(reviewsUrl, { headers });
-        if (!reviewsRes.ok) {
-          reviewsComplete = false;
-          break;
-        }
-        const pageItems = (await reviewsRes.json()) as Array<{
-          user?: unknown;
-          state?: unknown;
-        }>;
-        if (!Array.isArray(pageItems)) {
-          reviewsComplete = false;
-          break;
-        }
-        reviews.push(...pageItems);
-        reviewsUrl = nextPageUrl(reviewsRes.headers.get("link"));
-      }
-      if (reviewsComplete && reviews.length > 0) {
-        const latestByUser = new Map<string, string>();
-        for (const review of reviews) {
-          const login = (review.user as { login?: unknown } | null | undefined)?.login;
-          const state = typeof review.state === "string" ? review.state : "";
-          if (typeof login !== "string" || !login) continue;
-          if (state === "APPROVED" || state === "CHANGES_REQUESTED") {
-            latestByUser.set(login, state);
-          } else if (!latestByUser.has(login)) {
-            latestByUser.set(login, "COMMENTED");
-          }
-        }
-        const states = [...latestByUser.values()];
-        approvals = states.filter((s) => s === "APPROVED").length;
-        changesRequested = states.filter((s) => s === "CHANGES_REQUESTED").length;
-        reviewVerdict =
-          changesRequested > 0
-            ? "changes_requested"
-            : approvals > 0
-              ? "approved"
-              : states.length > 0
-                ? "pending"
-                : "none";
-      }
-    } catch {
-      // Reviews are advisory; the pull payload below still stands on its own.
-    }
-
-    return {
-      mergeable: typeof payload.mergeable === "boolean" ? payload.mergeable : null,
-      mergeableState:
-        typeof payload.mergeable_state === "string" ? payload.mergeable_state : null,
-      mergedByLogin:
-        typeof (payload.merged_by as { login?: unknown } | null | undefined)?.login ===
-        "string"
-          ? (payload.merged_by as { login: string }).login
-          : null,
-      mergeCommitSha:
-        typeof payload.merge_commit_sha === "string" ? payload.merge_commit_sha : null,
-      baseRef: typeof base?.ref === "string" ? base.ref : null,
-      baseSha: typeof base?.sha === "string" ? base.sha : null,
-      baseRepoFullName:
-        typeof base?.repo?.full_name === "string" ? base.repo.full_name : null,
-      headRef,
-      headSha: typeof head?.sha === "string" ? head.sha : null,
-      headRepoFullName:
-        typeof head?.repo?.full_name === "string" ? head.repo.full_name : null,
-      additions: typeof payload.additions === "number" ? payload.additions : null,
-      deletions: typeof payload.deletions === "number" ? payload.deletions : null,
-      changedFiles: typeof payload.changed_files === "number" ? payload.changed_files : null,
-      labels,
-      nodeId: typeof payload.node_id === "string" ? payload.node_id : null,
-      reviewVerdict,
-      approvals,
-      changesRequested,
-      requestedReviewers: asStringList(payload.requested_reviewers),
-    };
+    const payload = (await res.json()) as RawPullPayload;
+    return await buildPullRequestExtra(payload, headers, apiUrl);
   } catch {
     return null;
   }
