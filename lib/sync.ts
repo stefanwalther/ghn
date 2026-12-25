@@ -148,7 +148,10 @@ export async function pruneEmptyRepositories(db: Db): Promise<{ pruned: number }
   const deleted = await db
     .delete(repositories)
     .where(
-      sql`NOT EXISTS (SELECT 1 FROM ${notifications} WHERE ${notifications.repositoryId} = ${repositories.id})`
+      and(
+        eq(repositories.pinned, 0),
+        sql`NOT EXISTS (SELECT 1 FROM ${notifications} WHERE ${notifications.repositoryId} = ${repositories.id})`
+      )
     )
     .returning({ id: repositories.id });
   return { pruned: deleted.length };

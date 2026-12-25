@@ -516,6 +516,7 @@ export interface InboxDigestGroup {
   snoozeLabel: string;
   isWoke: boolean;
   wokeAt: number | null;
+  pinned: boolean;
 }
 
 export interface InboxFacets {
@@ -531,6 +532,7 @@ export interface InboxFacets {
     isSnoozed: boolean;
     isWoke: boolean;
     wokeAt: number | null;
+    pinned: boolean;
     rhythm: string;
   }[];
 }
@@ -617,6 +619,7 @@ export async function readInboxPage(
           isSnoozed: isSnoozed(repo.snoozedUntil, now),
           isWoke: isWoke(repo.snoozedUntil, now),
           wokeAt: wokeAtOf(repo.snoozedUntil, now),
+          pinned: repo.pinned === 1,
           rhythm: repo.rhythm,
         };
       }),
@@ -657,6 +660,7 @@ export async function readInboxPage(
           snoozeLabel: formatSnoozeUntil(repo?.snoozedUntil ?? null, now),
           isWoke: repo ? isWoke(repo.snoozedUntil, now) : false,
           wokeAt: repo ? wokeAtOf(repo.snoozedUntil, now) : null,
+          pinned: repo ? repo.pinned === 1 : false,
         };
       });
 

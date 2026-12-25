@@ -53,10 +53,13 @@ and settings reuse the same states but do not redefine them.
   and clears queued retries for those ids. GitHub keeps its last read or
   done state, so github.com may still show read while ghn shows unread.
 - Pin: repo level, local only. A pinned repo renders in the
-  `Pinned Repositories` section of `app/repos/page.tsx` instead of the
-  `Repositories` section. Pin changes grouping only. It never changes done,
-  read, rhythm, snooze, counts, or main vs quiet placement in the inbox.
-  Inbox sidebar is unchanged in v1.
+  `Pinned Repositories` section on `app/repos/page.tsx` and above
+  `Repositories` in the inbox sidebar (`components/inbox/filter-sidebar.tsx`).
+  Snoozed pinned repos stay under `Snoozed` while snoozed and return to
+  `Pinned Repositories` when unsnoozed or woken; sync pruning preserves
+  pinned repos even when empty. Pin changes grouping only. It never changes
+  done, read, rhythm, snooze, counts, or main vs quiet placement in the
+  inbox.
 
 Rule of thumb: done changes row state, rhythm changes row placement,
 settled names which layer confirmed.
@@ -152,5 +155,9 @@ These checks must exist and stay green:
   `app/api/repositories/[id]/sync/route.ts`
 - `lib/sync.ts`, `lib/queue.ts`, `lib/background-drain.ts`, `lib/digest.ts`
 - Pin owns only: `app/repos/page.tsx`, `components/repos/repo-row.tsx`,
+  `components/inbox/filter-sidebar.tsx`, `components/inbox/repo-snooze-menu.tsx`,
+  `components/inbox/digest-section.tsx`, `app/page.tsx`,
   `app/api/repositories/route.ts`, `app/api/repositories/[id]/route.ts`,
-  `db/schema.ts`, `db/ensure-schema.ts`, `lib/queries.ts` patch shape
+  `lib/notifications-query.ts`, `lib/notifications-cache.ts`,
+  `lib/inbox-state.ts`, `lib/sync.ts`, `db/schema.ts`, `db/ensure-schema.ts`,
+  `lib/queries.ts` patch shape

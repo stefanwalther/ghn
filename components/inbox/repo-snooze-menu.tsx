@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { createPortal } from "react-dom";
-import { AlarmClock, CalendarClock, Check, CheckCheck, ChevronDown, ChevronRight, Clock, ExternalLink, Link2, MailOpen, MoreHorizontal } from "lucide-react";
+import { AlarmClock, CalendarClock, Check, CheckCheck, ChevronDown, ChevronRight, Clock, ExternalLink, Link2, MailOpen, MoreHorizontal, Pin, PinOff } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
 import { SyncSpinner } from "@/components/ui/sync-spinner";
@@ -210,7 +210,10 @@ type RepoSnoozeMenuProps = {
   fullName: string;
   isSnoozed: boolean;
   isWoke?: boolean;
+  isPinned?: boolean;
   disabled?: boolean;
+  onPin?: (id: string, pinned: boolean) => void;
+  pinDisabled?: boolean;
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
   onDismissWoke?: (id: string) => void;
   /** Current digest rhythm, shown in the Rhythm row. Omit when unknown. */
@@ -268,6 +271,9 @@ function RepoSnoozePanel({
   fullName,
   isSnoozed,
   isWoke,
+  isPinned,
+  onPin,
+  pinDisabled,
   onSnooze,
   onDismissWoke,
   currentRhythm,
@@ -322,6 +328,8 @@ function RepoSnoozePanel({
   onSnoozeRef.current = onSnooze;
   const onRhythmRef = React.useRef(onRhythm);
   onRhythmRef.current = onRhythm;
+  const onPinRef = React.useRef(onPin);
+  onPinRef.current = onPin;
   const onForceSyncRef = React.useRef(onForceSync);
   onForceSyncRef.current = onForceSync;
   const onCopiedRef = React.useRef(onCopied);
@@ -346,6 +354,7 @@ function RepoSnoozePanel({
     if (opening !== firstOpening.current) setPresets(inboxPresets(Date.now()));
     const rows =
       2 +
+      (onPinRef.current ? 1 : 0) +
       (onSnoozeRef.current ? 1 : 0) +
       (onRhythmRef.current ? 1 : 0) +
       (onMarkAllDoneRef.current ? 1 : 0) +
@@ -632,6 +641,28 @@ function RepoSnoozePanel({
               >
                 Manage
               </p>
+              {onPin ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={pinDisabled}
+                  onClick={(e) => {
+                    if (pinDisabled) return;
+                    finish(refocusForClick(e));
+                    onPin(repoId, !isPinned);
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isPinned ? (
+                    <PinOff className="h-4 w-4 shrink-0" aria-hidden />
+                  ) : (
+                    <Pin className="h-4 w-4 shrink-0" aria-hidden />
+                  )}
+                  <span className="min-w-0 flex-1 truncate">
+                    {isPinned ? "Unpin" : "Pin"}
+                  </span>
+                </button>
+              ) : null}
               {onRhythm ? (
               <button
                 ref={rhythmRowRef}
@@ -869,6 +900,7 @@ export interface RepoBulkTarget {
   fullName: string;
   isSnoozed: boolean;
   isWoke?: boolean;
+  pinned?: boolean;
   rhythm?: string;
 }
 
@@ -946,6 +978,7 @@ type RepoBulkMenuProps = {
   /** Row under the cursor; "Open repo" targets it alone. */
   anchorId: string;
   disabled?: boolean;
+  onPin?: (ids: string[], pinned: boolean) => void;
   onSnooze: (ids: string[], snoozedUntil: number | null) => void;
   onDismissWoke?: (ids: string[]) => void;
   onRhythm: (ids: string[], rhythm: string) => void;
@@ -981,6 +1014,7 @@ function RepoBulkPanel({
   summary,
   anchorId,
   disabled,
+  onPin,
   onSnooze,
   onDismissWoke,
   onRhythm,
@@ -1017,6 +1051,8 @@ function RepoBulkPanel({
   const readable = summary.readable;
   const anySnoozed = summary.snoozed !== "none";
   const wokeIds = targets.filter((t) => t.isWoke).map((t) => t.id);
+  const pinnedIds = targets.filter((t) => t.pinned).map((t) => t.id);
+  const unpinnedIds = targets.filter((t) => !t.pinned).map((t) => t.id);
   const markAllDoneLabel = `Mark all as done (${doneable})`;
   const markAllReadLabel = `Mark all as read (${readable})`;
   const markAllDoneHint =
@@ -1232,6 +1268,49 @@ function RepoBulkPanel({
                     <span id={forceSyncHintId} className="block truncate text-xs text-muted-foreground">{forceSyncHint}</span>
                   </span>
                 </button>
+              ) : null}
+              {onPin ? (
+                <>
+                  <p aria-hidden="true" className="px-3 pt-1.5 pb-0.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
+                    Pin
+                  </p>
+                  {unpinnedIds.length > 0 ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={bulkBusy || disabled}
+                      onClick={(e) => {
+                        if (bulkBusy || disabled) return;
+                        finish(refocusForClick(e));
+                        onPin(unpinnedIds, true);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <Pin className="h-4 w-4 shrink-0" aria-hidden />
+                      <span className="min-w-0 flex-1 truncate">
+                        {pinnedIds.length === 0 ? "Pin all" : `Pin (${unpinnedIds.length})`}
+                      </span>
+                    </button>
+                  ) : null}
+                  {pinnedIds.length > 0 ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={bulkBusy || disabled}
+                      onClick={(e) => {
+                        if (bulkBusy || disabled) return;
+                        finish(refocusForClick(e));
+                        onPin(pinnedIds, false);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <PinOff className="h-4 w-4 shrink-0" aria-hidden />
+                      <span className="min-w-0 flex-1 truncate">
+                        {unpinnedIds.length === 0 ? "Unpin all" : `Unpin (${pinnedIds.length})`}
+                      </span>
+                    </button>
+                  ) : null}
+                </>
               ) : null}
               <p aria-hidden="true" className="px-3 pt-1.5 pb-0.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
                 Rhythm{summary.rhythm && summary.rhythm !== "mixed" ? ` · ${rhythmLabel(summary.rhythm)}` : ""}

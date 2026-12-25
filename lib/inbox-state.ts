@@ -238,6 +238,7 @@ export interface RepoCount {
   main: number;
   quiet: number;
   isSnoozed?: boolean;
+  pinned?: boolean;
 }
 
 /**
@@ -262,6 +263,8 @@ export interface RepoSelectionSummary {
   rhythm: string | null;
   /** Whether none, all, or some of the selection is snoozed. */
   snoozed: "none" | "all" | "mixed";
+  /** Whether none, all, or some of the selection is pinned. */
+  pinned: "none" | "all" | "mixed";
 }
 
 /**
@@ -279,10 +282,12 @@ export function summarizeRepoSelection(
   let pending = 0;
   let readable = 0;
   let snoozedCount = 0;
+  let pinnedCount = 0;
   for (const r of members) {
     pending += r.pending ?? r.main + r.quiet;
     readable += r.unread ?? r.main + r.quiet;
     if (r.isSnoozed === true) snoozedCount += 1;
+    if (r.pinned === true) pinnedCount += 1;
   }
   // A rhythm counts as common only when every selected repository provides
   // a known rhythm and they all agree. Partial knowledge reports unknown
@@ -309,6 +314,12 @@ export function summarizeRepoSelection(
         : snoozedCount === members.length
           ? "all"
           : "mixed",
+    pinned:
+      members.length === 0 || pinnedCount === 0
+        ? "none"
+        : pinnedCount === members.length
+          ? "all"
+          : "mixed",
   };
 }
 
@@ -324,8 +335,9 @@ export function summarizeRepoSelection(
  * Accepts one emptied repository or several (bulk done across a selection);
  * every emptied id is excluded from the remaining list.
  *
- * The display order matches the sidebar: regular repositories in facet order,
- * then snoozed repositories in facet order.
+ * The display order matches the sidebar: pinned non-snoozed repositories,
+ * regular non-snoozed repositories, then snoozed repositories, each in facet
+ * order.
  */
 export function nextRepoAfterMarkDone(
   repos: RepoCount[],
@@ -341,7 +353,8 @@ export function nextRepoAfterMarkDone(
     (r) => r.id === activeRepoId || r.main > 0 || r.quiet > 0
   );
   const display = [
-    ...visible.filter((r) => !r.isSnoozed),
+    ...visible.filter((r) => r.pinned && !r.isSnoozed),
+    ...visible.filter((r) => !r.pinned && !r.isSnoozed),
     ...visible.filter((r) => r.isSnoozed),
   ];
   const idx = display.findIndex((r) => r.id === activeRepoId);

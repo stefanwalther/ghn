@@ -27,7 +27,10 @@ import {
   flattenPages,
   mergeItemInCache,
   removeItemFromCache,
+  restoreRepoPinInCache,
   restoreRepoWokeInCache,
+  setRepoPinInCache,
+  snapshotRepoPinInCache,
   snapshotRepoWokeInCache,
   type NotificationsCache,
   type RepoWokeSnapshot,
@@ -791,8 +794,11 @@ export function useUpdateRepository() {
         });
       }
       let previousWoke: Array<[QueryKey, RepoWokeSnapshot]> | undefined;
-      if (vars.patch.dismissWoke === true) {
+      let previousPin: Array<[QueryKey, boolean]> | undefined;
+      if (vars.patch.dismissWoke === true || vars.patch.pinned !== undefined) {
         await client.cancelQueries({ queryKey: ["notifications"] });
+      }
+      if (vars.patch.dismissWoke === true) {
         previousWoke = [];
         for (const [notifKey, data] of client.getQueriesData<NotificationsCache>({
           queryKey: ["notifications"],
@@ -805,7 +811,24 @@ export function useUpdateRepository() {
           }
         }
       }
-      return { before, previousWoke };
+      if (vars.patch.pinned !== undefined) {
+        const nextPinned = vars.patch.pinned;
+        previousPin = [];
+        for (const [notifKey, data] of client.getQueriesData<NotificationsCache>({
+          queryKey: ["notifications"],
+        })) {
+          if (!data || !filtersOfKey(notifKey)) continue;
+          const snap = snapshotRepoPinInCache(data, vars.id);
+          if (snap !== null) {
+            previousPin.push([notifKey, snap]);
+            client.setQueryData<NotificationsCache>(
+              notifKey,
+              setRepoPinInCache(data, vars.id, nextPinned)
+            );
+          }
+        }
+      }
+      return { before, previousWoke, previousPin };
     },
     onError: (_error, vars, context) => {
       // Restore only this repository, so a failure cannot undo the
@@ -824,6 +847,11 @@ export function useUpdateRepository() {
       for (const [notifKey, snap] of context?.previousWoke ?? []) {
         client.setQueryData<NotificationsCache>(notifKey, (old) =>
           old ? restoreRepoWokeInCache(old, vars.id, snap) : old
+        );
+      }
+      for (const [notifKey, previousPinned] of context?.previousPin ?? []) {
+        client.setQueryData<NotificationsCache>(notifKey, (old) =>
+          old ? restoreRepoPinInCache(old, vars.id, previousPinned) : old
         );
       }
     },

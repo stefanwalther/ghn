@@ -343,6 +343,7 @@ async function readLegacyInboxPage(
         isSnoozed: isSnoozed(repo.snoozedUntil, now),
         isWoke: isWoke(repo.snoozedUntil, now),
         wokeAt: wokeAtOf(repo.snoozedUntil, now),
+        pinned: repo.pinned === 1,
         rhythm: repo.rhythm,
       };
     }),
@@ -377,6 +378,7 @@ async function readLegacyInboxPage(
         snoozeLabel: formatSnoozeUntil(repo?.snoozedUntil ?? null, now),
         isWoke: repo ? isWoke(repo.snoozedUntil, now) : false,
         wokeAt: repo ? wokeAtOf(repo.snoozedUntil, now) : null,
+        pinned: repo ? repo.pinned === 1 : false,
       };
     });
 

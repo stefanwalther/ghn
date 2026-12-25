@@ -270,6 +270,41 @@ describe("first-sync migration", () => {
     const repos = await db.select().from(schema.repositories);
     expect(repos.map((r) => r.fullName)).toEqual(["a/kept"]);
   });
+
+  test("keeps pinned repositories even when they have no remaining notifications", async () => {
+    const db = createMemoryDb().db;
+    await upsertThreads(db, [thread({ id: "4001", repoFullName: "a/kept" })], null, 1792000001000, resolve);
+    await db.insert(schema.repositories).values([
+      {
+        id: "stale--repo",
+        fullName: "stale/repo",
+        ownership: "watched",
+        rhythm: "weekly",
+        lastPromotedAt: null,
+        nextDueAt: null,
+        snoozedUntil: null,
+        pinned: 0,
+        unreachable: 0,
+        createdAt: 1791000000000,
+      },
+      {
+        id: "fav--pinned",
+        fullName: "fav/pinned",
+        ownership: "owned",
+        rhythm: "immediate",
+        lastPromotedAt: null,
+        nextDueAt: null,
+        snoozedUntil: null,
+        pinned: 1,
+        unreachable: 0,
+        createdAt: 1791000000000,
+      },
+    ]);
+    const result = await pruneEmptyRepositories(db);
+    expect(result.pruned).toBe(1);
+    const repos = await db.select().from(schema.repositories);
+    expect(repos.map((r) => r.fullName).sort()).toEqual(["a/kept", "fav/pinned"]);
+  });
 });
 
 describe("stale and conditional sync state", () => {
