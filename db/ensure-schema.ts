@@ -41,10 +41,15 @@ function indexExists(sqlite: SqliteLike, name: string): boolean {
  * power cut can lose the last commits but never corrupts the file. The wait
  * is set first so the switch to WAL waits for locks too.
  */
+/** Default busy wait in milliseconds for SQLite connections. */
+export const BUSY_TIMEOUT_MS = 5000;
+
 export function configureConnection(sqlite: SqliteLike): void {
-  sqlite.exec("PRAGMA busy_timeout = 5000;");
+  sqlite.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
   sqlite.exec("PRAGMA journal_mode = WAL;");
   sqlite.exec("PRAGMA synchronous = NORMAL;");
+  sqlite.exec("PRAGMA wal_autocheckpoint = 250;");
+  sqlite.exec("PRAGMA temp_store = MEMORY;");
 }
 
 /**
@@ -83,7 +88,7 @@ CREATE TABLE IF NOT EXISTS repositories (
   next_due_at INTEGER,
   created_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS repositories_rhythm_idx ON repositories (rhythm);
+DROP INDEX IF EXISTS repositories_rhythm_idx;
 CREATE TABLE IF NOT EXISTS notifications (
   id TEXT PRIMARY KEY,
   repository_id TEXT NOT NULL REFERENCES repositories(id),
@@ -117,6 +122,10 @@ CREATE TABLE IF NOT EXISTS writeback_queue (
 );
 CREATE INDEX IF NOT EXISTS writeback_queue_thread_action_idx
   ON writeback_queue (thread_id, action);
+CREATE INDEX IF NOT EXISTS writeback_queue_created_idx
+  ON writeback_queue (created_at, id);
+CREATE INDEX IF NOT EXISTS writeback_queue_failed_idx
+  ON writeback_queue (id) WHERE attempts > 0 OR last_error IS NOT NULL;
 `);
   const repoCols = tableInfo(sqlite, "repositories");
   if (!repoCols.includes("snoozed_until")) {

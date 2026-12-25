@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { AlarmClock, CalendarClock, Check, CheckCheck, ChevronDown, ChevronRight, Clock, ExternalLink, Link2, MailOpen, MoreHorizontal, Pin, PinOff } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
 import { HintTooltip } from "@/components/ui/hint-tooltip";
+import { SyncSpinner } from "@/components/ui/sync-spinner";
 import { snoozePresets } from "@/lib/snooze";
 import type { RepoSelectionSummary } from "@/lib/inbox-state";
 import { cn } from "@/lib/utils";
@@ -149,7 +150,7 @@ function useMenuShell(
 }
 
 /** Hover actions for one repository row. More first-level entries plug in here later. */
-export type RepoRowAction = "snooze" | "mark-all-done";
+export type RepoRowAction = "snooze" | "mark-all-done" | "force-sync";
 
 /**
  * "..." button for one repository, revealed on row hover or keyboard focus.
@@ -237,6 +238,12 @@ type RepoSnoozeMenuProps = {
   markAllReadDisabled?: boolean;
   /** Pending total shown in the read entry label. Omit for no count. */
   markAllReadCount?: number;
+  /** Forces a GitHub sync for this repository. Omit to hide. */
+  onForceSync?: (id: string) => void;
+  /** Disables the force sync entry while a sync or repo update is in flight. */
+  forceSyncDisabled?: boolean;
+  /** True while this repository is syncing; spins the Force sync icon. */
+  forceSyncBusy?: boolean;
   /**
    * Web URL of the repository root. Defaults to the github.com fallback
    * used across the app when no stored URL exists.
@@ -280,6 +287,9 @@ function RepoSnoozePanel({
   onMarkAllRead,
   markAllReadDisabled,
   markAllReadCount,
+  onForceSync,
+  forceSyncDisabled,
+  forceSyncBusy,
   repoUrl,
   onCopied,
   opening,
@@ -320,6 +330,8 @@ function RepoSnoozePanel({
   onRhythmRef.current = onRhythm;
   const onPinRef = React.useRef(onPin);
   onPinRef.current = onPin;
+  const onForceSyncRef = React.useRef(onForceSync);
+  onForceSyncRef.current = onForceSync;
   const onCopiedRef = React.useRef(onCopied);
   onCopiedRef.current = onCopied;
 
@@ -346,7 +358,8 @@ function RepoSnoozePanel({
       (onSnoozeRef.current ? 1 : 0) +
       (onRhythmRef.current ? 1 : 0) +
       (onMarkAllDoneRef.current ? 1 : 0) +
-      (onMarkAllReadRef.current ? 1 : 0);
+      (onMarkAllReadRef.current ? 1 : 0) +
+      (onForceSyncRef.current ? 1 : 0);
     const height = renderedHeight(menuRef.current, rows * MENU_ITEM_HEIGHT + MENU_LIST_PADDING);
     setSnoozeOpen(false);
     setRhythmOpen(false);
@@ -454,6 +467,13 @@ function RepoSnoozePanel({
     if (markAllReadDisabled) return;
     finish(refocusForClick(e));
     onMarkAllRead?.(repoId);
+  }
+
+  /** Reports the repo force-sync action unless the entry is disabled. */
+  function chooseForceSync(e: React.SyntheticEvent) {
+    if (forceSyncDisabled) return;
+    finish(refocusForClick(e));
+    onForceSync?.(repoId);
   }
 
   const markAllDoneLabel =
@@ -726,6 +746,20 @@ function RepoSnoozePanel({
                   </span>
                 </button>
               ) : null}
+              {onForceSync ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={forceSyncDisabled}
+                  onClick={chooseForceSync}
+                  className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <SyncSpinner spinning={Boolean(forceSyncBusy)} className="shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">
+                    {forceSyncBusy ? "Syncing…" : "Force sync"}
+                  </span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 role="menuitem"
@@ -953,6 +987,9 @@ type RepoBulkMenuProps = {
   markAllDoneDisabled?: boolean;
   onMarkAllRead: (ids: string[]) => void;
   markAllReadDisabled?: boolean;
+  onForceSync?: (ids: string[]) => void;
+  forceSyncDisabled?: boolean;
+  forceSyncBusy?: boolean;
   onCopied?: (ids: string[], ok: boolean) => void;
   /** True while any selected repo has an update in flight; locks edits. */
   bulkBusy?: boolean;
@@ -986,6 +1023,9 @@ function RepoBulkPanel({
   markAllDoneDisabled,
   onMarkAllRead,
   markAllReadDisabled,
+  onForceSync,
+  forceSyncDisabled,
+  forceSyncBusy,
   onCopied,
   bulkBusy,
   opening,
@@ -1005,6 +1045,7 @@ function RepoBulkPanel({
   const hintIdBase = React.useId();
   const markAllDoneHintId = `${hintIdBase}-done-hint`;
   const markAllReadHintId = `${hintIdBase}-read-hint`;
+  const forceSyncHintId = `${hintIdBase}-sync-hint`;
 
   const doneable = summary.pending;
   const readable = summary.readable;
@@ -1017,6 +1058,8 @@ function RepoBulkPanel({
   const markAllDoneHint =
     count === 1 ? "Removes from inbox" : `Applies to ${count} repositories`;
   const markAllReadHint = count === 1 ? "Stays in list" : `Applies to ${count} repositories`;
+  const forceSyncLabel = forceSyncBusy ? "Syncing…" : "Force sync";
+  const forceSyncHint = count === 1 ? "Sync from GitHub" : `Applies to ${count} repositories`;
 
   function closeAll(focusTrigger = false) {
     onClose(focusTrigger);
@@ -1035,10 +1078,15 @@ function RepoBulkPanel({
 
   // Opens below the trigger, flipping above when space is short, or at the
   // cursor for a right-click on a selected row.
+  const onForceSyncRef = React.useRef(onForceSync);
+  onForceSyncRef.current = onForceSync;
   const firstOpening = React.useRef(opening);
   useIsoLayoutEffect(() => {
     if (opening !== firstOpening.current) setPresets(inboxPresets(Date.now()));
-    const height = renderedHeight(menuRef.current, 9 * MENU_ITEM_HEIGHT + MENU_LIST_PADDING);
+    const height = renderedHeight(
+      menuRef.current,
+      (onForceSyncRef.current ? 10 : 9) * MENU_ITEM_HEIGHT + MENU_LIST_PADDING
+    );
     const at = opening.anchor;
     if (at) {
       setPos({
@@ -1200,6 +1248,27 @@ function RepoBulkPanel({
                   <span id={markAllReadHintId} className="block truncate text-xs text-muted-foreground">{markAllReadHint}</span>
                 </span>
               </button>
+              {onForceSync ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  aria-label={forceSyncLabel}
+                  aria-describedby={forceSyncHintId}
+                  disabled={forceSyncDisabled}
+                  onClick={(e) => {
+                    if (forceSyncDisabled) return;
+                    finish(refocusForClick(e));
+                    onForceSync(ids);
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <SyncSpinner spinning={Boolean(forceSyncBusy)} className="shrink-0" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{forceSyncLabel}</span>
+                    <span id={forceSyncHintId} className="block truncate text-xs text-muted-foreground">{forceSyncHint}</span>
+                  </span>
+                </button>
+              ) : null}
               {onPin ? (
                 <>
                   <p aria-hidden="true" className="px-3 pt-1.5 pb-0.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">

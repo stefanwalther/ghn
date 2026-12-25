@@ -1,7 +1,8 @@
-import { and, eq, like, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { notifications, syncState } from "@/db/schema";
 import type { Db } from "@/db/client";
 import { writeTransaction, type Tx } from "@/db/tx";
+import { chunkIds } from "@/lib/batch";
 import type { GhThread, SubjectSnapshot } from "@/lib/github";
 
 const PREFIX = "subjectRetry:";
@@ -35,15 +36,28 @@ function parseRetry(value: string): SubjectRetry | null {
 }
 
 export async function readSubjectRetries(db: Db) {
-  const rows = await db.select().from(syncState).where(like(syncState.key, `${PREFIX}%`));
+  const rows = await db
+    .select()
+    .from(syncState)
+    .where(sql`${syncState.key} GLOB ${`${PREFIX}*`}`);
   const retries = new Map<string, { key: string; value: string; retry: SubjectRetry }>();
+  const corrupt: Array<{ key: string; value: string }> = [];
   for (const row of rows) {
     const retry = parseRetry(row.value);
     if (retry && row.key === `${PREFIX}${retry.thread.id}`) {
       retries.set(retry.thread.id, { ...row, retry });
     } else {
-      await db.delete(syncState).where(and(eq(syncState.key, row.key), eq(syncState.value, row.value)));
+      corrupt.push({ key: row.key, value: row.value });
     }
+  }
+  if (corrupt.length > 0) {
+    writeTransaction(db, (tx) => {
+      for (const row of corrupt) {
+        tx.delete(syncState)
+          .where(and(eq(syncState.key, row.key), eq(syncState.value, row.value)))
+          .run();
+      }
+    });
   }
   return retries;
 }
@@ -90,22 +104,55 @@ export async function retryPendingSubjects(
   resolve: (thread: GhThread) => Promise<SubjectSnapshot>
 ) {
   const pending = [...(await readSubjectRetries(db)).values()];
+  if (pending.length === 0) return { attempted: 0, updated: 0, resolvedIds: [] };
+
+  const rowById = new Map<
+    string,
+    { id: string; isDone: number; githubUpdatedAt: number | null; createdAt: number }
+  >();
+  for (const chunk of chunkIds(pending.map((entry) => entry.retry.thread.id))) {
+    const rows = await db
+      .select({
+        id: notifications.id,
+        isDone: notifications.isDone,
+        githubUpdatedAt: notifications.githubUpdatedAt,
+        createdAt: notifications.createdAt,
+      })
+      .from(notifications)
+      .where(inArray(notifications.id, chunk));
+    for (const row of rows) rowById.set(row.id, row);
+  }
+
+  const backfills: Array<{ id: string; updatedAt: number }> = [];
+  const staleDeletes: Array<{ key: string; value: string }> = [];
   const due: typeof pending = [];
   for (const entry of pending) {
-    const [row] = await db.select().from(notifications).where(eq(notifications.id, entry.retry.thread.id));
+    const row = rowById.get(entry.retry.thread.id);
     if (!entry.retry.thread.subjectApiUrl.trim()) {
       if (row && row.isDone === 0 && row.githubUpdatedAt === null) {
-        await db
-          .update(notifications)
-          .set({ githubUpdatedAt: entry.retry.thread.updatedAt })
-          .where(and(eq(notifications.id, row.id), sql`${notifications.githubUpdatedAt} IS NULL`));
+        backfills.push({ id: row.id, updatedAt: entry.retry.thread.updatedAt });
       }
-      await db.delete(syncState).where(and(eq(syncState.key, entry.key), eq(syncState.value, entry.value)));
+      staleDeletes.push({ key: entry.key, value: entry.value });
     } else if (!row || row.isDone === 1 || (row.githubUpdatedAt ?? -1) >= entry.retry.thread.updatedAt) {
-      await db.delete(syncState).where(and(eq(syncState.key, entry.key), eq(syncState.value, entry.value)));
+      staleDeletes.push({ key: entry.key, value: entry.value });
     } else if (entry.retry.nextAttemptAt <= now) {
       due.push(entry);
     }
+  }
+  if (backfills.length > 0 || staleDeletes.length > 0) {
+    writeTransaction(db, (tx) => {
+      for (const item of backfills) {
+        tx.update(notifications)
+          .set({ githubUpdatedAt: item.updatedAt })
+          .where(and(eq(notifications.id, item.id), sql`${notifications.githubUpdatedAt} IS NULL`))
+          .run();
+      }
+      for (const item of staleDeletes) {
+        tx.delete(syncState)
+          .where(and(eq(syncState.key, item.key), eq(syncState.value, item.value)))
+          .run();
+      }
+    });
   }
   due.sort((a, b) => a.retry.nextAttemptAt - b.retry.nextAttemptAt || a.key.localeCompare(b.key));
   let attempted = 0;

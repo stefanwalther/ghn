@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { eq } from "drizzle-orm";
-import { db } from "../support/db-client.node";
+import { db, sqlite } from "../support/db-client.node";
 import { seedTestDataset } from "../support/fixtures";
 import {
   startGitHubStandIn,
@@ -9,10 +9,13 @@ import {
 } from "../support/github-stand-in";
 import { withEnv } from "../support/test-env";
 import { notifications, repositories, syncState, writebackQueue } from "@/db/schema";
+import { readSyncStatus } from "@/lib/sync";
+import { readSubjectRetries, retryPendingSubjects } from "@/lib/subject-retries";
+import { applyActiveSubjectUpdates } from "@/lib/subject-states";
 
 vi.mock("@/db/client", async () => {
   const mod = await import("../support/db-client.node");
-  return { db: mod.db };
+  return { db: mod.db, sqlite: mod.sqlite };
 });
 
 /**
@@ -1099,5 +1102,294 @@ describe("US2 subject freshness in one server process (SC-006)", () => {
       .slice(beforeSixth)
       .filter((r) => r.path === "/notifications/threads/t_001");
     expect(sixthChecks).toHaveLength(0);
+  });
+
+  test("automatic syncs reuse the cached connection probe and throttle GraphQL on 304", async () => {
+    // Initial full sync warms lastSyncAt, lastModified, lastSubjectRefreshAt, and probe cache
+    // (beforeEach seeds an open issue subject so GraphQL runs whenever unthrottled).
+    await sync();
+
+    standIn.setScenario("/notifications", { status: 304 });
+
+    // 5 minutes later (within the 15-minute GraphQL throttle window): an automatic
+    // 304 sync skips both /user (if probe cache is warm) and /graphql.
+    const tAuto1 = NOW + 5 * 60_000;
+    process.env.GHN_NOW = String(tAuto1);
+    const { GET: getConnection } = await import("@/app/api/connection/route");
+    await getConnection(new Request("http://localhost/api/connection?fresh=1"));
+
+    const beforeAuto1 = standIn.requests.length;
+    const auto1 = await sync({ auto: true });
+    expect(auto1).toMatchObject({ fresh: true, notModified: true, lastSyncAt: tAuto1 });
+    const auto1Paths = standIn.requests.slice(beforeAuto1).map((r) => r.path);
+    expect(auto1Paths).toEqual(["/notifications"]);
+
+    // Manual sync inside the 15-minute window still probes /user fresh and runs GraphQL.
+    const tManual = tAuto1 + 2 * 60_000;
+    process.env.GHN_NOW = String(tManual);
+    const beforeManual = standIn.requests.length;
+    await sync();
+    const manualPaths = standIn.requests.slice(beforeManual).map((r) => r.path);
+    expect(manualPaths).toContain("/user");
+    expect(manualPaths).toContain("/graphql");
+
+    // Once 15 minutes pass since lastSubjectRefreshAt, an automatic 304 sync runs GraphQL again.
+    const tAuto2 = tManual + 15 * 60_000;
+    process.env.GHN_NOW = String(tAuto2);
+    const beforeAuto2 = standIn.requests.length;
+    await sync({ auto: true });
+    const auto2Paths = standIn.requests.slice(beforeAuto2).map((r) => r.path);
+    expect(auto2Paths).toContain("/graphql");
+  });
+
+  test("throttled automatic 304 syncs still drain due pending thread checks without GraphQL", async () => {
+    await sync();
+    expect(await row("t_001")).toMatchObject({ isRead: 0 });
+    expect(await syncStateValue("lastSubjectRefreshAt")).toBe(String(NOW));
+
+    // Queue a retryable REST thread check due after 1 minute, and mark the remote thread read.
+    await db.insert(syncState).values({
+      key: "threadCheck:t_001",
+      value: JSON.stringify({ id: "t_001", attempts: 1, nextAttemptAt: NOW + 60_000 }),
+    });
+    standIn.setThreads(
+      buildThreads(standIn.url).map((t) => (t.id === "t_001" ? { ...t, unread: false } : t))
+    );
+    standIn.setScenario("/notifications", { status: 304 });
+
+    const tAuto = NOW + 5 * 60_000;
+    process.env.GHN_NOW = String(tAuto);
+    const beforeAuto = standIn.requests.length;
+    await sync({ auto: true });
+
+    const autoPaths = standIn.requests.slice(beforeAuto).map((r) => r.path);
+    expect(autoPaths).not.toContain("/graphql");
+    expect(autoPaths).toContain("/notifications/threads/t_001");
+    expect(await row("t_001")).toMatchObject({ isRead: 1 });
+    expect(await syncStateValue("threadCheck:t_001")).toBeNull();
+    // Draining pending REST checks does not bump the GraphQL throttle timestamp.
+    expect(await syncStateValue("lastSubjectRefreshAt")).toBe(String(NOW));
+  });
+});
+
+describe("sync storage and query-plan optimizations (US5)", () => {
+  test("readSubjectRetries and readPendingThreadChecks use PK range GLOB scans on sync_state", async () => {
+    const syncStateSelects: Array<{ sql: string; prefix: string }> = [];
+    const origPrepare = sqlite.prepare.bind(sqlite);
+    const spy = vi.spyOn(sqlite, "prepare").mockImplementation((text: string) => {
+      if (/from\s+"sync_state"/i.test(text) && /where/i.test(text)) {
+        syncStateSelects.push({ sql: text, prefix: "" });
+      }
+      return origPrepare(text);
+    });
+    try {
+      await readSubjectRetries(db);
+      await applyActiveSubjectUpdates(
+        db,
+        TOKEN,
+        { rowsById: new Map(), states: new Map(), checked: 0 },
+        { now: NOW }
+      );
+    } finally {
+      spy.mockRestore();
+    }
+
+    const prefixSelects = syncStateSelects.filter((entry) =>
+      /\b(glob|like)\b/i.test(entry.sql)
+    );
+    expect(prefixSelects).toHaveLength(2);
+    for (const [idx, entry] of prefixSelects.entries()) {
+      const param = idx === 0 ? "subjectRetry:*" : "threadCheck:*";
+      const plan = (
+        sqlite.prepare(`EXPLAIN QUERY PLAN ${entry.sql}`).all(param) as Array<{ detail: string }>
+      )
+        .map((r) => r.detail)
+        .join("\n");
+      expect(plan).toMatch(
+        /SEARCH sync_state USING INDEX sqlite_autoindex_sync_state_1 \(key>\? AND key<\?\)/
+      );
+      expect(plan).not.toContain("SCAN sync_state");
+    }
+  });
+
+  test("retryPendingSubjects batches notification lookups and stale deletes without N+1 queries", async () => {
+    const staleRetries = Array.from({ length: 25 }, (_, i) => {
+      const id = `stale_retry_${i}`;
+      return {
+        key: `subjectRetry:${id}`,
+        value: JSON.stringify({
+          thread: {
+            id,
+            unread: true,
+            reason: "mention",
+            updatedAt: NOW - 10_000,
+            subjectTitle: `Stale ${i}`,
+            subjectType: "PullRequest",
+            subjectApiUrl: `https://api.github.com/repos/acme/web/pulls/${i + 1}`,
+            repoFullName: "acme/web",
+            repoOwnerLogin: "acme",
+            repoHtmlUrl: "https://github.com/acme/web",
+            threadUrl: `https://api.github.com/notifications/threads/${id}`,
+          },
+          attempts: 1,
+          nextAttemptAt: NOW - 1_000,
+        }),
+      };
+    });
+    await db.insert(syncState).values(staleRetries);
+
+    const notificationSelects: string[] = [];
+    const execCalls: string[] = [];
+    const origPrepare = sqlite.prepare.bind(sqlite);
+    const origExec = sqlite.exec.bind(sqlite);
+    const prepareSpy = vi.spyOn(sqlite, "prepare").mockImplementation((text: string) => {
+      if (/from\s+"notifications"/i.test(text)) notificationSelects.push(text);
+      return origPrepare(text);
+    });
+    const execSpy = vi.spyOn(sqlite, "exec").mockImplementation((text: string) => {
+      execCalls.push(text);
+      return origExec(text);
+    });
+    try {
+      const res = await retryPendingSubjects(db, NOW, async () => ({
+        ok: true,
+        url: "https://github.com/acme/web/pull/1",
+        state: "open",
+        merged: false,
+      }));
+      expect(res.attempted).toBe(0);
+    } finally {
+      prepareSpy.mockRestore();
+      execSpy.mockRestore();
+    }
+
+    expect(notificationSelects.length).toBeLessThanOrEqual(2);
+    expect(execCalls.filter((s) => /^BEGIN/i.test(s))).toHaveLength(1);
+    expect((await readSubjectRetries(db)).size).toBe(0);
+  });
+
+  test("readSyncStatus runs one sync_state query", async () => {
+    await db.insert(syncState).values([
+      { key: "lastSyncAt", value: String(NOW - 30_000) },
+      { key: "pollIntervalSecs", value: "60" },
+    ]);
+    const syncStateSelects: string[] = [];
+    const origPrepare = sqlite.prepare.bind(sqlite);
+    const spy = vi.spyOn(sqlite, "prepare").mockImplementation((text: string) => {
+      if (/from\s+"sync_state"/i.test(text)) syncStateSelects.push(text);
+      return origPrepare(text);
+    });
+    try {
+      const status = await readSyncStatus(db, NOW);
+      expect(status.lastSyncAt).toBe(NOW - 30_000);
+      expect(status.pollIntervalSecs).toBe(60);
+      expect(status.stale).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(syncStateSelects).toHaveLength(1);
+  });
+
+  test("refreshUnreachableFlags queries DISTINCT repository_id without pulling every open notification", async () => {
+    await db.insert(repositories).values({
+      id: "gone--repo",
+      fullName: "gone/repo",
+      ownership: "watched",
+      rhythm: "weekly",
+      lastPromotedAt: null,
+      nextDueAt: NOW + 86_400_000,
+      unreachable: 0,
+      createdAt: NOW - 10_000,
+    });
+    await db.insert(notifications).values({
+      id: "live_gone_1",
+      repositoryId: "gone--repo",
+      subject: "Old issue",
+      reason: "mention",
+      createdAt: NOW - 5_000,
+      isRead: 0,
+      isDone: 0,
+      localUnread: 0,
+      prMerged: 0,
+      sourceUrl: "https://github.com/gone/repo/issues/1",
+    });
+
+    const distinctSelects: string[] = [];
+    const origPrepare = sqlite.prepare.bind(sqlite);
+    const spy = vi.spyOn(sqlite, "prepare").mockImplementation((text: string) => {
+      if (/select\s+distinct/i.test(text) && /"repository_id"/i.test(text) && /from\s+"notifications"/i.test(text)) {
+        distinctSelects.push(text);
+      }
+      return origPrepare(text);
+    });
+    try {
+      await sync({ full: true });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(distinctSelects).toHaveLength(1);
+  });
+
+  test("post-drain healing chunks >250 succeeded queue IDs inside one write transaction", async () => {
+    await db
+      .insert(repositories)
+      .values({
+        id: "acme--web",
+        fullName: "acme/web",
+        ownership: "owned",
+        rhythm: "immediate",
+        lastPromotedAt: null,
+        nextDueAt: null,
+        unreachable: 0,
+        createdAt: NOW - 10_000,
+      })
+      .onConflictDoNothing();
+    await db.delete(notifications);
+    const ids = Array.from({ length: 260 }, (_, i) => `heal_${String(i).padStart(3, "0")}`);
+    await db.insert(notifications).values(
+      ids.map((id, i) => ({
+        id,
+        repositoryId: "acme--web",
+        subject: `Heal ${i}`,
+        reason: "mention",
+        createdAt: NOW - 10_000 - i,
+        isRead: 0,
+        isDone: 0,
+        localUnread: 0,
+        prMerged: 0,
+        sourceUrl: "https://github.com/acme/web/issues/1",
+      }))
+    );
+    await db.insert(writebackQueue).values(
+      ids.map((threadId, i) => ({
+        threadId,
+        action: "done" as const,
+        attempts: 0,
+        createdAt: NOW - 5_000 + i,
+      }))
+    );
+    // Pin lastSyncAt recent so POST /api/sync returns right after queue drain + heal.
+    await db.insert(syncState).values([
+      { key: "lastSyncAt", value: String(NOW - 5_000) },
+      { key: "pollIntervalSecs", value: "60" },
+    ]);
+
+    const healUpdates: string[] = [];
+    const origPrepare = sqlite.prepare.bind(sqlite);
+    const spy = vi.spyOn(sqlite, "prepare").mockImplementation((text: string) => {
+      if (/^\s*update\s+"notifications"\s+set\s+"is_done"/i.test(text)) {
+        healUpdates.push(text);
+      }
+      return origPrepare(text);
+    });
+    try {
+      await sync();
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(healUpdates).toHaveLength(2);
+    const remainingOpen = (await db.select().from(notifications)).filter((r) => r.isDone === 0);
+    expect(remainingOpen).toHaveLength(0);
   });
 });

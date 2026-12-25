@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { renderWithQuery } from "./support/render-with-query";
 import { resetUIStore, useUIStore } from "@/lib/ui-store";
 import { queryKeys } from "@/lib/query-keys";
@@ -173,6 +174,7 @@ interface StubOptions {
   notifications?: unknown;
   connection?: unknown;
   thread?: unknown;
+  sync?: unknown;
   /** Fail the first notifications read, then behave normally. */
   failFirstNotifications?: boolean;
 }
@@ -209,7 +211,9 @@ function installFetch(options: StubOptions = {}) {
       );
     }
     if (url.includes("/api/sync")) {
-      return Response.json({ fresh: true, pollIntervalSecs: 60, lastSyncAt: Date.now() });
+      return Response.json(
+        options.sync ?? { fresh: true, pollIntervalSecs: 60, lastSyncAt: Date.now() }
+      );
     }
     return Response.json({});
   });
@@ -1542,18 +1546,29 @@ describe("inbox screen", () => {
     expect(screen.getByText("Fix flaky login redirect")).toBeInTheDocument();
   });
 
-  test("warns that the cached data is stale", async () => {
-    installFetch({
+  test("keeps aged data out of the error banner and shows the banner only on sync failure", async () => {
+    const fetchMock = installFetch({
       notifications: {
         ...notificationsPayload,
         lastSyncAt: Date.parse("2026-01-15T10:00:00Z"),
         stale: true,
       },
+      sync: {
+        fresh: false,
+        reason: "network",
+      },
     });
 
     renderWithQuery(<InboxPage />);
 
-    expect(await screen.findByText(/Data may be stale\./)).toBeInTheDocument();
+    await screen.findByText("Fix flaky login redirect");
+    expect(screen.queryByText(/Data may be stale/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh inbox from GitHub" }));
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/sync")).toHaveLength(1);
+    });
+    expect(await screen.findByText(/GitHub unreachable\./)).toBeInTheDocument();
     expect(screen.getByText(/Last synced/)).toBeInTheDocument();
   });
 
@@ -2148,6 +2163,308 @@ describe("repo-wide inbox actions", () => {
     expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
 
     fireEvent.click(screen.getByRole("button", { name: "Mark 30 done" }));
+
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+    const [, init] = callsTo(fetchMock, "/api/notifications/bulk")[0]!;
+    const body = JSON.parse(String(init?.body)) as { ids: string[]; action: string };
+    expect(body.action).toBe("done");
+    expect(body.ids).toHaveLength(30);
+  });
+
+  test("repo mark-done confirmation focuses the OK button so Enter confirms and Escape cancels", async () => {
+    const user = userEvent.setup();
+    const fetchMock = installFetch({
+      notifications: {
+        ...notificationsPayload,
+        facets: {
+          types: notificationsPayload.facets.types,
+          repos: [
+            {
+              id: "acme--web",
+              fullName: "acme/web",
+              main: 1,
+              quiet: 29,
+              isSnoozed: false,
+            },
+            {
+              id: "acme--api",
+              fullName: "acme/api",
+              main: 1,
+              quiet: 0,
+              isSnoozed: false,
+            },
+          ],
+        },
+      },
+    });
+    const orig = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/notifications/bulk")) {
+        return Response.json({
+          updated: 30,
+          action: "done",
+          remote: "background",
+          queued: 30,
+        });
+      }
+      return orig(input, init);
+    });
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    openRepoMenu();
+    await user.click(screen.getByRole("menuitem", { name: "Mark all as done (30)" }));
+
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+    const confirmBtn = within(dialog).getByRole("button", { name: "Mark 30 done" });
+    await waitFor(() => {
+      expect(confirmBtn).toHaveFocus();
+    });
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+
+    openRepoMenu();
+    await user.click(screen.getByRole("menuitem", { name: "Mark all as done (30)" }));
+    const retryDialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+    const retryConfirm = within(retryDialog).getByRole("button", { name: "Mark 30 done" });
+    await waitFor(() => {
+      expect(retryConfirm).toHaveFocus();
+    });
+
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+    const [, init] = callsTo(fetchMock, "/api/notifications/bulk")[0]!;
+    expect(JSON.parse(String(init?.body))).toEqual({
+      repositoryIds: ["acme--web"],
+      action: "done",
+      states: ["unread"],
+    });
+  });
+
+  test("repo mark-done confirmation still cancels when focus moves to Cancel before Enter", async () => {
+    const user = userEvent.setup();
+    const fetchMock = installFetch({
+      notifications: {
+        ...notificationsPayload,
+        facets: {
+          types: notificationsPayload.facets.types,
+          repos: [
+            {
+              id: "acme--web",
+              fullName: "acme/web",
+              main: 1,
+              quiet: 29,
+              isSnoozed: false,
+            },
+          ],
+        },
+      },
+    });
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    openRepoMenu();
+    await user.click(screen.getByRole("menuitem", { name: "Mark all as done (30)" }));
+
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+    const confirmBtn = within(dialog).getByRole("button", { name: "Mark 30 done" });
+    const cancelBtn = within(dialog).getByRole("button", { name: "Cancel" });
+    await waitFor(() => {
+      expect(confirmBtn).toHaveFocus();
+    });
+
+    await user.tab();
+    expect(cancelBtn).toHaveFocus();
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+  });
+
+  test("repo mark-done confirmation confirms on Enter when focus leaves the buttons", async () => {
+    const user = userEvent.setup();
+    const fetchMock = installFetch({
+      notifications: {
+        ...notificationsPayload,
+        facets: {
+          types: notificationsPayload.facets.types,
+          repos: [
+            {
+              id: "acme--web",
+              fullName: "acme/web",
+              main: 1,
+              quiet: 29,
+              isSnoozed: false,
+            },
+          ],
+        },
+      },
+    });
+    const orig = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/notifications/bulk")) {
+        return Response.json({
+          updated: 30,
+          action: "done",
+          remote: "background",
+          queued: 30,
+        });
+      }
+      return orig(input, init);
+    });
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    openRepoMenu();
+    await user.click(screen.getByRole("menuitem", { name: "Mark all as done (30)" }));
+
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+    const confirmBtn = within(dialog).getByRole("button", { name: "Mark 30 done" });
+    await waitFor(() => {
+      expect(confirmBtn).toHaveFocus();
+    });
+
+    // Clicking non-interactive dialog copy drops button focus; modified or other
+    // keys stay ignored while plain Enter still confirms.
+    await user.click(within(dialog).getByText("Mark 30 as done?"));
+    await user.keyboard("d");
+    await user.keyboard("{Shift>}{Enter}{/Shift}");
+    expect(screen.getByRole("alertdialog", { name: /Mark 30 as done/ })).toBeInTheDocument();
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+  });
+
+  test("opening repo mark-done with keyboard Enter waits for a second Enter to confirm", async () => {
+    const user = userEvent.setup();
+    const fetchMock = installFetch({
+      notifications: {
+        ...notificationsPayload,
+        facets: {
+          types: notificationsPayload.facets.types,
+          repos: [
+            {
+              id: "acme--web",
+              fullName: "acme/web",
+              main: 1,
+              quiet: 29,
+              isSnoozed: false,
+            },
+          ],
+        },
+      },
+    });
+    const orig = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/notifications/bulk")) {
+        return Response.json({
+          updated: 30,
+          action: "done",
+          remote: "background",
+          queued: 30,
+        });
+      }
+      return orig(input, init);
+    });
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    openRepoMenu();
+    const menuItem = screen.getByRole("menuitem", { name: "Mark all as done (30)" });
+    menuItem.focus();
+    await user.keyboard("{Enter}");
+
+    const dialog = await screen.findByRole("alertdialog", { name: /Mark 30 as done/ });
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+    await waitFor(() => {
+      expect(within(dialog).getByRole("button", { name: "Mark 30 done" })).toHaveFocus();
+    });
+
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
+    });
+  });
+
+  test("large selection mark-done confirmation defaults to OK while unsubscribe keeps Cancel", async () => {
+    const user = userEvent.setup();
+    const manyItems = Array.from({ length: 30 }, (_, i) => ({
+      ...firstItem,
+      id: `sel_${i}`,
+      subject: `Bulk item ${i}`,
+    }));
+    const fetchMock = installFetch({
+      notifications: {
+        ...notificationsPayload,
+        mainFlow: manyItems,
+        facets: {
+          types: notificationsPayload.facets.types,
+          repos: [
+            {
+              id: "acme--web",
+              fullName: "acme/web",
+              main: 30,
+              quiet: 0,
+              isSnoozed: false,
+            },
+          ],
+        },
+      },
+    });
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Bulk item 0");
+
+    await user.click(screen.getByRole("checkbox", { name: "Select all visible" }));
+    await user.click(screen.getByRole("button", { name: "Unsubscribe" }));
+    const unsubDialog = await screen.findByRole("alertdialog", { name: /Unsubscribe from/ });
+    await waitFor(() => {
+      expect(within(unsubDialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    });
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    const bulkDialog = await screen.findByRole("alertdialog", { name: /Mark 30 selected as done/ });
+    await waitFor(() => {
+      expect(within(bulkDialog).getByRole("button", { name: "Mark 30 done" })).toHaveFocus();
+    });
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+    expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(0);
+
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    const retryBulk = await screen.findByRole("alertdialog", { name: /Mark 30 selected as done/ });
+    await waitFor(() => {
+      expect(within(retryBulk).getByRole("button", { name: "Mark 30 done" })).toHaveFocus();
+    });
+    // Also confirm the fallback path when button focus is dropped.
+    await user.click(within(retryBulk).getByText("Mark 30 selected as done?"));
+    await user.keyboard("{Enter}");
 
     await waitFor(() => {
       expect(callsTo(fetchMock, "/api/notifications/bulk")).toHaveLength(1);
@@ -3582,5 +3899,216 @@ describe("sidebar multi-select bulk fan-out", () => {
       await screen.findByText("Repository snoozed. Failed for acme/api; those repos were restored.")
     ).toBeInTheDocument();
     expect(screen.queryByText("Snooze failed. Previous setting restored.")).not.toBeInTheDocument();
+  });
+
+  test("single-repo Force sync posts to the repo sync route, refetches, and summarizes marked-done items", async () => {
+    let notifCalls = 0;
+    let releaseSync!: () => void;
+    const syncGate = new Promise<void>((resolve) => {
+      releaseSync = resolve;
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/repositories/acme--web/sync" && init?.method === "POST") {
+        await syncGate;
+        return Response.json({
+          repositoryId: "acme--web",
+          fullName: "acme/web",
+          fresh: true,
+          upserted: 2,
+          markedDone: 2,
+          subjectStatesUpdated: 0,
+        });
+      }
+      if (url.includes("/api/notifications")) {
+        notifCalls += 1;
+        return Response.json(notificationsPayload);
+      }
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+    const notifCallsBefore = notifCalls;
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const menu = await screen.findByRole("menu", { name: "Actions for acme/web" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Force sync" }));
+
+    expect(await screen.findByRole("status", { name: "Syncing acme/web" })).toBeInTheDocument();
+    releaseSync();
+
+    expect(
+      await screen.findByText("Synced acme/web (2 marked done).")
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/repositories/acme--web/sync")).toHaveLength(1);
+      expect(notifCalls).toBeGreaterThan(notifCallsBefore);
+    });
+    expect(screen.queryByRole("status", { name: "Syncing acme/web" })).not.toBeInTheDocument();
+  });
+
+  test("single-repo Force sync reports unreachable and auth errors clearly", async () => {
+    let responseBody: Record<string, unknown> = {
+      repositoryId: "acme--web",
+      fullName: "acme/web",
+      fresh: false,
+      reason: "not_found",
+      unreachable: true,
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/repositories/acme--web/sync" && init?.method === "POST") {
+        return Response.json(responseBody);
+      }
+      if (url.includes("/api/notifications")) return Response.json(notificationsPayload);
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Force sync" }));
+    expect(
+      await screen.findByText("acme/web is no longer reachable on GitHub.")
+    ).toBeInTheDocument();
+
+    responseBody = {
+      repositoryId: "acme--web",
+      fullName: "acme/web",
+      fresh: false,
+      reason: "auth",
+    };
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Force sync" }));
+    expect(await screen.findByText(/GitHub access missing/)).toBeInTheDocument();
+  });
+
+  test("bulk Force sync syncs every selected repository and reports partial failures", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/repositories/acme--web/sync" && init?.method === "POST") {
+        return Response.json({
+          repositoryId: "acme--web",
+          fullName: "acme/web",
+          fresh: true,
+          upserted: 1,
+          markedDone: 0,
+        });
+      }
+      if (url === "/api/repositories/acme--api/sync" && init?.method === "POST") {
+        return Response.json({
+          repositoryId: "acme--api",
+          fullName: "acme/api",
+          fresh: false,
+          reason: "network",
+        });
+      }
+      if (url.includes("/api/notifications")) return Response.json(notificationsPayload);
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    await selectWebAndApi();
+    const menu = openBulkMenu();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Force sync" }));
+
+    await waitFor(() => {
+      expect(callsTo(fetchMock, "/api/repositories/acme--web/sync")).toHaveLength(1);
+      expect(callsTo(fetchMock, "/api/repositories/acme--api/sync")).toHaveLength(1);
+    });
+    expect(
+      await screen.findByText("Synced acme/web. Failed for acme/api.")
+    ).toBeInTheDocument();
+  });
+
+  test("bulk Force sync caps concurrency at 3 and stops claiming repos after rate_limited", async () => {
+    const fiveReposPayload = {
+      ...notificationsPayload,
+      facets: {
+        ...notificationsPayload.facets,
+        repos: [
+          { id: "acme--web", fullName: "acme/web", main: 1, quiet: 0, isSnoozed: false },
+          { id: "acme--api", fullName: "acme/api", main: 1, quiet: 0, isSnoozed: false },
+          { id: "acme--cli", fullName: "acme/cli", main: 1, quiet: 0, isSnoozed: false },
+          { id: "acme--docs", fullName: "acme/docs", main: 1, quiet: 0, isSnoozed: false },
+          { id: "acme--sdk", fullName: "acme/sdk", main: 1, quiet: 0, isSnoozed: false },
+        ],
+      },
+    };
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const calledRepos: string[] = [];
+    const gates: Array<{ repo: string; release: () => void }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const match = url.match(/^\/api\/repositories\/([^/]+)\/sync$/);
+      if (match && init?.method === "POST") {
+        const repoId = match[1]!;
+        calledRepos.push(repoId);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise<void>((resolve) => {
+          gates.push({ repo: repoId, release: resolve });
+        });
+        inFlight -= 1;
+        if (repoId === "acme--api") {
+          return Response.json({
+            repositoryId: repoId,
+            fresh: false,
+            reason: "rate_limited",
+          });
+        }
+        return Response.json({
+          repositoryId: repoId,
+          fresh: true,
+          upserted: 1,
+          markedDone: 0,
+        });
+      }
+      if (url.includes("/api/notifications")) return Response.json(fiveReposPayload);
+      if (url.includes("/api/connection")) return Response.json({ connected: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithQuery(<InboxPage />);
+    await screen.findByText("Fix flaky login redirect");
+
+    await selectRepos("acme/web", "acme/api", "acme/cli", "acme/docs", "acme/sdk");
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Filter by acme/web" }));
+    const menu = screen.getByRole("menu", { name: "Actions for 5 repositories" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Force sync" }));
+
+    // Only 3 of the 5 selected repositories launch concurrently.
+    await waitFor(() => {
+      expect(gates).toHaveLength(3);
+    });
+    expect(maxInFlight).toBe(3);
+
+    // Release acme--api (rate_limited) first so workers stop before claiming docs/sdk.
+    const apiGate = gates.find((g) => g.repo === "acme--api")!;
+    apiGate.release();
+    await Promise.resolve();
+    for (const gate of gates) {
+      if (gate.repo !== "acme--api") gate.release();
+    }
+
+    expect(
+      await screen.findByText(/Synced 2 repositories\. GitHub rate limit reached/)
+    ).toBeInTheDocument();
+    expect(maxInFlight).toBe(3);
+    expect(calledRepos).toHaveLength(3);
+    expect(calledRepos).not.toContain("acme--docs");
+    expect(calledRepos).not.toContain("acme--sdk");
   });
 });

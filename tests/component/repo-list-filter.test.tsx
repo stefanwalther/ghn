@@ -677,6 +677,45 @@ describe("FilterSidebar group actions", () => {
     expect(within(menu).getByRole("menuitem", { name: "Mark all as done (5)" })).toBeDisabled();
     expect(within(menu).getByRole("menuitem", { name: "Mark all as read (5)" })).toBeDisabled();
   });
+
+  test("Force sync fans out from the bulk menu and disables while syncing", () => {
+    const onBulkForceSync = vi.fn();
+    const { rerender } = render(
+      <Harness
+        onSnooze={vi.fn()}
+        onRhythm={vi.fn()}
+        onBulkSnooze={vi.fn()}
+        onBulkRhythm={vi.fn()}
+        onBulkDone={vi.fn()}
+        onBulkRead={vi.fn()}
+        onBulkForceSync={onBulkForceSync}
+      />
+    );
+    selectTwo();
+    fireEvent.contextMenu(row("acme/web"));
+    const menu = screen.getByRole("menu", { name: "Actions for 2 repositories" });
+    const entry = within(menu).getByRole("menuitem", { name: "Force sync" });
+    expect(entry).toHaveAccessibleDescription("Applies to 2 repositories");
+    fireEvent.click(entry);
+    expect(onBulkForceSync).toHaveBeenCalledWith(["acme--web", "other--docs"]);
+
+    rerender(
+      <Harness
+        onSnooze={vi.fn()}
+        onRhythm={vi.fn()}
+        onBulkSnooze={vi.fn()}
+        onBulkRhythm={vi.fn()}
+        onBulkDone={vi.fn()}
+        onBulkRead={vi.fn()}
+        onBulkForceSync={onBulkForceSync}
+        syncingRepoIds={new Set(["acme--web"])}
+      />
+    );
+    expect(screen.getByRole("status", { name: "Syncing acme/web" })).toBeInTheDocument();
+    fireEvent.contextMenu(row("acme/web"));
+    const busyMenu = screen.getByRole("menu", { name: "Actions for 2 repositories" });
+    expect(within(busyMenu).getByRole("menuitem", { name: "Syncing…" })).toBeDisabled();
+  });
 });
 
 describe("CommandPalette repository filtering", () => {

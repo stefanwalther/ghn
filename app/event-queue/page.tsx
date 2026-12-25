@@ -2,11 +2,33 @@
 
 import Link from "next/link";
 import * as React from "react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { SyncSpinner } from "@/components/ui/sync-spinner";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useEventQueueEnabled } from "@/lib/feature-flags";
-import { useQueue } from "@/lib/queries";
+import { useLiveQueue, type LiveQueueMode } from "@/lib/queries";
+
+const CONNECTION_BADGE: Record<
+  Exclude<LiveQueueMode, "idle">,
+  { label: string; ariaLabel: string; dotClass: string }
+> = {
+  live: {
+    label: "Live",
+    ariaLabel: "Live updates connected",
+    dotClass: "bg-emerald-500",
+  },
+  polling: {
+    label: "Polling",
+    ariaLabel: "Fallback polling active",
+    dotClass: "bg-amber-500",
+  },
+  connecting: {
+    label: "Connecting",
+    ariaLabel: "Connecting to live updates",
+    dotClass: "bg-muted-foreground/60",
+  },
+};
 
 function formatAge(ms: number): string {
   if (ms <= 0) return "just now";
@@ -26,7 +48,7 @@ function formatTime(ms: number): string {
 
 export default function EventQueuePage() {
   const { enabled, mounted } = useEventQueueEnabled();
-  const queueQuery = useQueue({ enabled: mounted && enabled });
+  const { query: queueQuery, mode } = useLiveQueue({ enabled: mounted && enabled });
   const refreshing = queueQuery.isFetching && !queueQuery.isPending;
 
   if (!mounted) {
@@ -80,16 +102,32 @@ export default function EventQueuePage() {
             Pending writebacks waiting for their next retry against GitHub.
           </p>
         </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() => void queueQuery.refetch()}
-          disabled={refreshing || queueQuery.isPending}
-          aria-label="Refresh event queue"
-        >
-          <SyncSpinner spinning={refreshing} />
-          Refresh
-        </Button>
+        <div className="flex items-center gap-2">
+          {!queueQuery.isPending && mode !== "idle" ? (
+            <Badge
+              variant="muted"
+              className="gap-1.5 font-normal"
+              aria-label={CONNECTION_BADGE[mode].ariaLabel}
+              title={CONNECTION_BADGE[mode].ariaLabel}
+            >
+              <span
+                aria-hidden="true"
+                className={`inline-block h-1.5 w-1.5 rounded-full ${CONNECTION_BADGE[mode].dotClass}`}
+              />
+              {CONNECTION_BADGE[mode].label}
+            </Badge>
+          ) : null}
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => void queueQuery.refetch()}
+            disabled={refreshing || queueQuery.isPending}
+            aria-label="Refresh event queue"
+          >
+            <SyncSpinner spinning={refreshing} />
+            Refresh
+          </Button>
+        </div>
       </div>
 
       {queueQuery.isPending ? (

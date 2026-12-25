@@ -5,6 +5,7 @@ import { renderHook, act } from "@testing-library/react";
 import { AppShell } from "@/components/app-shell";
 import { CommandPalette } from "@/components/search/command-palette";
 import SettingsPage from "@/app/settings/page";
+import EventQueuePage from "@/app/event-queue/page";
 import { FEATURE_FLAGS_KEY, useEventQueueEnabled } from "@/lib/feature-flags";
 import { useUIStore, resetUIStore } from "@/lib/ui-store";
 import { createTestQueryClient } from "./support/render-with-query";
@@ -176,5 +177,49 @@ describe("event queue feature flag", () => {
     });
 
     expect(result.current.enabled).toBe(true);
+  });
+
+  test("toggling the event queue flag off from Settings closes any live stream and stops queue fetches", async () => {
+    const closeSpy = vi.fn();
+    const openedUrls: string[] = [];
+    class SpyEventSource {
+      constructor(url: string) {
+        openedUrls.push(url);
+      }
+      addEventListener() {}
+      removeEventListener() {}
+      close = closeSpy;
+    }
+    vi.stubGlobal("EventSource", SpyEventSource);
+    localStorage.setItem(FEATURE_FLAGS_KEY, JSON.stringify({ eventQueue: true }));
+    const fetchMock = installFetch();
+
+    renderWithClient(
+      <>
+        <SettingsPage />
+        <EventQueuePage />
+      </>
+    );
+
+    const checkbox = (await screen.findByRole("checkbox", {
+      name: "Show the Event queue menu entry",
+    })) as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+    expect(openedUrls).toEqual(["/api/queue/stream"]);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    const queueFetchesBefore = fetchMock.mock.calls.filter((c) =>
+      String(c[0]).startsWith("/api/queue")
+    ).length;
+
+    fireEvent.click(checkbox);
+
+    expect(checkbox.checked).toBe(false);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/hidden until you turn it on/)).toBeInTheDocument();
+    const queueFetchesAfter = fetchMock.mock.calls.filter((c) =>
+      String(c[0]).startsWith("/api/queue")
+    ).length;
+    expect(queueFetchesAfter).toBe(queueFetchesBefore);
   });
 });

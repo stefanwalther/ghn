@@ -439,6 +439,10 @@ if [ "${MODE}" = "prod" ]; then
     BUILD_REASON="$(bundle_stale_reason || true)"
   fi
   if [ -n "${BUILD_REASON}" ]; then
+    if [ -d .next ]; then
+      echo "ensure-web.sh: clearing stale Next.js cache (.next) for a clean rebuild"
+      rm -rf .next
+    fi
     echo "ensure-web.sh: building production bundle (${BUILD_REASON})"
     bun run build || exit 1
   else

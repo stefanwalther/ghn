@@ -12,9 +12,12 @@ import {
   type AgeFilter,
 } from "@/lib/filters";
 import {
+  ageCondition,
   DEFAULT_PAGE_SIZE,
   decodeCursor,
   encodeCursor,
+  inboxOpenPageQuery,
+  inboxQuietOrderQuery,
   MAX_PAGE_SIZE,
   parsePageLimit,
   readInboxPage,
@@ -437,5 +440,222 @@ describe("a main flow row", () => {
       expect(item.wokeAt).toBe(expectedWokeAt);
       expect(item.repositoryName).toBe(repo ? repo.fullName : GHOST);
     }
+  });
+});
+
+describe("US4 query optimizations preserve exact parity", () => {
+  test("ageCondition with suppressIndex emits unary-plus bounds and preserves exact row match", async () => {
+    const cond = ageCondition(["7d"], NOW, { suppressIndex: true });
+    expect(cond).toBeDefined();
+    const withNormal = await handle.db
+      .select({ id: notifications.id })
+      .from(notifications)
+      .where(ageCondition(["7d"], NOW));
+    const withSuppressed = await handle.db
+      .select({ id: notifications.id })
+      .from(notifications)
+      .where(cond);
+    expect(withSuppressed.map((r) => r.id).sort()).toEqual(withNormal.map((r) => r.id).sort());
+  });
+
+  const quietIds = REPOS.filter(
+    (repo) =>
+      isSnoozed(repo.snoozedUntil ?? null, NOW) ||
+      !isDue(
+        {
+          id: repo.id,
+          rhythm: repo.rhythm,
+          nextDueAt: repo.nextDueAt ?? null,
+          lastPromotedAt: repo.lastPromotedAt ?? null,
+        },
+        NOW
+      )
+  ).map((repo) => repo.id);
+
+  test("inboxOpenPageQuery matches reference open main flow including orphan repos and multi-repo filters", async () => {
+    for (const repos of [[], ["imm", "weekly-later", "weekly-due"], [GHOST]]) {
+      const f = filters({ states: ["unread"], repos });
+      const expected = reference(rows, f, NOW);
+      const actual = await inboxOpenPageQuery(
+        handle.db,
+        { filters: f, now: NOW },
+        { limit: MAX_PAGE_SIZE, cursor: null },
+        quietIds
+      );
+      expect(actual.map((r) => r.id)).toEqual(expected.mainFlow);
+    }
+  });
+
+  test("inboxQuietOrderQuery preserves tie-breaks and age filters for both untyped and typed queries", async () => {
+    const tieDb = createMemoryDb();
+    try {
+      const olderTs = NOW - 400 * 86_400_000;
+      const recentTs = NOW - 1_000;
+      const key = (ts: number, id: string) => `${String(ts).padStart(20, "0")}${id}`;
+
+      await tieDb.db.insert(repositories).values([
+        {
+          id: "q-a",
+          fullName: "acme/q-a",
+          ownership: "owned",
+          rhythm: "weekly",
+          nextDueAt: NOW + 7 * 86_400_000,
+          createdAt: olderTs - 1_000,
+        },
+        {
+          id: "q-b",
+          fullName: "acme/q-b",
+          ownership: "owned",
+          rhythm: "weekly",
+          nextDueAt: NOW + 7 * 86_400_000,
+          createdAt: olderTs - 1_000,
+        },
+      ]);
+
+      await tieDb.db.insert(notifications).values([
+        // Same-timestamp ties in q-a inside `older`: untyped winner is "21", PR winner is "18".
+        {
+          id: "19",
+          repositoryId: "q-a",
+          subject: "Issue 19",
+          subjectType: "Issue",
+          reason: "subscribed",
+          createdAt: olderTs,
+          isRead: 0,
+          isDone: 0,
+          localUnread: 0,
+          sourceUrl: "https://github.com/acme/q-a/issues/19",
+        },
+        {
+          id: "21",
+          repositoryId: "q-a",
+          subject: "Issue 21",
+          subjectType: "Issue",
+          reason: "subscribed",
+          createdAt: olderTs,
+          isRead: 0,
+          isDone: 0,
+          localUnread: 0,
+          sourceUrl: "https://github.com/acme/q-a/issues/21",
+        },
+        {
+          id: "15",
+          repositoryId: "q-a",
+          subject: "PR 15",
+          subjectType: "PullRequest",
+          reason: "review_requested",
+          createdAt: olderTs,
+          isRead: 0,
+          isDone: 0,
+          localUnread: 0,
+          sourceUrl: "https://github.com/acme/q-a/pull/15",
+        },
+        {
+          id: "18",
+          repositoryId: "q-a",
+          subject: "PR 18",
+          subjectType: "PullRequest",
+          reason: "review_requested",
+          createdAt: olderTs,
+          isRead: 0,
+          isDone: 0,
+          localUnread: 0,
+          sourceUrl: "https://github.com/acme/q-a/pull/18",
+        },
+        // Newer row outside the `older` age range in q-a.
+        {
+          id: "99",
+          repositoryId: "q-a",
+          subject: "Recent PR 99",
+          subjectType: "PullRequest",
+          reason: "review_requested",
+          createdAt: recentTs,
+          isRead: 0,
+          isDone: 0,
+          localUnread: 0,
+          sourceUrl: "https://github.com/acme/q-a/pull/99",
+        },
+        // q-b only has a row outside `older` (and is an Issue, not a PR).
+        {
+          id: "30",
+          repositoryId: "q-b",
+          subject: "Recent Issue 30",
+          subjectType: "Issue",
+          reason: "subscribed",
+          createdAt: recentTs,
+          isRead: 0,
+          isDone: 0,
+          localUnread: 0,
+          sourceUrl: "https://github.com/acme/q-b/issues/30",
+        },
+      ]);
+
+      const toMap = (list: Array<{ repositoryId: string; newest: string | null }>) =>
+        new Map(list.filter((r) => r.newest !== null).map((r) => [r.repositoryId, r.newest]));
+
+      const untypedOlder = await inboxQuietOrderQuery(
+        tieDb.db,
+        { filters: filters({ states: ["unread"], ages: ["older"] }), now: NOW },
+        ["q-a", "q-b"]
+      );
+      expect(toMap(untypedOlder)).toEqual(new Map([["q-a", key(olderTs, "21")]]));
+
+      const typedOlder = await inboxQuietOrderQuery(
+        tieDb.db,
+        {
+          filters: filters({ states: ["unread"], ages: ["older"], types: ["pull_request"] }),
+          now: NOW,
+        },
+        ["q-a", "q-b"]
+      );
+      expect(toMap(typedOlder)).toEqual(new Map([["q-a", key(olderTs, "18")]]));
+
+      const untypedAllAges = await inboxQuietOrderQuery(
+        tieDb.db,
+        { filters: filters({ states: ["unread"] }), now: NOW },
+        ["q-a", "q-b"]
+      );
+      expect(toMap(untypedAllAges)).toEqual(
+        new Map([
+          ["q-a", key(recentTs, "99")],
+          ["q-b", key(recentTs, "30")],
+        ])
+      );
+
+      const typedAllAges = await inboxQuietOrderQuery(
+        tieDb.db,
+        { filters: filters({ states: ["unread"], types: ["pull_request"] }), now: NOW },
+        ["q-a", "q-b"]
+      );
+      expect(toMap(typedAllAges)).toEqual(new Map([["q-a", key(recentTs, "99")]]));
+    } finally {
+      tieDb.close();
+    }
+  });
+
+  test("zero-match quiet-only repo filter returns empty mainFlow with exact quiet counts", async () => {
+    await expectParity(filters({ states: ["unread"], repos: ["weekly-later"] }));
+    await expectParity(
+      filters({ states: ["unread"], repos: ["imm-snoozed", "monthly-later-snoozed"] })
+    );
+  });
+
+  test("inboxQuietOrderQuery bounds every correlated seek on created_at for disjoint age filters", async () => {
+    await expectParity(filters({ states: ["unread"], ages: ["24h", "older"] }));
+
+    const built = inboxQuietOrderQuery(
+      handle.db,
+      { filters: filters({ states: ["unread"], ages: ["24h", "older"] }), now: NOW },
+      quietIds
+    ).toSQL();
+    const plan = handle.sqlite
+      .prepare(`EXPLAIN QUERY PLAN ${built.sql}`)
+      .all(...(built.params as (string | number | null)[]))
+      .map((row) => String((row as { detail: string }).detail));
+
+    const notifSeeks = plan.filter((line) => line.includes("notifications_repo_done_created_idx"));
+    expect(notifSeeks).toHaveLength(2);
+    expect(notifSeeks[0]).toContain("created_at>");
+    expect(notifSeeks[1]).toContain("created_at<");
   });
 });

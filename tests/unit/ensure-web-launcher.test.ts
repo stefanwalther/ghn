@@ -280,6 +280,21 @@ describe("production staleness", () => {
     expect(again.calls).toEqual([]);
   });
 
+  test("rebuilding in production clears stale .next cache before building", { timeout: 30_000 }, () => {
+    expect(launch("--no-open").status).toBe(0);
+    const stalePack = join(box.app, ".next/cache/webpack/client-production/2.pack");
+    mkdirSync(join(box.app, ".next/cache/webpack/client-production"), { recursive: true });
+    writeFileSync(stalePack, "stale-v0.18.1-css-cache");
+
+    writeFileSync(join(box.app, "app/page.tsx"), "export default function Page() { return 99; }\n");
+    const run = launch("--no-open");
+    expect(run.status).toBe(0);
+    expect(restarted(run)).toBe(true);
+    expect(built(run)).toBe(true);
+    expect(existsSync(stalePack)).toBe(false);
+    expect(existsSync(join(box.app, ".next/BUILD_ID"))).toBe(true);
+  });
+
   test("a second edit to an already dirty file still rebuilds", { timeout: 30_000 }, () => {
     writeFileSync(join(box.app, "app/page.tsx"), "export default function Page() { return 1; }\n");
     expect(launch("--no-open").status).toBe(0);

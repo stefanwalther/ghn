@@ -1,5 +1,5 @@
 import type { Locator, Page } from "@playwright/test";
-import { expect, inboxRows, test } from "./fixtures";
+import { expect, inboxRows, standInRequests, test } from "./fixtures";
 
 /**
  * The row menus journey.
@@ -171,5 +171,33 @@ test.describe("repository row menu", () => {
           ?.getAttribute("data-repo-row") ?? null
     );
     expect(focusedRow).toBe("acme--web");
+  });
+
+  test("Force sync in the repository menu syncs that repository directly from GitHub", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const sidebar = page.locator('section[aria-label="Repository filters"]');
+    const web = sidebar.getByRole("button", { name: "Filter by acme/web" });
+    await web.scrollIntoViewIfNeeded();
+    await web.click({ button: "right" });
+
+    const menu = page.getByRole("menu", { name: "Actions for acme/web" });
+    await expect(menu).toBeVisible();
+    const syncResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/repositories/acme--web/sync") &&
+        response.request().method() === "POST"
+    );
+    await menu.getByRole("menuitem", { name: "Force sync" }).click();
+
+    expect((await syncResponse).status()).toBe(200);
+    await expect(page.getByText(/^Synced acme\/web/)).toBeVisible();
+
+    const requests = await standInRequests();
+    expect(requests.some((r) => r.method === "GET" && r.path === "/repos/acme/web/notifications")).toBe(
+      true
+    );
+    expect(requests.some((r) => r.method === "GET" && r.path === "/notifications")).toBe(false);
   });
 });

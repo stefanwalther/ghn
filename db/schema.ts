@@ -1,24 +1,20 @@
 import { sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
-export const repositories = sqliteTable(
-  "repositories",
-  {
-    id: text("id").primaryKey(),
-    fullName: text("full_name").notNull().unique(),
-    ownership: text("ownership").notNull().$type<"owned" | "watched">(),
-    rhythm: text("rhythm")
-      .notNull()
-      .$type<"immediate" | "weekly" | "biweekly" | "monthly">(),
-    lastPromotedAt: integer("last_promoted_at"),
-    nextDueAt: integer("next_due_at"),
-    snoozedUntil: integer("snoozed_until"),
-    pinned: integer("pinned").notNull().default(0),
-    unreachable: integer("unreachable").notNull().default(0),
-    createdAt: integer("created_at").notNull(),
-  },
-  (t) => ({ rhythmIdx: index("repositories_rhythm_idx").on(t.rhythm) })
-);
+export const repositories = sqliteTable("repositories", {
+  id: text("id").primaryKey(),
+  fullName: text("full_name").notNull().unique(),
+  ownership: text("ownership").notNull().$type<"owned" | "watched">(),
+  rhythm: text("rhythm")
+    .notNull()
+    .$type<"immediate" | "weekly" | "biweekly" | "monthly">(),
+  lastPromotedAt: integer("last_promoted_at"),
+  nextDueAt: integer("next_due_at"),
+  snoozedUntil: integer("snoozed_until"),
+  pinned: integer("pinned").notNull().default(0),
+  unreachable: integer("unreachable").notNull().default(0),
+  createdAt: integer("created_at").notNull(),
+});
 
 export const notifications = sqliteTable(
   "notifications",
@@ -93,6 +89,10 @@ export const writebackQueue = sqliteTable(
   },
   (t) => ({
     threadActionIdx: index("writeback_queue_thread_action_idx").on(t.threadId, t.action),
+    createdIdx: index("writeback_queue_created_idx").on(t.createdAt, t.id),
+    failedIdx: index("writeback_queue_failed_idx")
+      .on(t.id)
+      .where(sql`${t.attempts} > 0 OR ${t.lastError} IS NOT NULL`),
   })
 );
 

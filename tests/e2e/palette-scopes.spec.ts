@@ -513,4 +513,74 @@ test.describe("palette search scopes", () => {
     );
     expect(Math.abs(widthAfterReset - 256)).toBeLessThanOrEqual(1);
   });
+
+  test("sidebar resize handle stays visible and shows ew-resize when there is no scrollbar", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/");
+    const handle = page.getByRole("separator", { name: "Resize filters sidebar" });
+    await expect(handle).toBeVisible();
+    await expect(page.getByRole("button", { name: "Filter by acme/web" })).toBeVisible();
+
+    // Collapse type filters so the populated sidebar fits without a vertical scrollbar.
+    await page.getByRole("button", { name: /collapse type filters/i }).click();
+    await expect(page.getByRole("button", { name: /expand type filters/i })).toBeVisible();
+
+    const state = await page.evaluate(() => {
+      const asideEl = document.querySelector("aside.filter-aside");
+      const scrollEl = asideEl?.querySelector("[data-sidebar-scroll]");
+      const handleEl = document.querySelector(
+        '[role="separator"][aria-label="Resize filters sidebar"]'
+      );
+      const mainCol = asideEl?.nextElementSibling;
+      if (!asideEl || !scrollEl || !handleEl || !mainCol) {
+        throw new Error("sidebar resize layout not rendered");
+      }
+      const ar = asideEl.getBoundingClientRect();
+      const hr = handleEl.getBoundingClientRect();
+      const mr = mainCol.getBoundingClientRect();
+      const hit = document.elementFromPoint(hr.left + hr.width / 2, hr.top + hr.height / 2);
+      return {
+        hasScrollbar: scrollEl.scrollHeight > scrollEl.clientHeight,
+        aside: { right: ar.right, width: ar.width, height: ar.height },
+        mainLeft: mr.left,
+        handle: {
+          left: hr.left,
+          right: hr.right,
+          top: hr.top,
+          width: hr.width,
+          height: hr.height,
+          display: getComputedStyle(handleEl).display,
+          cursor: getComputedStyle(handleEl).cursor,
+        },
+        hitIsHandle: hit === handleEl || handleEl.contains(hit),
+        hitCursor: hit ? getComputedStyle(hit).cursor : null,
+      };
+    });
+
+    expect(state.hasScrollbar).toBe(false);
+    expect(state.handle.display).toBe("flex");
+    expect(state.handle.width).toBeGreaterThanOrEqual(14);
+    expect(state.handle.height).toBeGreaterThan(0);
+    expect(state.handle.left).toBeGreaterThanOrEqual(state.aside.right - 0.5);
+    expect(state.handle.right).toBeLessThanOrEqual(state.mainLeft + 0.5);
+    expect(state.handle.cursor).toBe("ew-resize");
+    expect(state.hitIsHandle).toBe(true);
+    expect(state.hitCursor).toBe("ew-resize");
+
+    // Hover reveals the indicator and dragging resizes cleanly without a scrollbar.
+    const startX = state.handle.left + state.handle.width / 2;
+    const startY = state.handle.top + state.handle.height / 2;
+    await page.mouse.move(startX, startY);
+    await expect(handle.locator("span")).toHaveCSS("opacity", "1");
+
+    await page.mouse.down();
+    await page.mouse.move(startX + 48, startY, { steps: 4 });
+    await page.mouse.up();
+    const widthAfterDrag = await page.evaluate(
+      () => document.querySelector("aside.filter-aside")!.getBoundingClientRect().width
+    );
+    expect(Math.abs(widthAfterDrag - (state.aside.width + 48))).toBeLessThanOrEqual(2);
+  });
 });

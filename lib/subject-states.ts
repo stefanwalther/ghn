@@ -1,4 +1,4 @@
-import { and, eq, inArray, like, or } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { notifications, syncState } from "@/db/schema";
 import type { Db } from "@/db/client";
 import { writeTransaction, type Tx } from "@/db/tx";
@@ -9,6 +9,7 @@ import {
 } from "@/lib/github";
 import { chunkIds, mapWithLimit } from "@/lib/batch";
 import { readSubjectRetries } from "@/lib/subject-retries";
+import { parseSubjectUrl } from "@/lib/subject-number";
 
 const API_VERSION = "2022-11-28";
 const GRAPHQL_TIMEOUT_MS = 10_000;
@@ -84,34 +85,9 @@ export function parseSubjectRef(row: {
   subjectType: string | null;
   sourceUrl: string;
 }): SubjectRef | null {
-  if (row.subjectType !== "PullRequest" && row.subjectType !== "Issue") {
-    return null;
-  }
-  if (!row.sourceUrl) return null;
-  let parsed: URL;
-  try {
-    parsed = new URL(row.sourceUrl);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    return null;
-  }
-  const match = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/(pull|issues)\/(\d+)(?:\/|$)/);
-  if (!match?.[1] || !match?.[2] || !match?.[3] || !match?.[4]) {
-    return null;
-  }
-  const urlKind = match[3] === "pull" ? "PullRequest" : "Issue";
-  if (urlKind !== row.subjectType) return null;
-  const number = Number.parseInt(match[4], 10);
-  if (!Number.isSafeInteger(number) || number <= 0) return null;
-  return {
-    id: row.id,
-    owner: match[1],
-    repo: match[2],
-    kind: row.subjectType,
-    number,
-  };
+  const parsed = parseSubjectUrl(row);
+  if (!parsed) return null;
+  return { id: row.id, ...parsed };
 }
 
 function buildBatchQuery(repos: SubjectBatchRepo[]): string {
@@ -290,8 +266,19 @@ export async function prefetchActiveSubjects(
   token: string,
   opts?: {
     skipIds?: Set<string>;
+    repositoryId?: string;
   }
 ): Promise<PrefetchedSubjectStates> {
+  const filters = [
+    eq(notifications.isDone, 0),
+    or(
+      and(eq(notifications.subjectType, "PullRequest"), eq(notifications.prMerged, 0)),
+      eq(notifications.subjectType, "Issue")
+    ),
+  ];
+  if (opts?.repositoryId) {
+    filters.push(eq(notifications.repositoryId, opts.repositoryId));
+  }
   const candidates = await db
     .select({
       id: notifications.id,
@@ -303,15 +290,7 @@ export async function prefetchActiveSubjects(
       sourceUrl: notifications.sourceUrl,
     })
     .from(notifications)
-    .where(
-      and(
-        eq(notifications.isDone, 0),
-        or(
-          and(eq(notifications.subjectType, "PullRequest"), eq(notifications.prMerged, 0)),
-          eq(notifications.subjectType, "Issue")
-        )
-      )
-    );
+    .where(and(...filters));
 
   const pendingRetries = await readSubjectRetries(db);
   const excluded = new Set<string>(opts?.skipIds ?? []);
@@ -382,17 +361,25 @@ async function readPendingThreadChecks(
   const rows = await db
     .select()
     .from(syncState)
-    .where(like(syncState.key, `${THREAD_CHECK_PREFIX}%`));
+    .where(sql`${syncState.key} GLOB ${`${THREAD_CHECK_PREFIX}*`}`);
   const pending = new Map<string, PendingThreadCheck>();
+  const corrupt: Array<{ key: string; value: string }> = [];
   for (const row of rows) {
     const entry = parsePendingThreadCheck(row.value);
     if (entry && row.key === `${THREAD_CHECK_PREFIX}${entry.id}`) {
       pending.set(entry.id, entry);
     } else {
-      await db
-        .delete(syncState)
-        .where(and(eq(syncState.key, row.key), eq(syncState.value, row.value)));
+      corrupt.push({ key: row.key, value: row.value });
     }
+  }
+  if (corrupt.length > 0) {
+    writeTransaction(db, (tx) => {
+      for (const row of corrupt) {
+        tx.delete(syncState)
+          .where(and(eq(syncState.key, row.key), eq(syncState.value, row.value)))
+          .run();
+      }
+    });
   }
   return pending;
 }
@@ -442,6 +429,8 @@ export async function applyActiveSubjectUpdates(
     syncedThreadIds?: Set<string>;
     maxThreadChecks?: number;
     now?: number;
+    repositoryId?: string;
+    forceThreadChecks?: boolean;
   }
 ): Promise<RefreshActiveSubjectsResult> {
   const now = opts?.now ?? nowMs();
@@ -499,12 +488,13 @@ export async function applyActiveSubjectUpdates(
   const candidateIds = [...pendingChecks.keys()];
   const currentById = new Map<
     string,
-    { id: string; isDone: number; isRead: number; localUnread: number }
+    { id: string; repositoryId: string; isDone: number; isRead: number; localUnread: number }
   >();
   for (const chunk of chunkIds(candidateIds)) {
     const rows = await db
       .select({
         id: notifications.id,
+        repositoryId: notifications.repositoryId,
         isDone: notifications.isDone,
         isRead: notifications.isRead,
         localUnread: notifications.localUnread,
@@ -521,6 +511,9 @@ export async function applyActiveSubjectUpdates(
 
   for (const entry of pendingChecks.values()) {
     const current = currentById.get(entry.id);
+    if (opts?.repositoryId && (!current || current.repositoryId !== opts.repositoryId)) {
+      continue;
+    }
     if (
       syncedThreadIds?.has(entry.id) ||
       !current ||
@@ -531,7 +524,7 @@ export async function applyActiveSubjectUpdates(
       obsoleteIds.push(entry.id);
       continue;
     }
-    if (entry.nextAttemptAt <= now) {
+    if (opts?.forceThreadChecks || entry.nextAttemptAt <= now) {
       due.push(entry);
     }
   }
@@ -616,15 +609,20 @@ export async function refreshActiveSubjects(
     syncedThreadIds?: Set<string>;
     maxThreadChecks?: number;
     now?: number;
+    repositoryId?: string;
+    forceThreadChecks?: boolean;
   }
 ): Promise<RefreshActiveSubjectsResult> {
   const prefetched = await prefetchActiveSubjects(db, token, {
     skipIds: opts?.skipIds,
+    repositoryId: opts?.repositoryId,
   });
   return applyActiveSubjectUpdates(db, token, prefetched, {
     skipIds: opts?.skipIds,
     syncedThreadIds: opts?.syncedThreadIds,
     maxThreadChecks: opts?.maxThreadChecks,
     now: opts?.now,
+    repositoryId: opts?.repositoryId,
+    forceThreadChecks: opts?.forceThreadChecks,
   });
 }

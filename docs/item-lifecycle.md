@@ -151,7 +151,8 @@ These checks must exist and stay green:
   `lib/notifications-cache.ts`
 - `app/api/notifications/route.ts`, `lib/notifications-query.ts`,
   `app/api/notifications/bulk/route.ts`
-- `app/api/sync/route.ts`, `app/api/thread/sync/route.ts`
+- `app/api/sync/route.ts`, `app/api/thread/sync/route.ts`,
+  `app/api/repositories/[id]/sync/route.ts`
 - `lib/sync.ts`, `lib/queue.ts`, `lib/background-drain.ts`, `lib/digest.ts`
 - Pin owns only: `app/repos/page.tsx`, `components/repos/repo-row.tsx`,
   `components/inbox/filter-sidebar.tsx`, `components/inbox/repo-snooze-menu.tsx`,

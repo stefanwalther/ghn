@@ -6,6 +6,15 @@ import { HintTooltip } from "@/components/ui/hint-tooltip";
 import { SyncSpinner } from "@/components/ui/sync-spinner";
 import { formatRelativeTime } from "@/lib/format-relative";
 import { pollWindow } from "@/lib/inbox-state";
+import {
+  effectiveServerNow,
+  isSyncStale,
+  nextAutoSyncDelayMs,
+  shouldTriggerAutoSync,
+  useAutoSyncMode,
+} from "@/lib/sync-settings";
+import { useUIStore } from "@/lib/ui-store";
+import { cn } from "@/lib/utils";
 
 /** Cadence while the poll-window countdown is visible. */
 const COUNTDOWN_TICK_MS = 1_000;
@@ -77,23 +86,29 @@ function useShiftHeld(): boolean {
 
 export interface SyncStatusControlsProps {
   lastSyncAt: number | null;
+  serverNow?: number | null;
+  fetchedAt?: number | null;
+  connected?: boolean | null;
   pollSecs: number;
-  stale: boolean;
   /** A sync request is in flight. */
   syncing: boolean;
   /** The inbox list is refetching. */
   refreshing: boolean;
-  onRefresh: (opts?: { full?: boolean }) => void;
+  onRefresh: (opts?: { full?: boolean; auto?: boolean }) => void;
 }
 
 /**
- * The inbox header's refresh button and "Synced 2 mins ago · 42s" label.
- * Owns the clock and the Shift modifier, so neither re-renders the inbox.
+ * The inbox header's unified refresh and sync-age control, plus automatic
+ * sync triggers (on open, tab return, and optional visible-tab polling).
+ * Owns the clock, the Shift modifier, and auto-sync listeners so none of
+ * them re-render the inbox rows.
  */
 export function SyncStatusControls({
   lastSyncAt,
+  serverNow = null,
+  fetchedAt = null,
+  connected = null,
   pollSecs,
-  stale,
   syncing,
   refreshing,
   onRefresh,
@@ -101,9 +116,144 @@ export function SyncStatusControls({
   const clock = usePollClock(lastSyncAt, pollSecs);
   const inPollWindow = clock.inWindow && !syncing;
   const shiftHeld = useShiftHeld();
+  const { mode: autoSyncMode, mounted: syncSettingsMounted } = useAutoSyncMode();
+  const lastSyncCompletedAt = useUIStore((s) => s.lastSyncCompletedAt);
+  const lastSyncFailureAt = useUIStore((s) => s.lastSyncFailureAt);
+
+  const autoStateRef = React.useRef({
+    mode: autoSyncMode,
+    lastSyncAt,
+    serverNow,
+    fetchedAt,
+    pollSecs,
+    syncing,
+    refreshing,
+    connected,
+    lastCompletedAt: lastSyncCompletedAt,
+    lastFailureAt: lastSyncFailureAt,
+    onRefresh,
+  });
+  autoStateRef.current = {
+    mode: autoSyncMode,
+    lastSyncAt,
+    serverNow,
+    fetchedAt,
+    pollSecs,
+    syncing,
+    refreshing,
+    connected,
+    lastCompletedAt: lastSyncCompletedAt,
+    lastFailureAt: lastSyncFailureAt,
+    onRefresh,
+  };
+
+  const maybeAutoSync = React.useCallback(() => {
+    const s = autoStateRef.current;
+    const visible = typeof document === "undefined" || document.visibilityState === "visible";
+    if (
+      shouldTriggerAutoSync({
+        mode: s.mode,
+        lastSyncAt: s.lastSyncAt,
+        serverNow: s.serverNow,
+        fetchedAt: s.fetchedAt,
+        nowMs: Date.now(),
+        pollSecs: s.pollSecs,
+        syncing: s.syncing || s.refreshing,
+        connected: s.connected,
+        visible,
+        lastFailureAt: s.lastFailureAt,
+        lastCompletedAt: s.lastCompletedAt,
+      })
+    ) {
+      s.onRefresh({ auto: true });
+    }
+  }, []);
+
+  const timerRef = React.useRef<number | null>(null);
+
+  const clearAutoTimer = React.useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const scheduleAutoTimer = React.useCallback(() => {
+    clearAutoTimer();
+    const s = autoStateRef.current;
+    const visible = typeof document === "undefined" || document.visibilityState === "visible";
+    const delayMs = nextAutoSyncDelayMs({
+      mode: s.mode,
+      lastSyncAt: s.lastSyncAt,
+      serverNow: s.serverNow,
+      fetchedAt: s.fetchedAt,
+      nowMs: Date.now(),
+      pollSecs: s.pollSecs,
+      syncing: s.syncing || s.refreshing,
+      connected: s.connected,
+      visible,
+      lastFailureAt: s.lastFailureAt,
+      lastCompletedAt: s.lastCompletedAt,
+    });
+    if (delayMs === null || delayMs <= 0) return;
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      maybeAutoSync();
+    }, delayMs);
+  }, [clearAutoTimer, maybeAutoSync]);
+
+  React.useEffect(() => {
+    if (!syncSettingsMounted) return;
+    maybeAutoSync();
+    scheduleAutoTimer();
+    return clearAutoTimer;
+  }, [
+    syncSettingsMounted,
+    autoSyncMode,
+    lastSyncAt,
+    serverNow,
+    fetchedAt,
+    connected,
+    syncing,
+    refreshing,
+    lastSyncCompletedAt,
+    lastSyncFailureAt,
+    maybeAutoSync,
+    scheduleAutoTimer,
+    clearAutoTimer,
+  ]);
+
+  React.useEffect(() => {
+    if (!syncSettingsMounted || autoSyncMode === "manual") return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        maybeAutoSync();
+        scheduleAutoTimer();
+      } else {
+        clearAutoTimer();
+      }
+    };
+    const onFocus = () => {
+      maybeAutoSync();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [syncSettingsMounted, autoSyncMode, maybeAutoSync, scheduleAutoTimer, clearAutoTimer]);
+
+  const effectiveNow = effectiveServerNow(serverNow, fetchedAt, clock.nowMs);
+  const aged = isSyncStale(lastSyncAt, pollSecs, effectiveNow);
+  const tooltipLabel =
+    lastSyncAt !== null
+      ? `Last synced ${formatSyncTime(lastSyncAt)} · Click to refresh (Shift+click for full sync)`
+      : "Refresh from GitHub (Shift+click for full sync)";
+
   return (
-    <>
-      <HintTooltip label="Refresh from GitHub (Shift+click for full sync)">
+    <HintTooltip label={tooltipLabel}>
+      <span className="inline-flex">
         <Button
           variant="ghost"
           size="sm"
@@ -114,22 +264,31 @@ export function SyncStatusControls({
             onRefresh(full ? { full: true } : undefined);
           }}
           disabled={syncing || refreshing || (inPollWindow && !shiftHeld)}
+          className={cn(
+            "gap-1.5 text-xs font-normal tabular-nums",
+            aged && !syncing
+              ? "border border-border/80 bg-card/60 text-foreground"
+              : "text-muted-foreground"
+          )}
         >
           <SyncSpinner spinning={syncing || refreshing} />
-        </Button>
-      </HintTooltip>
-      {lastSyncAt !== null ? (
-        <HintTooltip label={`Last synced ${formatSyncTime(lastSyncAt)} · poll interval ${pollSecs}s`}>
-          <span className="inline-flex cursor-help items-baseline gap-1 text-xs tabular-nums text-muted-foreground">
-            {stale ? <span>Stale ·</span> : null}
-            <span>Synced {formatRelativeTime(lastSyncAt, clock.nowMs)}</span>
-            <span aria-hidden="true" className="inline-block min-w-[5ch] text-left">
-              {inPollWindow ? `· ${clock.countdownSecs}s` : ""}
+          {syncing ? (
+            <span>Syncing…</span>
+          ) : lastSyncAt !== null ? (
+            <span className="inline-flex items-baseline gap-1">
+              <span>Synced {formatRelativeTime(lastSyncAt, clock.nowMs)}</span>
+              {inPollWindow ? (
+                <span aria-hidden="true" className="inline-block min-w-[5ch] text-left">
+                  · {clock.countdownSecs}s
+                </span>
+              ) : null}
             </span>
-          </span>
-        </HintTooltip>
-      ) : null}
-    </>
+          ) : (
+            <span>Sync</span>
+          )}
+        </Button>
+      </span>
+    </HintTooltip>
   );
 }
 

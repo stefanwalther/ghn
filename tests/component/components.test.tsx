@@ -130,6 +130,44 @@ describe("NotificationList", () => {
     expect(list.getByText("subscribed")).toBeInTheDocument();
   });
 
+  test("shows the PR number inline on pull request rows without duplicating (#n) titles", () => {
+    renderList({
+      items: [
+        item,
+        secondItem,
+        {
+          ...item,
+          id: "n_003",
+          subject: "chore(deps): bump postgres from 3.4.7 to 3.4.9 (#819)",
+          sourceUrl: "https://github.com/stefanwalther/ghn/pull/819",
+        },
+        {
+          ...item,
+          id: "n_004",
+          subject: "Fallback PR without pull path",
+          sourceUrl: "https://github.com/stefanwalther/ghn",
+        },
+      ],
+    });
+
+    const list = within(screen.getByRole("list"));
+    const prNumberEl = list.getByText("#1");
+    expect(prNumberEl).toBeInTheDocument();
+    expect(prNumberEl.className).toContain("shrink-0");
+    expect(prNumberEl.className).toContain("font-mono");
+
+    // Non-PR rows (issues) and PR rows without a numeric pull URL omit a number.
+    expect(list.queryByText("#7")).not.toBeInTheDocument();
+    expect(list.getByText("Fallback PR without pull path")).toBeInTheDocument();
+
+    // Matching trailing (#819) is lifted into the non-shrinking mono suffix once.
+    expect(
+      list.getByText("chore(deps): bump postgres from 3.4.7 to 3.4.9")
+    ).toBeInTheDocument();
+    expect(list.getAllByText("#819")).toHaveLength(1);
+    expect(list.queryByText(/\(#819\)/)).not.toBeInTheDocument();
+  });
+
   test("shows the age of an item relative to the clock", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-01-15T10:05:00Z"));
@@ -478,6 +516,42 @@ describe("ItemDrawer", () => {
     ).toHaveAttribute("href", "https://github.com/acme/web/pull/1");
     expect(within(drawer).getByText("acme/web")).toBeInTheDocument();
     expect(within(drawer).getByText(/unread/)).toBeInTheDocument();
+  });
+
+  test("shows the PR number inline in the drawer heading for pull requests only", async () => {
+    stubThread(threadPayload, item.id);
+    renderDrawer(item);
+
+    const drawer = await screen.findByRole("dialog", { name: "Preview drawer" });
+    const heading = within(drawer).getByRole("heading", { level: 2 });
+    const prNumberEl = within(heading).getByText("#1");
+    expect(prNumberEl).toBeInTheDocument();
+    expect(prNumberEl.className).toContain("font-mono");
+
+    cleanup();
+
+    // Issues do not show a PR number in the heading.
+    stubThread(threadPayload, secondItem.id);
+    renderDrawer(secondItem);
+    const issueDrawer = await screen.findByRole("dialog", { name: "Preview drawer" });
+    const issueHeading = within(issueDrawer).getByRole("heading", { level: 2 });
+    expect(within(issueHeading).queryByText("#7")).not.toBeInTheDocument();
+
+    cleanup();
+
+    // Matching trailing (#819) is lifted into the mono suffix once.
+    const squashPr: InboxItem = {
+      ...item,
+      id: "n_819",
+      subject: "chore(deps): bump postgres from 3.4.7 to 3.4.9 (#819)",
+      sourceUrl: "https://github.com/stefanwalther/ghn/pull/819",
+    };
+    stubThread(threadPayload, squashPr.id);
+    renderDrawer(squashPr);
+    const squashDrawer = await screen.findByRole("dialog", { name: "Preview drawer" });
+    const squashHeading = within(squashDrawer).getByRole("heading", { level: 2 });
+    expect(within(squashHeading).getAllByText("#819")).toHaveLength(1);
+    expect(squashHeading.textContent).not.toContain("(#819)");
   });
 
   test("offers the triage actions", async () => {
@@ -1316,6 +1390,31 @@ describe("DigestSection", () => {
 
     expect(onRhythm).toHaveBeenCalledWith("acme--api", "immediate");
   });
+
+  test("offers Force sync for a quiet repository and shows its syncing indicator", () => {
+    const onForceSync = vi.fn();
+    const { rerender } = render(
+      <DigestSection
+        groups={groups}
+        onSnooze={vi.fn()}
+        onForceSync={onForceSync}
+      />
+    );
+
+    fireEvent.contextMenu(screen.getByText("acme/api"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Force sync" }));
+    expect(onForceSync).toHaveBeenCalledWith("acme--api");
+
+    rerender(
+      <DigestSection
+        groups={groups}
+        onSnooze={vi.fn()}
+        onForceSync={onForceSync}
+        syncingRepoIds={new Set(["acme--api"])}
+      />
+    );
+    expect(screen.getByRole("status", { name: "Syncing acme/api" })).toBeInTheDocument();
+  });
 });
 
 describe("RepoSnoozeMenu", () => {
@@ -1895,6 +1994,59 @@ describe("RepoSnoozeMenu", () => {
     fireEvent.mouseLeave(trigger.closest("[data-actions-row]")!);
     expect(trigger).not.toHaveAttribute("data-suppressed");
     expect(trigger).toHaveClass("group-hover/row:opacity-100");
+  });
+
+  test("hides Force sync without the handler", () => {
+    renderSnoozeMenu();
+
+    fireEvent.click(screen.getByRole("button", { name: "Actions for acme/web" }));
+
+    expect(screen.queryByRole("menuitem", { name: /Force sync/ })).not.toBeInTheDocument();
+  });
+
+  test("lists Force sync in Manage, reports the repo, and closes the menu", () => {
+    const onForceSync = vi.fn();
+    renderSnoozeMenu({
+      onMarkAllDone: vi.fn(),
+      markAllDoneCount: 4,
+      onMarkAllRead: vi.fn(),
+      markAllReadCount: 4,
+      onForceSync,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Actions for acme/web" }));
+
+    const menu = screen.getByRole("menu", { name: "Actions for acme/web" });
+    const entries = within(menu).getAllByRole("menuitem");
+    expect(entries.map((el) => el.textContent)).toEqual([
+      "Mark all as done (4)Removes from inbox",
+      expect.stringMatching(/^Snooze/),
+      "Mark all as read (4)Stays in list",
+      "Force sync",
+      "Open repo",
+      "Copy repo link",
+    ]);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Force sync" }), { detail: 1 });
+    expect(onForceSync).toHaveBeenCalledWith("acme--web");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Actions for acme/web" })).not.toHaveFocus();
+  });
+
+  test("shows Syncing and disables Force sync while in flight", () => {
+    const onForceSync = vi.fn();
+    renderSnoozeMenu({
+      onForceSync,
+      forceSyncBusy: true,
+      forceSyncDisabled: true,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Actions for acme/web" }));
+
+    const entry = screen.getByRole("menuitem", { name: "Syncing…" });
+    expect(entry).toBeDisabled();
+    fireEvent.click(entry);
+    expect(onForceSync).not.toHaveBeenCalled();
   });
 });
 

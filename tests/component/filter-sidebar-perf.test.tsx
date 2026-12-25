@@ -70,6 +70,8 @@ function renderSidebar(count: number, overrides: Record<string, unknown> = {}) {
     onRhythm: vi.fn(),
     onMarkAllDone: vi.fn(),
     onMarkAllRead: vi.fn(),
+    onForceSync: vi.fn(),
+    onBulkForceSync: vi.fn(),
     ...overrides,
   };
   const commits = { count: 0 };
@@ -188,10 +190,22 @@ describe("the memoized repository rows", () => {
         onRhythm: vi.fn(),
         onMarkAllDone: vi.fn(),
         onMarkAllRead: vi.fn(),
+        onForceSync: vi.fn(),
+        onBulkForceSync: vi.fn(),
       })
     );
 
     expect(badges.renders).toBeLessThan(10);
+  });
+
+  test("marking one repository syncing re-renders only that row", () => {
+    const { rerender } = renderSidebar(200, { onForceSync: vi.fn() });
+    badges.renders = 0;
+
+    act(() => rerender({ syncingRepoIds: new Set(["org--repo-3"]) }));
+
+    expect(badges.renders).toBeLessThan(10);
+    expect(screen.getByRole("status", { name: "Syncing org/repo-3" })).toBeInTheDocument();
   });
 });
 

@@ -44,11 +44,14 @@ import {
   useInfiniteNotifications,
   useMarkRepoDone,
   useMarkRepoRead,
+  useRepoSync,
   useSyncFlow,
   useThreadSync,
   useUpdateRepository,
   type BulkMutationBody,
+  type RepoSyncResponse,
 } from "@/lib/queries";
+import { syncErrorMessage } from "@/lib/sync-errors";
 import {
   hasRepoBulkAgeScope,
   matchesRepoDoneScope,
@@ -89,6 +92,9 @@ import { useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/query-keys";
 import { selectionKey } from "@/lib/list-selection";
 import { cn } from "@/lib/utils";
+
+/** Max concurrent per-repo force syncs in a bulk selection, keeping below the browser socket cap and GitHub secondary rate limits. */
+const BULK_FORCE_SYNC_CONCURRENCY = 3;
 
 // The preview drawer (markdown, checks, comments) loads the first time a
 // thread opens, not with the inbox.
@@ -248,6 +254,7 @@ function InboxView() {
     syncOne: syncThread,
     syncingIds,
   } = useThreadSync(filters);
+  const { syncRepo, syncingRepoIds } = useRepoSync();
   const updateRepo = useUpdateRepository();
   const bulkBusy = bulkMutation.isPending;
   // Central sync flow: manual refresh, poll window, and the truthful header
@@ -255,7 +262,8 @@ function InboxView() {
   const sync = useSyncFlow(filters);
   const {
     lastSyncAt,
-    stale,
+    serverNow: syncServerNow,
+    fetchedAt,
     syncError,
     conn,
     syncing,
@@ -429,7 +437,7 @@ function InboxView() {
   }, [status]);
 
   const refresh = sync.refresh;
-  const onHeaderRefresh = useStableCallback((opts?: { full?: boolean }) => {
+  const onHeaderRefresh = useStableCallback((opts?: { full?: boolean; auto?: boolean }) => {
     void refresh(opts);
   });
 
@@ -844,6 +852,154 @@ function InboxView() {
     await markRepoRead(ids);
   }
 
+  function repoDisplayName(id: string): string {
+    return (
+      repoFacets.find((r) => r.id === id)?.fullName ??
+      collapsed.find((g) => g.repositoryId === id)?.repositoryName ??
+      id
+    );
+  }
+
+  /** Forces a fresh GitHub sync for one repository without touching other repos. */
+  async function forceSyncRepo(id: string) {
+    if (pendingRepos.has(id) || syncingRepoIds.has(id)) return;
+    setNotice(null);
+    const repoName = repoDisplayName(id);
+    try {
+      const result = await syncRepo(id);
+      if (!result) return;
+      if (result.fresh === false) {
+        if (result.unreachable || result.reason === "not_found") {
+          say(`${repoName} is no longer reachable on GitHub.`);
+        } else {
+          say(syncErrorMessage(result.reason));
+        }
+        return;
+      }
+      await client
+        .refetchQueries({ queryKey: notifKey, exact: true }, { cancelRefetch: false })
+        .catch(() => null);
+      const markedDone = typeof result.markedDone === "number" ? result.markedDone : 0;
+      say(
+        markedDone > 0
+          ? `Synced ${repoName} (${markedDone} marked done).`
+          : `Synced ${repoName}.`,
+        "info"
+      );
+    } catch {
+      say(`Force sync failed for ${repoName}.`);
+    }
+  }
+
+  /** Forces a fresh GitHub sync for several selected repositories with bounded concurrency. */
+  async function bulkForceSync(ids: string[]) {
+    const fresh = ids.filter((id) => !pendingRepos.has(id) && !syncingRepoIds.has(id));
+    if (fresh.length === 0) return;
+    if (fresh.length === 1) {
+      await forceSyncRepo(fresh[0]!);
+      return;
+    }
+    setNotice(null);
+    const outcomes: Array<
+      | { status: "fulfilled"; value: RepoSyncResponse | null }
+      | { status: "rejected" }
+      | undefined
+    > = new Array(fresh.length);
+    let next = 0;
+    let stopReason: "auth" | "rate_limited" | null = null;
+    async function worker() {
+      while (!stopReason && next < fresh.length) {
+        const idx = next++;
+        const id = fresh[idx]!;
+        try {
+          const value = await syncRepo(id, { deferRefresh: true });
+          outcomes[idx] = { status: "fulfilled", value };
+          if (
+            value &&
+            value.fresh === false &&
+            (value.reason === "auth" || value.reason === "rate_limited")
+          ) {
+            stopReason = value.reason;
+          }
+        } catch {
+          outcomes[idx] = { status: "rejected" };
+        }
+      }
+    }
+    const workerCount = Math.min(BULK_FORCE_SYNC_CONCURRENCY, fresh.length);
+    await Promise.all(Array.from({ length: workerCount }, worker));
+    const succeeded: { id: string; markedDone: number }[] = [];
+    const failed: { id: string; reason?: unknown; unreachable?: boolean }[] = [];
+    let anyAuthError = stopReason === "auth";
+    for (let i = 0; i < fresh.length; i += 1) {
+      const id = fresh[i]!;
+      const outcome = outcomes[i];
+      if (!outcome) continue;
+      if (outcome.status === "fulfilled" && outcome.value && outcome.value.fresh !== false) {
+        const markedDone =
+          typeof outcome.value.markedDone === "number" ? outcome.value.markedDone : 0;
+        succeeded.push({ id, markedDone });
+      } else if (outcome.status === "fulfilled" && outcome.value) {
+        if (outcome.value.reason === "auth") anyAuthError = true;
+        failed.push({
+          id,
+          reason: outcome.value.reason,
+          unreachable: outcome.value.unreachable,
+        });
+      } else {
+        failed.push({ id });
+      }
+    }
+    void client.invalidateQueries({ queryKey: ["notifications"] });
+    void client.invalidateQueries({ queryKey: queryKeys.repositories() });
+    void client.invalidateQueries({ queryKey: ["thread"] });
+    if (succeeded.length > 0) {
+      void client.invalidateQueries({ queryKey: queryKeys.rateLimits() });
+      await client
+        .refetchQueries({ queryKey: notifKey, exact: true }, { cancelRefetch: false })
+        .catch(() => null);
+    }
+    if (anyAuthError) {
+      void client.invalidateQueries({ queryKey: queryKeys.connection() });
+      void client.invalidateQueries({ queryKey: queryKeys.settings() });
+    }
+    if (succeeded.length > 0) {
+      const totalMarkedDone = succeeded.reduce((n, item) => n + item.markedDone, 0);
+      const okNotice =
+        succeeded.length === 1
+          ? totalMarkedDone > 0
+            ? `Synced ${repoDisplayName(succeeded[0]!.id)} (${totalMarkedDone} marked done).`
+            : `Synced ${repoDisplayName(succeeded[0]!.id)}.`
+          : totalMarkedDone > 0
+            ? `Synced ${succeeded.length} repositories (${totalMarkedDone} marked done).`
+            : `Synced ${succeeded.length} repositories.`;
+      if (stopReason) {
+        say(`${okNotice} ${syncErrorMessage(stopReason)}`, "error");
+        return;
+      }
+      say(
+        failed.length === 0
+          ? okNotice
+          : `${okNotice} Failed for ${failed.map((f) => repoDisplayName(f.id)).join(", ")}.`,
+        failed.length === 0 ? "info" : "error"
+      );
+      return;
+    }
+    if (stopReason) {
+      say(syncErrorMessage(stopReason));
+      return;
+    }
+    const reasons = new Set(failed.map((f) => f.reason).filter(Boolean));
+    if (reasons.size === 1) {
+      const only = [...reasons][0];
+      if (only === "auth" || only === "rate_limited" || only === "network") {
+        say(syncErrorMessage(only));
+        return;
+      }
+    }
+    say("Force sync failed for selected repositories.");
+  }
+
   function handleBulkCopied(ids: string[], ok: boolean) {
     say(
       ok
@@ -1221,6 +1377,8 @@ function InboxView() {
       fresh &&
       (fresh.isRead !== drawerItem.isRead ||
         fresh.subject !== drawerItem.subject ||
+        fresh.subjectState !== drawerItem.subjectState ||
+        fresh.prMerged !== drawerItem.prMerged ||
         fresh.isWoke !== drawerItem.isWoke)
     ) {
       setDrawerItem(fresh);
@@ -1304,6 +1462,43 @@ function InboxView() {
   // current without removing and re-adding the listener on every render.
   const keyHandlerRef = React.useRef<(e: KeyboardEvent) => void>(() => {});
 
+  function confirmPendingDone(target: NonNullable<typeof confirmDone>) {
+    setConfirmDone(null);
+    void markRepoDone(target.repositoryIds, {
+      confirmed: true,
+      scope: target.scope,
+    });
+  }
+
+  function confirmPendingBulk(target: NonNullable<typeof confirmBulk>) {
+    setConfirmBulk(null);
+    void apply(target.action, target.ids, { confirmed: true });
+  }
+
+  function isConfirmDialogEnterFallback(e: KeyboardEvent): boolean {
+    if (
+      e.key !== "Enter" ||
+      e.defaultPrevented ||
+      e.repeat ||
+      e.isComposing ||
+      e.metaKey ||
+      e.ctrlKey ||
+      e.altKey ||
+      e.shiftKey ||
+      useUIStore.getState().paletteOpen
+    ) {
+      return false;
+    }
+    const dialog = confirmDialogRef.current;
+    const target = e.target instanceof Element ? e.target : null;
+    // Let any focused button inside the dialog (including Cancel) handle
+    // Enter natively so Tab-to-Cancel still cancels.
+    if (dialog && target && dialog.contains(target) && target.closest("button")) {
+      return false;
+    }
+    return true;
+  }
+
   React.useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") {
@@ -1335,8 +1530,20 @@ function InboxView() {
       // triage keys never act behind it.
       if (useUIStore.getState().helpOpen || hasOpenOverlay()) return;
       if (confirmUnsub) return;
-      if (confirmDone) return;
-      if (confirmBulk) return;
+      if (confirmDone) {
+        if (isConfirmDialogEnterFallback(e)) {
+          e.preventDefault();
+          confirmPendingDone(confirmDone);
+        }
+        return;
+      }
+      if (confirmBulk) {
+        if (isConfirmDialogEnterFallback(e)) {
+          e.preventDefault();
+          confirmPendingBulk(confirmBulk);
+        }
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const drawerOpen = drawerItem !== null;
       const activeId = drawerOpen ? drawerItem.id : focusIdx !== null ? items[focusIdx]?.id : undefined;
@@ -1456,8 +1663,10 @@ function InboxView() {
         <div className="flex items-center gap-2">
           <SyncStatusControls
             lastSyncAt={lastSyncAt}
+            serverNow={syncServerNow}
+            fetchedAt={fetchedAt}
+            connected={conn?.connected ?? null}
             pollSecs={pollSecs}
-            stale={stale}
             syncing={syncing}
             refreshing={refreshing}
             onRefresh={onHeaderRefresh}
@@ -1500,6 +1709,8 @@ function InboxView() {
               busyRepoIds={pendingRepos}
               onMarkAllRead={markRepoRead}
               markAllReadBusy={markAllReadBusy}
+              onForceSync={forceSyncRepo}
+              syncingRepoIds={syncingRepoIds}
               onCopied={handleRepoCopied}
               onBulkPin={bulkPin}
               onBulkSnooze={bulkSnooze}
@@ -1507,6 +1718,7 @@ function InboxView() {
               onBulkRhythm={bulkRhythm}
               onBulkDone={bulkDone}
               onBulkRead={bulkRead}
+              onBulkForceSync={bulkForceSync}
               onBulkCopied={handleBulkCopied}
               quietGroups={collapsed}
               quietActive={quietView}
@@ -1665,13 +1877,13 @@ function InboxView() {
               </Button>
             </div>
           ) : null}
-          {conn?.connected !== false && (stale || syncError) ? (
+          {conn?.connected !== false && syncError ? (
             <div
               role="alert"
               className="flex flex-wrap items-center gap-2 rounded-lg border border-input bg-card px-4 py-3 shadow-sm"
             >
               <p className="flex-1 text-sm text-muted-foreground">
-                {syncError ?? "Data may be stale."}
+                {syncError}
                 {lastSyncAt !== null ? (
                   <>
                     {" Last synced "}
@@ -1749,6 +1961,8 @@ function InboxView() {
               busyRepoIds={pendingRepos}
               onMarkAllRead={markRepoRead}
               markAllReadBusy={markAllReadBusy}
+              onForceSync={forceSyncRepo}
+              syncingRepoIds={syncingRepoIds}
               onCopied={handleRepoCopied}
             />
           ) : null}
@@ -1776,10 +1990,12 @@ function InboxView() {
               undone from here.
             </p>
             <div className="mt-4 flex items-center justify-end gap-2">
-              <Button variant="ghost" data-autofocus onClick={() => setConfirmUnsub(null)}>
+              <Button type="button" variant="ghost" data-autofocus onClick={() => setConfirmUnsub(null)}>
                 Cancel
               </Button>
               <Button
+                type="button"
+                className="focus-visible:ring-offset-2 focus-visible:ring-offset-card"
                 onClick={() => {
                   const targets = confirmUnsub;
                   setConfirmUnsub(null);
@@ -1817,18 +2033,14 @@ function InboxView() {
               usable while it syncs. Restore from the Done view if needed.
             </p>
             <div className="mt-4 flex items-center justify-end gap-2">
-              <Button variant="ghost" data-autofocus onClick={() => setConfirmDone(null)}>
+              <Button type="button" variant="ghost" onClick={() => setConfirmDone(null)}>
                 Cancel
               </Button>
               <Button
-                onClick={() => {
-                  const target = confirmDone;
-                  setConfirmDone(null);
-                  void markRepoDone(target.repositoryIds, {
-                    confirmed: true,
-                    scope: target.scope,
-                  });
-                }}
+                type="button"
+                data-autofocus
+                className="focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+                onClick={() => confirmPendingDone(confirmDone)}
               >
                 Mark {confirmDone.total} done
               </Button>
@@ -1855,15 +2067,14 @@ function InboxView() {
               needed.
             </p>
             <div className="mt-4 flex items-center justify-end gap-2">
-              <Button variant="ghost" data-autofocus onClick={() => setConfirmBulk(null)}>
+              <Button type="button" variant="ghost" onClick={() => setConfirmBulk(null)}>
                 Cancel
               </Button>
               <Button
-                onClick={() => {
-                  const target = confirmBulk;
-                  setConfirmBulk(null);
-                  void apply(target.action, target.ids, { confirmed: true });
-                }}
+                type="button"
+                data-autofocus
+                className="focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+                onClick={() => confirmPendingBulk(confirmBulk)}
               >
                 Mark {confirmBulk.ids.length} done
               </Button>
