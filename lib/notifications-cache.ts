@@ -435,3 +435,47 @@ export function restoreRepoWokeInCache(
         },
   }));
 }
+
+/** Captures a repository's current pinned flag in one cached entry, or null if absent. */
+export function snapshotRepoPinInCache(
+  data: NotificationsCache,
+  repositoryId: string
+): boolean | null {
+  const pages = isPaged(data) ? data.pages : [data];
+  for (const page of pages) {
+    const facet = page.facets.repos.find((repo) => repo.id === repositoryId);
+    if (facet) return Boolean(facet.pinned);
+    const group = page.collapsedSection.find((g) => g.repositoryId === repositoryId);
+    if (group) return Boolean(group.pinned);
+  }
+  return null;
+}
+
+/** Optimistically sets a repository's pinned flag across every cached page. */
+export function setRepoPinInCache(
+  data: NotificationsCache,
+  repositoryId: string,
+  pinned: boolean
+): NotificationsCache {
+  return mapResponses(data, (page) => ({
+    ...page,
+    collapsedSection: page.collapsedSection.map((group) =>
+      group.repositoryId === repositoryId ? { ...group, pinned } : group
+    ),
+    facets: {
+      ...page.facets,
+      repos: page.facets.repos.map((repo) =>
+        repo.id === repositoryId ? { ...repo, pinned } : repo
+      ),
+    },
+  }));
+}
+
+/** Restores only one repository's pinned flag so concurrent sibling mutations stay intact. */
+export function restoreRepoPinInCache(
+  data: NotificationsCache,
+  repositoryId: string,
+  previousPinned: boolean
+): NotificationsCache {
+  return setRepoPinInCache(data, repositoryId, previousPinned);
+}

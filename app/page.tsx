@@ -624,6 +624,16 @@ function InboxView() {
     }
   }
 
+  async function pinRepo(id: string, pinned: boolean) {
+    setNotice(null);
+    try {
+      await updateRepo.mutateAsync({ id, patch: { pinned } });
+      await notifQuery.refetch();
+    } catch {
+      say("Pin change failed. Previous setting restored.");
+    }
+  }
+
   async function snoozeRepo(id: string, snoozedUntil: number | null) {
     setNotice(null);
     try {
@@ -681,7 +691,7 @@ function InboxView() {
    */
   async function updateReposTogether(
     ids: string[],
-    patch: { snoozedUntil?: number | null; rhythm?: string; dismissWoke?: boolean }
+    patch: { snoozedUntil?: number | null; rhythm?: string; dismissWoke?: boolean; pinned?: boolean }
   ): Promise<{ succeeded: string[]; failed: string[] }> {
     const results = await Promise.allSettled(
       ids.map((id) => updateRepo.mutateAsync({ id, patch, deferRefresh: true }))
@@ -694,6 +704,39 @@ function InboxView() {
     // shared refresh-failed notice.
     if (succeeded.length > 0) await notifQuery.refetch().catch(() => null);
     return { succeeded, failed };
+  }
+
+  async function bulkPin(ids: string[], pinned: boolean) {
+    const fresh = ids.filter((id) => !pendingRepos.has(id));
+    if (fresh.length === 0) return;
+    const verb = pinned ? "pinned" : "unpinned";
+    setNotice(null);
+    setPendingRepos((prev) => new Set([...prev, ...fresh]));
+    const { succeeded, failed } = await updateReposTogether(fresh, { pinned });
+    try {
+      if (succeeded.length > 0) {
+        const okNotice =
+          succeeded.length === 1
+            ? `Repository ${verb}.`
+            : `${succeeded.length} repositories ${verb}.`;
+        say(
+          failed.length === 0
+            ? okNotice
+            : `${okNotice} Failed for ${failed
+                .map((id) => repoFacets.find((r) => r.id === id)?.fullName ?? id)
+                .join(", ")}; those repos were restored.`,
+          failed.length === 0 ? "info" : "error"
+        );
+      } else {
+        say("Pin change failed. Previous setting restored.");
+      }
+    } finally {
+      setPendingRepos((prev) => {
+        const next = new Set(prev);
+        for (const id of fresh) next.delete(id);
+        return next;
+      });
+    }
   }
 
   async function bulkSnooze(ids: string[], snoozedUntil: number | null) {
@@ -1445,6 +1488,8 @@ function InboxView() {
               onReposChange={setRepoSelection}
               repoFilter={repoListFilter}
               onRepoFilterChange={setRepoListFilter}
+              onPin={pinRepo}
+              pinDisabled={updateRepo.isPending}
               onSnooze={snoozeRepo}
               onDismissWoke={onDismissWoke}
               snoozeDisabled={updateRepo.isPending}
@@ -1456,6 +1501,7 @@ function InboxView() {
               onMarkAllRead={markRepoRead}
               markAllReadBusy={markAllReadBusy}
               onCopied={handleRepoCopied}
+              onBulkPin={bulkPin}
               onBulkSnooze={bulkSnooze}
               onBulkDismissWoke={bulkDismissWoke}
               onBulkRhythm={bulkRhythm}
@@ -1691,6 +1737,8 @@ function InboxView() {
           {status === "ready" && quietView && collapsed.length > 0 ? (
             <DigestSection
               groups={collapsed}
+              onPin={pinRepo}
+              pinDisabled={updateRepo.isPending}
               onSnooze={snoozeRepo}
               onDismissWoke={onDismissWoke}
               snoozeDisabled={updateRepo.isPending}

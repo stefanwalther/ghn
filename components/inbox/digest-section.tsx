@@ -19,11 +19,14 @@ export interface DigestGroup {
   snoozeLabel?: string;
   isWoke?: boolean;
   wokeAt?: number | null;
+  pinned?: boolean;
 }
 
 /** Collapsed quiet-digest repositories waiting for their due date. */
 export function DigestSection({
   groups,
+  onPin,
+  pinDisabled,
   onSnooze,
   onDismissWoke,
   snoozeDisabled,
@@ -37,6 +40,8 @@ export function DigestSection({
   onCopied,
 }: {
   groups: DigestGroup[];
+  onPin?: (id: string, pinned: boolean) => void;
+  pinDisabled?: boolean;
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
   onDismissWoke?: (id: string) => void;
   snoozeDisabled?: boolean;
@@ -61,6 +66,8 @@ export function DigestSection({
         <DigestRow
           key={g.repositoryId}
           group={g}
+          onPin={onPin}
+          pinDisabled={pinDisabled}
           onSnooze={onSnooze}
           onDismissWoke={onDismissWoke}
           snoozeDisabled={snoozeDisabled}
@@ -81,6 +88,8 @@ export function DigestSection({
 /** One quiet repository row with hover actions and a right-click menu. */
 function DigestRow({
   group: g,
+  onPin,
+  pinDisabled,
   onSnooze,
   onDismissWoke,
   snoozeDisabled,
@@ -94,6 +103,8 @@ function DigestRow({
   onCopied,
 }: {
   group: DigestGroup;
+  onPin?: (id: string, pinned: boolean) => void;
+  pinDisabled?: boolean;
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
   onDismissWoke?: (id: string) => void;
   snoozeDisabled?: boolean;
@@ -147,14 +158,17 @@ function DigestRow({
           </p>
         </Collapsible>
       </div>
-      {(onSnooze || onRhythm) ? (
+      {(onSnooze || onRhythm || onPin) ? (
         <span className="pt-2">
           <RepoSnoozeMenu
             repoId={g.repositoryId}
             fullName={g.repositoryName}
             isSnoozed={g.isSnoozed ?? false}
             isWoke={g.isWoke}
+            isPinned={g.pinned}
             disabled={snoozeDisabled}
+            onPin={onPin}
+            pinDisabled={pinDisabled ?? snoozeDisabled}
             onSnooze={onSnooze}
             onDismissWoke={onDismissWoke}
             currentRhythm={g.rhythm}

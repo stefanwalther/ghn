@@ -10,7 +10,10 @@ import {
   loadedItems,
   mergeItemInCache,
   removeItemFromCache,
+  restoreRepoPinInCache,
   restoreRepoWokeInCache,
+  setRepoPinInCache,
+  snapshotRepoPinInCache,
   snapshotRepoWokeInCache,
   type NotificationPages,
   type NotificationsCache,
@@ -474,6 +477,43 @@ describe("a confirmed change to one row", () => {
         snoozedUntil: futureSnooze,
       });
     }
+  });
+
+  test("updating a repository's pin state updates facets and quiet groups across every page", () => {
+    const base = twoPages();
+    const next = setRepoPinInCache(base, "acme--api", true) as NotificationPages;
+    for (const p of next.pages) {
+      expect(p.facets.repos.find((r) => r.id === "acme--api")?.pinned).toBe(true);
+      expect(p.facets.repos.find((r) => r.id === "acme--web")?.pinned).toBeFalsy();
+      expect(p.collapsedSection.find((g) => g.repositoryId === "acme--api")?.pinned).toBe(true);
+      expect(p.totalCount).toBe(40);
+    }
+  });
+
+  test("restoring a repository's pin snapshot leaves concurrent sibling pin updates intact", () => {
+    const base = twoPages();
+    const webSnap = snapshotRepoPinInCache(base, "acme--web");
+    expect(webSnap).toBe(false);
+    const afterWebPin = setRepoPinInCache(base, "acme--web", true);
+
+    const apiSnap = snapshotRepoPinInCache(afterWebPin, "acme--api");
+    expect(apiSnap).toBe(false);
+    const afterBothPin = setRepoPinInCache(afterWebPin, "acme--api", true);
+
+    // Web fails first -> restores web without unpinning api.
+    const afterWebRestore = restoreRepoPinInCache(
+      afterBothPin,
+      "acme--web",
+      webSnap!
+    ) as NotificationPages;
+    for (const p of afterWebRestore.pages) {
+      expect(p.facets.repos.find((r) => r.id === "acme--web")?.pinned).toBe(false);
+      expect(p.facets.repos.find((r) => r.id === "acme--api")?.pinned).toBe(true);
+      expect(p.collapsedSection.find((g) => g.repositoryId === "acme--api")?.pinned).toBe(true);
+    }
+
+    // Missing repository snapshots to null.
+    expect(snapshotRepoPinInCache(base, "unknown--repo")).toBeNull();
   });
 });
 

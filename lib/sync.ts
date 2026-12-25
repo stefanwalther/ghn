@@ -123,10 +123,14 @@ export async function migrateSeedToLive(db: Db): Promise<{ deletedSeed: number }
 }
 
 export async function pruneEmptyRepositories(db: Db): Promise<{ pruned: number }> {
-  const repos = await db.select({ id: repositories.id }).from(repositories);
+  const repos = await db
+    .select({ id: repositories.id, pinned: repositories.pinned })
+    .from(repositories);
   const used = await db.select({ repositoryId: notifications.repositoryId }).from(notifications);
   const usedIds = new Set(used.map((r) => r.repositoryId));
-  const emptyIds = repos.map((r) => r.id).filter((id) => !usedIds.has(id));
+  const emptyIds = repos
+    .filter((r) => r.pinned === 0 && !usedIds.has(r.id))
+    .map((r) => r.id);
   if (emptyIds.length > 0) {
     await db.delete(repositories).where(inArray(repositories.id, emptyIds));
   }

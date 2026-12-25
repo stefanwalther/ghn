@@ -64,6 +64,7 @@ interface RepoFacet {
   isSnoozed: boolean;
   isWoke: boolean;
   wokeAt: number | null;
+  pinned: boolean;
 }
 
 interface CollapsedGroup {
@@ -79,6 +80,7 @@ interface CollapsedGroup {
   snoozeLabel: string;
   isWoke: boolean;
   wokeAt: number | null;
+  pinned: boolean;
 }
 
 interface InboxResponse {
@@ -815,5 +817,40 @@ describe("the quiet order query plan", () => {
       .join("\n");
     expect(detail).toMatch(/notifications USING COVERING INDEX notifications_facets_idx \(is_done=\? AND repository_id=\?\)/);
     expect(detail).not.toContain("repositories");
+  });
+});
+
+describe("pinned repositories in inbox facets", () => {
+  test("reports pinned on facets and quiet groups without changing counts or placement", async () => {
+    const before = await load();
+    expect(before.facets.repos.every((r) => r.pinned === false)).toBe(true);
+    expect(before.collapsedSection.every((g) => g.pinned === false)).toBe(true);
+
+    const quietRepoId = before.collapsedSection[0]!.repositoryId;
+    await db
+      .update(repositories)
+      .set({ pinned: 1 })
+      .where(inArray(repositories.id, ["acme--web", quietRepoId]));
+
+    const after = await load();
+    expect(repoFacet(after.facets, "acme--web").pinned).toBe(true);
+    expect(repoFacet(after.facets, quietRepoId).pinned).toBe(true);
+    expect(repoFacet(after.facets, "acme--api").pinned).toBe(false);
+    expect(
+      after.collapsedSection.find((g) => g.repositoryId === quietRepoId)?.pinned
+    ).toBe(true);
+
+    // G6: pinning changes grouping metadata only, never counts or placement.
+    expect(after.totalCount).toBe(before.totalCount);
+    expect(after.mainFlow.map((i) => i.id)).toEqual(before.mainFlow.map((i) => i.id));
+    expect(after.collapsedSection.map((g) => [g.repositoryId, g.pendingCount])).toEqual(
+      before.collapsedSection.map((g) => [g.repositoryId, g.pendingCount])
+    );
+    expect(repoFacet(after.facets, "acme--web")).toMatchObject({
+      main: repoFacet(before.facets, "acme--web").main,
+      quiet: repoFacet(before.facets, "acme--web").quiet,
+      pending: repoFacet(before.facets, "acme--web").pending,
+      unread: repoFacet(before.facets, "acme--web").unread,
+    });
   });
 });

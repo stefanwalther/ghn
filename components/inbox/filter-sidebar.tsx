@@ -45,6 +45,7 @@ export interface RepoFacet {
   isSnoozed: boolean;
   isWoke?: boolean;
   wokeAt?: number | null;
+  pinned?: boolean;
   rhythm?: string;
 }
 
@@ -54,6 +55,7 @@ export interface RepoBulkContext {
   /** The members' ids in the same order, shared by every bulk menu. */
   memberIds: string[];
   summary: RepoSelectionSummary;
+  onPin?: (ids: string[], pinned: boolean) => void;
   onSnooze: (ids: string[], snoozedUntil: number | null) => void;
   onDismissWoke?: (ids: string[]) => void;
   onRhythm: (ids: string[], rhythm: string) => void;
@@ -617,10 +619,19 @@ function AllRow({
                 e.preventDefault();
                 // The inbox list owns window-level arrow keys; keep these here.
                 e.stopPropagation();
-                if (e.key !== "ArrowUp") {
+                if (keys.move) {
+                  const to =
+                    e.key === "End"
+                      ? "last"
+                      : e.key === "Home"
+                        ? "first"
+                        : e.key === "ArrowDown"
+                          ? 1
+                          : -1;
+                  keys.move("", to);
+                } else if (e.key !== "ArrowUp") {
                   const to = e.key === "End" ? "last" : "first";
-                  if (keys.move) keys.move("", to);
-                  else focusSibling(list, "", to);
+                  focusSibling(list, "", to);
                 }
                 return;
               }
@@ -862,6 +873,8 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
   selected,
   bulk,
   onGesture,
+  onPin,
+  pinDisabled,
   onSnooze,
   onDismissWoke,
   snoozeDisabled,
@@ -886,6 +899,8 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
   /** Group context when several repositories are selected; null otherwise. */
   bulk: RepoBulkContext | null;
   onGesture: (id: string, gesture: SelectionGesture) => void;
+  onPin?: (id: string, pinned: boolean) => void;
+  pinDisabled?: boolean;
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
   onDismissWoke?: (id: string) => void;
   snoozeDisabled?: boolean;
@@ -905,7 +920,7 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
   // every mail client behave. An unselected row only ever acts on itself
   // and never changes the selection behind it.
   const groupTarget = selected && bulk !== null;
-  const hasMenu = groupTarget || Boolean(onSnooze || onRhythm);
+  const hasMenu = groupTarget || Boolean(onSnooze || onRhythm || onPin);
   const pendingTotal = r.main + r.quiet;
   // Actionable counts follow the active filter (main + quiet) and fall back
   // to the visible total for payloads that omit them (tests, cached shapes).
@@ -972,6 +987,7 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
             summary={bulk.summary}
             anchorId={r.id}
             disabled={snoozeDisabled}
+            onPin={bulk.onPin}
             onSnooze={bulk.onSnooze}
             onDismissWoke={bulk.onDismissWoke}
             onRhythm={bulk.onRhythm}
@@ -987,13 +1003,16 @@ const RepoFilterRow = React.memo(function RepoFilterRow({
             onContextClose={() => setContextAnchor(null)}
             triggerStyle={triggerStyle}
           />
-        ) : onSnooze || onRhythm ? (
+        ) : onSnooze || onRhythm || onPin ? (
           <RepoSnoozeMenu
             repoId={r.id}
             fullName={r.fullName}
             isSnoozed={r.isSnoozed}
             isWoke={r.isWoke}
+            isPinned={r.pinned}
             disabled={snoozeDisabled}
+            onPin={onPin}
+            pinDisabled={pinDisabled ?? snoozeDisabled}
             onSnooze={onSnooze}
             onDismissWoke={onDismissWoke}
             currentRhythm={r.rhythm}
@@ -1115,7 +1134,7 @@ function RepoRows({
   );
 }
 
-/** Sidebar with type filters, repository filters, snoozed and quiet digests. */
+/** Sidebar with type filters, pinned and regular repositories, snoozed and quiet digests. */
 export function FilterSidebar({
   types,
   activeType,
@@ -1123,6 +1142,8 @@ export function FilterSidebar({
   activeRepo,
   onTypesChange,
   onReposChange,
+  onPin,
+  pinDisabled,
   onSnooze,
   onDismissWoke,
   snoozeDisabled,
@@ -1134,6 +1155,7 @@ export function FilterSidebar({
   onMarkAllRead,
   markAllReadBusy,
   onCopied,
+  onBulkPin,
   onBulkSnooze,
   onBulkDismissWoke,
   onBulkRhythm,
@@ -1156,6 +1178,8 @@ export function FilterSidebar({
   onTypesChange: (next: string[]) => void;
   /** Receives the full next repository selection; empty means all. */
   onReposChange: (next: string[]) => void;
+  onPin?: (id: string, pinned: boolean) => void;
+  pinDisabled?: boolean;
   onSnooze?: (id: string, snoozedUntil: number | null) => void;
   onDismissWoke?: (id: string) => void;
   snoozeDisabled?: boolean;
@@ -1168,7 +1192,8 @@ export function FilterSidebar({
   onMarkAllRead?: (id: string) => void;
   markAllReadBusy?: boolean;
   onCopied?: (id: string, ok: boolean) => void;
-  /** Group intents; all four enable actions for a multi-repo selection. */
+  /** Group intents; all four core intents enable actions for a multi-repo selection. */
+  onBulkPin?: (ids: string[], pinned: boolean) => void;
   onBulkSnooze?: (ids: string[], snoozedUntil: number | null) => void;
   onBulkDismissWoke?: (ids: string[]) => void;
   onBulkRhythm?: (ids: string[], rhythm: string) => void;
@@ -1186,6 +1211,7 @@ export function FilterSidebar({
   // mount so hydration stays consistent.
   const [collapsed, setCollapsed] = React.useState({
     types: false,
+    pinned: false,
     repos: false,
     snoozed: false,
     quiet: false,
@@ -1202,17 +1228,18 @@ export function FilterSidebar({
       if (saved)
         setCollapsed({
           types: false,
+          pinned: false,
           repos: false,
           snoozed: false,
           quiet: false,
           ...JSON.parse(saved),
         });
     } catch {
-      // ignore corrupt prefs and keep both sections open
+      // ignore corrupt prefs and keep sections open
     }
   }, []);
 
-  function toggle(key: "types" | "repos" | "snoozed" | "quiet") {
+  function toggle(key: "types" | "pinned" | "repos" | "snoozed" | "quiet") {
     setCollapsed((prev) => {
       const next = { ...prev, [key]: !prev[key] };
       try {
@@ -1283,11 +1310,20 @@ export function FilterSidebar({
       ],
     };
   }, [repos, activeRepoSet, trimmedQuery]);
-  const regularRepos = React.useMemo(() => listedRepos.filter((r) => !r.isSnoozed), [listedRepos]);
+  const pinnedRepos = React.useMemo(
+    () => listedRepos.filter((r) => r.pinned && !r.isSnoozed),
+    [listedRepos]
+  );
+  const regularRepos = React.useMemo(
+    () => listedRepos.filter((r) => !r.pinned && !r.isSnoozed),
+    [listedRepos]
+  );
   const snoozedRepos = React.useMemo(() => listedRepos.filter((r) => r.isSnoozed), [listedRepos]);
   // Display order for ranges and arrow keys: rows currently rendered,
-  // regulars first, then snoozed, exactly as they appear on screen.
+  // pinned first, then regulars, then snoozed, exactly as they appear on screen.
+  const visiblePinnedCount = collapsed.pinned ? 0 : pinnedRepos.length;
   const repoOrder = [
+    ...(collapsed.pinned ? [] : pinnedRepos),
     ...(collapsed.repos ? [] : regularRepos),
     ...(collapsed.snoozed ? [] : snoozedRepos),
   ].map((r) => r.id);
@@ -1477,32 +1513,41 @@ export function FilterSidebar({
     extend: (origin, target) => selections.current[list].extend(origin, target),
   });
   const typeKeys = React.useMemo(() => keysFor("types"), []);
-  // The repository list renders only a window of a long list, so its arrow
+  // The repository lists render only a window of a long list, so their arrow
   // keys walk the list order and scroll a row in when it is not rendered.
+  const pinnedRows = React.useRef<RepoRowsHandle>(null);
   const repoRows = React.useRef<RepoRowsHandle>(null);
-  const repoOrderRef = React.useRef(repoOrder);
-  repoOrderRef.current = repoOrder;
+  const repoNavRef = React.useRef({ order: repoOrder, pinnedCount: visiblePinnedCount });
+  repoNavRef.current = { order: repoOrder, pinnedCount: visiblePinnedCount };
   const repoKeys = React.useMemo<ListKeys>(
     () => ({
       ...keysFor("repos"),
       move: (from, delta) => {
-        const order = repoOrderRef.current;
+        const { order, pinnedCount } = repoNavRef.current;
         const idx = order.indexOf(from);
         const target =
           delta === "first"
             ? order[0]
             : delta === "last"
               ? order[order.length - 1]
-              : idx === -1
-                ? undefined
-                : order[idx + delta];
+              : from === ""
+                ? delta === 1
+                  ? order[pinnedCount]
+                  : pinnedCount > 0
+                    ? order[pinnedCount - 1]
+                    : undefined
+                : idx === -1
+                  ? undefined
+                  : order[idx + delta];
         if (!target || target === from) return null;
         const button = rowButton("repos", target);
         if (button) {
           button.focus();
           return target;
         }
-        return repoRows.current?.reveal(target) ? target : null;
+        return pinnedRows.current?.reveal(target) || repoRows.current?.reveal(target)
+          ? target
+          : null;
       },
     }),
     []
@@ -1536,6 +1581,7 @@ export function FilterSidebar({
                 fullName: facet.fullName,
                 isSnoozed: facet.isSnoozed,
                 isWoke: facet.isWoke,
+                pinned: facet.pinned,
                 rhythm: facet.rhythm,
               },
             ]
@@ -1549,6 +1595,7 @@ export function FilterSidebar({
   );
   // Stable handlers and a memoized group context, so the memoized rows only
   // re-render when their own repository, selection or busy state changes.
+  const bulkPin = useOptionalStableCallback(onBulkPin);
   const bulkSnooze = useOptionalStableCallback(onBulkSnooze);
   const bulkDismissWoke = useOptionalStableCallback(onBulkDismissWoke);
   const bulkRhythm = useOptionalStableCallback(onBulkRhythm);
@@ -1563,6 +1610,7 @@ export function FilterSidebar({
             members: bulkMembers,
             memberIds: sharedMemberIds,
             summary: bulkSummary,
+            onPin: bulkPin,
             onSnooze: bulkSnooze,
             onDismissWoke: bulkDismissWoke,
             onRhythm: bulkRhythm,
@@ -1574,6 +1622,7 @@ export function FilterSidebar({
           }
         : null,
     [
+      bulkPin,
       bulkSnooze,
       bulkDismissWoke,
       bulkRhythm,
@@ -1589,6 +1638,7 @@ export function FilterSidebar({
   );
   const quietTotal = quietGroups.reduce((n, g) => n + g.pendingCount, 0);
 
+  const rowPin = useOptionalStableCallback(onPin);
   const rowSnooze = useOptionalStableCallback(onSnooze);
   const rowDismissWoke = useOptionalStableCallback(onDismissWoke);
   const rowRhythm = useOptionalStableCallback(onRhythm);
@@ -1598,6 +1648,8 @@ export function FilterSidebar({
   const repoRowProps = {
     bulk,
     onGesture: onRepoGesture,
+    onPin: rowPin,
+    pinDisabled,
     onSnooze: rowSnooze,
     onDismissWoke: rowDismissWoke,
     snoozeDisabled,
@@ -1685,6 +1737,37 @@ export function FilterSidebar({
           </div>
         )}
       </section>
+      {pinnedRepos.length > 0 ? (
+        <section aria-label="Pinned repositories">
+          <SectionHeader
+            label={`Pinned Repositories (${pinnedRepos.length})`}
+            summary={(() => {
+              const picked = pinnedRepos.filter((r) => activeRepoSet.has(r.id));
+              if (picked.length === 0) return undefined;
+              return picked.length === 1 ? picked[0]?.fullName : `${picked.length} selected`;
+            })()}
+            collapsed={collapsed.pinned}
+            ariaName="pinned repositories"
+            onToggle={() => toggle("pinned")}
+          />
+          {collapsed.pinned ? null : (
+            <RepoRows
+              ref={pinnedRows}
+              repos={pinnedRepos}
+              renderRow={(r) => (
+                <RepoFilterRow
+                  key={r.id}
+                  repo={r}
+                  selected={activeRepoSet.has(r.id)}
+                  preview={rowPreview(repoPreview, r.id)}
+                  repoBusy={busyRepoIds?.has(r.id) ?? false}
+                  {...repoRowProps}
+                />
+              )}
+            />
+          )}
+        </section>
+      ) : null}
       <section aria-label="Repository filters">
         <SectionHeader
           label="Repositories"
@@ -1716,6 +1799,7 @@ export function FilterSidebar({
                 summary={bulk.summary}
                 anchorId={memberIds[0] as string}
                 disabled={snoozeDisabled}
+                onPin={bulk.onPin}
                 onSnooze={bulk.onSnooze}
                 onDismissWoke={bulk.onDismissWoke}
                 onRhythm={bulk.onRhythm}
@@ -1795,7 +1879,7 @@ export function FilterSidebar({
                 />
               )}
             />
-            {trimmedQuery && regularRepos.length === 0 && snoozedRepos.length === 0 ? (
+            {trimmedQuery && pinnedRepos.length === 0 && regularRepos.length === 0 && snoozedRepos.length === 0 ? (
               <button
                 type="button"
                 onClick={() => setRepoQuery("")}

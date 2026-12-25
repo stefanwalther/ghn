@@ -59,9 +59,9 @@ describe("selection", () => {
 
 describe("repo selection summary", () => {
   const repos = [
-    { id: "a", main: 3, quiet: 1, isSnoozed: false, rhythm: "immediate" },
-    { id: "b", main: 0, quiet: 4, isSnoozed: true, rhythm: "weekly" },
-    { id: "c", main: 2, quiet: 0, isSnoozed: false, rhythm: "immediate" },
+    { id: "a", main: 3, quiet: 1, isSnoozed: false, pinned: true, rhythm: "immediate" },
+    { id: "b", main: 0, quiet: 4, isSnoozed: true, pinned: false, rhythm: "weekly" },
+    { id: "c", main: 2, quiet: 0, isSnoozed: false, pinned: false, rhythm: "immediate" },
   ];
 
   test("empty selection reports zero counts and no rhythm", () => {
@@ -71,6 +71,7 @@ describe("repo selection summary", () => {
       readable: 0,
       rhythm: null,
       snoozed: "none",
+      pinned: "none",
     });
   });
 
@@ -136,6 +137,12 @@ describe("repo selection summary", () => {
     expect(summarizeRepoSelection(repos, ["a", "c"]).snoozed).toBe("none");
     expect(summarizeRepoSelection(repos, ["b"]).snoozed).toBe("all");
     expect(summarizeRepoSelection(repos, ["a", "b"]).snoozed).toBe("mixed");
+  });
+
+  test("pinned reports none, all, or mixed", () => {
+    expect(summarizeRepoSelection(repos, ["b", "c"]).pinned).toBe("none");
+    expect(summarizeRepoSelection(repos, ["a"]).pinned).toBe("all");
+    expect(summarizeRepoSelection(repos, ["a", "c"]).pinned).toBe("mixed");
   });
 });
 
@@ -350,6 +357,19 @@ describe("next repo after mark done", () => {
       { id: "c", main: 0, quiet: 0 },
     ];
     expect(nextRepoAfterMarkDone(mixed, "b", "b")).toBe("all");
+  });
+
+  test("follows sidebar display order: pinned non-snoozed, then regular, then snoozed", () => {
+    const ordered = [
+      { id: "reg-1", main: 1, quiet: 0, isSnoozed: false, pinned: false },
+      { id: "snoozed-pin", main: 0, quiet: 1, isSnoozed: true, pinned: true },
+      { id: "pin-1", main: 1, quiet: 0, isSnoozed: false, pinned: true },
+      { id: "pin-2", main: 1, quiet: 0, isSnoozed: false, pinned: true },
+    ];
+    // Visual order: pin-1, pin-2, reg-1, snoozed-pin.
+    expect(nextRepoAfterMarkDone(ordered, "pin-1", "pin-1")).toBe("pin-2");
+    expect(nextRepoAfterMarkDone(ordered, "pin-2", "pin-2")).toBe("reg-1");
+    expect(nextRepoAfterMarkDone(ordered, "reg-1", "reg-1")).toBe("snoozed-pin");
   });
 });
 
